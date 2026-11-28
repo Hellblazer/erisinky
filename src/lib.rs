@@ -7,6 +7,7 @@ pub mod kv_share;
 pub mod metal;
 pub mod multistream;
 pub mod offload;
+pub mod openai;
 pub mod persona;
 pub mod sampler;
 pub mod session;

@@ -1,6 +1,7 @@
 use inkling::batch::{self, BatchEngine, SampleCfg};
 use inkling::engine::{self, Engine};
 use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
+use inkling::openai::render;
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
@@ -137,11 +138,11 @@ fn parse() -> (String, Opts) {
 
 /// reasoning effort as rendered by the GGUF chat template
 fn effort_str(e: &str) -> String {
-    let v = match e.trim() {
-        "none" => 0.0, "minimal" => 0.1, "low" => 0.2, "medium" => 0.7, "high" => 0.9, "xhigh" | "max" => 0.99,
-        x => x.parse::<f64>().unwrap_or(0.9).clamp(0.0, 0.99),
-    };
-    if v == 0.0 { "0".into() } else { format!("{v}") }
+    // the level table and the number's text are the renderer's (src/openai/render.rs), so the two cannot drift;
+    // the CLI alone also takes a bare number and falls back to the default for an unknown word
+    let e = e.trim();
+    let v = render::effort_value(e).unwrap_or_else(|| e.parse::<f64>().unwrap_or(0.9).clamp(0.0, 0.99));
+    render::format_effort(v)
 }
 
 fn first_turn(o: &Opts, user: &str) -> String {
