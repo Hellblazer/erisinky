@@ -872,14 +872,12 @@ impl Engine {
     /// State after `Err`: the engine must be discarded (or its session re-prefilled from scratch). The failed step wrote this
     /// position's K/V and advanced the recurrent state in place, so neither re-running the step nor continuing from it is
     /// sound. What this call does guarantee is that dropping or re-waiting the engine cannot abort later: the failure is
-    /// reported once (the intermediate log is drained) and, with `--kv-disk`, the in-flight staging buffers are forgotten so
-    /// the next `step` or `tier_wait` does not re-wait the failed one with `wait_ok`. Other steps still in flight are not waited.
+    /// reported once (the intermediate log is drained) and, with `--kv-disk`, every in-flight staging buffer (a two-deep
+    /// pipeline may still have the next step's) is waited with `wait_check` and forgotten, so the GPU is quiescent when this
+    /// returns and the next `step` or `tier_wait` does not re-wait a failed buffer with `wait_ok`. Failures of those extra
+    /// waits are dropped: the first one is the one reported.
     pub fn wait_step_check(&self, cb: &CmdBuf) -> Result<(), String> {
-        let r = wait_step_check(cb, self.tier.as_ref().map(|t| &t.mids));
-        if r.is_err() {
-            if let Some(t) = &self.tier { for p in t.pending.borrow_mut().iter_mut() { *p = None; } }
-        }
-        r
+        wait_step_tier(cb, self.tier.as_ref().map(|t| &t.mids), self.tier.as_ref().map(|t| &t.pending))
     }
     /// Start keeping only the newest positions in memory: `n` positions are cached, in the normal layout. GPU idle.
     fn tier_enter(&self, n: usize) {
@@ -2627,5 +2625,65 @@ impl Engine {
         let su = StateArgs { x_off: b.ffn_y, ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, nch: es, t: tt, pad: [0; 3] };
         self.go(e, C_FFNPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
         out
+    }
+}
+
+/// The tier-aware core of `Engine::wait_step_check`: `wait_step_check` on the final buffer and the intermediates, then, only on
+/// failure, wait every in-flight staging buffer in `pending` and clear the slots. Waiting (not just dropping) matters because
+/// command buffers hold unretained references (`Gpu::cmd`): dropping the handle of a step still running could free what it reads.
+fn wait_step_tier(cb: &CmdBuf, mids: Option<&CmdLog>, pending: Option<&RefCell<[Option<CmdBuf>; 2]>>) -> Result<(), String> {
+    let r = wait_step_check(cb, mids);
+    if r.is_err() {
+        if let Some(p) = pending {
+            for slot in p.borrow_mut().iter_mut() {
+                if let Some(c) = slot.take() { let _ = c.wait_check(); }
+            }
+        }
+    }
+    r
+}
+
+#[cfg(test)]
+mod checked_tests {
+    use super::*;
+    use crate::metal::induce::*;
+    use objc2_metal::MTLCommandBufferStatus;
+
+    fn gpu() -> (Gpu, Buf) {
+        let g = Gpu::new(SRC, &["k_fill"]);
+        let out = g.buffer(32 * 4);
+        (g, out)
+    }
+
+    /// The `--kv-disk` tier logic of `Engine::wait_step_check`, without an engine: a failed step waits every in-flight
+    /// staging buffer and clears the slots; a clean one leaves them; the intermediates log is drained and reported once.
+    #[test]
+    fn a_failed_step_quiesces_the_in_flight_staging_buffers_and_clears_the_slots() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, out) = gpu();
+        let mids = CmdLog::default();
+        let mid_bad = failed_cb(&g, &out);
+        mids.push(&mid_bad);
+        let (next_step, _k1) = run(&g, &out, false);           // step N+1, committed and maybe still running
+        let fin_bad = failed_cb(&g, &out);
+        let pending = RefCell::new([Some(next_step.clone()), Some(fin_bad.clone())]);
+        let msg = wait_step_tier(&fin_bad, Some(&mids), Some(&pending)).expect_err("a failed step passed");
+        assert!(msg.contains("Invalid Resource"), "{msg}");
+        assert!(pending.borrow().iter().all(|p| p.is_none()), "staging slots were not cleared");
+        assert_eq!(next_step.status(), MTLCommandBufferStatus::Completed, "the in-flight step was dropped, not waited");
+        assert!(mids.check().is_none(), "the failed intermediate was left in the log");
+    }
+
+    #[test]
+    fn a_clean_step_leaves_the_staging_slots_and_without_a_tier_there_is_nothing_to_clear() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, out) = gpu();
+        let (fin, _k1) = run(&g, &out, false);
+        let (inflight, _k2) = run(&g, &out, false);
+        let pending = RefCell::new([Some(inflight), None]);
+        wait_step_tier(&fin, Some(&CmdLog::default()), Some(&pending)).expect("a clean step failed");
+        assert!(pending.borrow()[0].is_some(), "a clean step cleared the staging slots");
+        let bad = failed_cb(&g, &out);
+        assert!(wait_step_tier(&bad, None, None).is_err());
     }
 }

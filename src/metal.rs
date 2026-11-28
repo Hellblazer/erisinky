@@ -255,6 +255,11 @@ impl CmdLog {
 pub fn wait_step_check(cb: &CmdBuf, mids: Option<&CmdLog>) -> Result<(), String> {
     let fin = cb.wait_check();
     let mid = mids.and_then(|m| m.check());
+    prefer_final(fin, mid)
+}
+
+/// The failure to report for a step: the final buffer's if it failed, else the first intermediate's.
+fn prefer_final(fin: Result<(), String>, mid: Option<String>) -> Result<(), String> {
     fin?;
     match mid { Some(m) => Err(m), None => Ok(()) }
 }
@@ -574,10 +579,44 @@ mod checked_tests {
         log.push(&mid);
         let (last, _k2) = run(&g, &out, false);
         log.push(&last);
+        let never = g.cmd();                  // a buffer that is still pending after the final wait
+        log.push(&never);
         last.wait_ok();                       // the caller waits only the final buffer
         let msg = log.check_final().expect("the failed middle buffer was not reported");
         assert!(msg.contains("Invalid Resource"), "{msg}");
+        // `check` would report the same failure but keep the pending buffer; `check_final` drops the whole log
+        assert!(log.v.borrow().is_empty(), "check_final left {} buffer(s) in the log", log.v.borrow().len());
         assert!(log.check_final().is_none(), "check_final must leave the log empty");
+    }
+
+    #[test]
+    fn the_final_failure_is_preferred_over_an_intermediate_one() {
+        let fin = Err::<(), String>("final failed".into());
+        assert_eq!(prefer_final(fin.clone(), Some("mid failed".into())), fin);
+        assert_eq!(prefer_final(Ok(()), Some("mid failed".into())), Err("mid failed".into()));
+        assert_eq!(prefer_final(fin.clone(), None), fin);
+        assert_eq!(prefer_final(Ok(()), None), Ok(()));
+    }
+
+    /// `Engine::wait_step` is `wait_step_check`, which reads the intermediates with `check`, not `check_final`: a later step's
+    /// buffer committed ahead of time (the two-deep pipeline) is legitimately pending and must stay in the log, not be an error.
+    #[test]
+    fn wait_step_keeps_check_and_leaves_a_legitimately_pending_mid_in_the_log() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, out) = gpu();
+        let log = CmdLog::default();
+        let (done_mid, _k1) = run(&g, &out, false);
+        log.push(&done_mid);
+        let later = g.cmd();                  // the next step's buffer, not yet finished
+        log.push(&later);
+        let (fin, _k2) = run(&g, &out, false);
+        wait_step_check(&fin, Some(&log)).expect("a pending later buffer was treated as a failure");
+        assert_eq!(log.v.borrow().len(), 1, "the pending buffer must stay for the next check, the finished one must go");
+        // and the source: wait_step_check must not call check_final
+        let src = include_str!("metal.rs");
+        let at = src.find("pub fn wait_step_check(").unwrap();
+        let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
+        assert!(body.contains("m.check()") && !body.contains("check_final"), "{body}");
     }
 
     #[test]
