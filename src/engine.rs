@@ -864,7 +864,8 @@ impl Engine {
     /// Wait for a step's final command buffer (`step`'s result), then check the intermediate buffers of the `--kv-disk` tier,
     /// which are complete by queue order. Every wait on a `step` result goes through here.
     pub fn wait_step(&self, cb: &CmdBuf) {
-        if let Err(msg) = self.wait_step_check(cb) { fatal(&msg); }
+        // aborts at once: no waiting on the other staging buffers (that is `wait_step_check`'s failure path)
+        if let Err(msg) = wait_step_check(cb, self.tier.as_ref().map(|t| &t.mids)) { fatal(&msg); }
     }
     /// `wait_step` that returns the failure text instead of aborting. Same two checks: the final buffer, then (with `--kv-disk`)
     /// the intermediates, with the final buffer's failure reported first.
@@ -872,10 +873,10 @@ impl Engine {
     /// State after `Err`: the engine must be discarded (or its session re-prefilled from scratch). The failed step wrote this
     /// position's K/V and advanced the recurrent state in place, so neither re-running the step nor continuing from it is
     /// sound. What this call does guarantee is that dropping or re-waiting the engine cannot abort later: the failure is
-    /// reported once (the intermediate log is drained) and, with `--kv-disk`, every in-flight staging buffer (a two-deep
-    /// pipeline may still have the next step's) is waited with `wait_check` and forgotten, so the GPU is quiescent when this
-    /// returns and the next `step` or `tier_wait` does not re-wait a failed buffer with `wait_ok`. Failures of those extra
-    /// waits are dropped: the first one is the one reported.
+    /// reported once and, with `--kv-disk`, every in-flight staging buffer (a two-deep pipeline may still have the next
+    /// step's) is waited with `wait_check` and forgotten, then the intermediates log is emptied. So the GPU is quiescent when
+    /// this returns, and neither the next `step` nor `tier_wait` re-waits a failed buffer with `wait_ok` or finds one in the
+    /// log. Failures of those extra waits are dropped: the first one is the one reported.
     pub fn wait_step_check(&self, cb: &CmdBuf) -> Result<(), String> {
         wait_step_tier(cb, self.tier.as_ref().map(|t| &t.mids), self.tier.as_ref().map(|t| &t.pending))
     }
@@ -2628,9 +2629,11 @@ impl Engine {
     }
 }
 
-/// The tier-aware core of `Engine::wait_step_check`: `wait_step_check` on the final buffer and the intermediates, then, only on
-/// failure, wait every in-flight staging buffer in `pending` and clear the slots. Waiting (not just dropping) matters because
-/// command buffers hold unretained references (`Gpu::cmd`): dropping the handle of a step still running could free what it reads.
+/// The tier-aware core of `Engine::wait_step_check` (not of `wait_step`, which aborts at once): `wait_step_check` on the final
+/// buffer and the intermediates, then, only on failure, wait every in-flight staging buffer in `pending`, clear the slots, and
+/// empty `mids`. Waiting (not just dropping) matters because command buffers hold unretained references (`Gpu::cmd`):
+/// dropping the handle of a step still running could free what it reads. Emptying `mids` matters because the staging buffers
+/// are also logged there (`tier_load`): one that failed during this wait would otherwise abort the next `tier_wait`.
 fn wait_step_tier(cb: &CmdBuf, mids: Option<&CmdLog>, pending: Option<&RefCell<[Option<CmdBuf>; 2]>>) -> Result<(), String> {
     let r = wait_step_check(cb, mids);
     if r.is_err() {
@@ -2639,6 +2642,7 @@ fn wait_step_tier(cb: &CmdBuf, mids: Option<&CmdLog>, pending: Option<&RefCell<[
                 if let Some(c) = slot.take() { let _ = c.wait_check(); }
             }
         }
+        if let Some(m) = mids { let _ = m.check_final(); }
     }
     r
 }
@@ -2655,23 +2659,53 @@ mod checked_tests {
         (g, out)
     }
 
-    /// The `--kv-disk` tier logic of `Engine::wait_step_check`, without an engine: a failed step waits every in-flight
-    /// staging buffer and clears the slots; a clean one leaves them; the intermediates log is drained and reported once.
+    fn spin_gpu() -> (Gpu, Buf) {
+        let g = Gpu::new(SPIN_SRC, &["k_fill", "k_spin"]);
+        let out = g.buffer(32 * 4);
+        (g, out)
+    }
+
+    /// The `--kv-disk` tier logic of `Engine::wait_step_check`, without an engine. The final buffer has failed and returned;
+    /// behind it in the queue sit a long-running staging buffer (step N+1) and one that fails while it is waited for. The
+    /// call must wait both (the first is observably unfinished when it starts), clear the slots, and empty the intermediates
+    /// log, which also holds those two (`tier_load` logs what it parks in `pending`).
     #[test]
-    fn a_failed_step_quiesces_the_in_flight_staging_buffers_and_clears_the_slots() {
+    fn a_failed_step_waits_the_in_flight_staging_buffers_and_empties_the_log() {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (g, out) = gpu();
-        let mids = CmdLog::default();
-        let mid_bad = failed_cb(&g, &out);
-        mids.push(&mid_bad);
-        let (next_step, _k1) = run(&g, &out, false);           // step N+1, committed and maybe still running
-        let fin_bad = failed_cb(&g, &out);
-        let pending = RefCell::new([Some(next_step.clone()), Some(fin_bad.clone())]);
-        let msg = wait_step_tier(&fin_bad, Some(&mids), Some(&pending)).expect_err("a failed step passed");
-        assert!(msg.contains("Invalid Resource"), "{msg}");
-        assert!(pending.borrow().iter().all(|p| p.is_none()), "staging slots were not cleared");
-        assert_eq!(next_step.status(), MTLCommandBufferStatus::Completed, "the in-flight step was dropped, not waited");
-        assert!(mids.check().is_none(), "the failed intermediate was left in the log");
+        let (g, out) = spin_gpu();
+        for attempt in 0..100 {
+            let fin_bad = failed_cb(&g, &out);
+            let spin = spin_cb(&g, &out, 40_000_000);
+            let (late_bad, _k) = run(&g, &out, true);            // queued behind the spin; the induced failure may not take
+            assert_ne!(spin.status(), MTLCommandBufferStatus::Completed, "the spin buffer finished too early to prove anything");
+            let mids = CmdLog::default();
+            mids.push(&spin);
+            mids.push(&late_bad);
+            let pending = RefCell::new([Some(spin.clone()), Some(late_bad.clone())]);
+            let msg = wait_step_tier(&fin_bad, Some(&mids), Some(&pending)).expect_err("a failed step passed");
+            assert!(msg.contains("Invalid Resource"), "{msg}");
+            assert!(pending.borrow().iter().all(|p| p.is_none()), "staging slots were not cleared");
+            assert_eq!(spin.status(), MTLCommandBufferStatus::Completed, "the in-flight step was dropped, not waited");
+            if late_bad.status() != MTLCommandBufferStatus::Error { continue; }     // the induction did not take; try again
+            assert!(mids.is_empty(), "a buffer that failed during the quiesce was left in the log (attempt {attempt})");
+            assert!(mids.check().is_none());
+            return;
+        }
+        panic!("could not make a staging buffer fail during the quiesce in 100 attempts");
+    }
+
+    /// `wait_step` (the aborting path) must abort at once, as before the checked variants: it may not go through
+    /// `wait_step_tier`, which waits the other staging buffers first. Source check: it needs an engine to run.
+    #[test]
+    fn wait_step_aborts_at_once_and_does_not_reach_the_tier_quiesce() {
+        let src = include_str!("engine.rs");
+        let at = src.find("    pub fn wait_step(&self, cb: &CmdBuf) {").expect("wait_step");
+        let body = &src[at..at + src[at..].find("\n    }\n").unwrap()];
+        assert!(body.contains("wait_step_check(cb,") && body.contains("fatal(&msg)"), "{body}");
+        assert!(!body.contains("wait_step_tier") && !body.contains("self.wait_step_check"), "{body}");
+        // and the checked method is the one that uses it
+        let at = src.find("    pub fn wait_step_check(&self").expect("wait_step_check");
+        assert!(src[at..at + 300].contains("wait_step_tier("));
     }
 
     #[test]

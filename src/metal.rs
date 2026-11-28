@@ -220,6 +220,8 @@ impl CmdBufWait for ProtocolObject<dyn MTLCommandBuffer> {
 pub struct CmdLog { v: RefCell<Vec<CmdBuf>> }
 impl CmdLog {
     pub fn push(&self, cb: &CmdBuf) { self.v.borrow_mut().push(cb.clone()); }
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool { self.v.borrow().is_empty() }
     /// failure text of the first finished buffer that failed; finished buffers are dropped from the log
     pub fn check(&self) -> Option<String> {
         let mut first = None;
@@ -450,6 +452,32 @@ pub(crate) mod induce {
         using namespace metal;
         kernel void k_fill(device uint* o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i % 32] = i + 1; }
     "#;
+
+    /// `SRC` plus a kernel that spins for `n` iterations (`spin_cb`), to keep a committed buffer observably unfinished.
+    pub const SPIN_SRC: &str = r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void k_fill(device uint* o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i % 32] = i + 1; }
+        kernel void k_spin(device uint* o [[buffer(0)]], constant uint& n [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+            uint x = i + 1;
+            for (uint k = 0; k < n; k++) { x = x * 1664525u + 1013904223u + (x >> 7); }
+            o[i % 32] = x;
+        }
+    "#;
+
+    /// A committed, not waited buffer that keeps one threadgroup busy for roughly `iters` dependent steps (`Gpu` built from
+    /// `SPIN_SRC` with kernels `k_fill` and `k_spin`). Commit it after the buffers that must finish first: the queue is in order.
+    pub fn spin_cb(g: &Gpu, out: &Buf, iters: u32) -> CmdBuf {
+        let cb = g.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&g.pso("k_spin"));
+        e.buf(out, 0, 0);
+        e.bytes(&iters, 1);
+        e.dispatch((1, 1, 1), 32);
+        e.end();
+        cb.commit();
+        cb
+    }
 
     /// The induced failure can silently not take under parallel tests, so these tests share a lock and `failed_cb` retries.
     pub static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

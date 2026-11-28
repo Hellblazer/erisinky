@@ -4866,8 +4866,9 @@ impl<'a> Kv256kPool<'a> {
     /// `step_single_logits` that returns a GPU failure instead of aborting.
     ///
     /// State after `Err`: depends on where it came from.
-    /// - Encoding failed before the step ran (pool exhausted while pinning pages): `sess` is untouched and not poisoned, the
-    ///   pages pinned so far are unpinned, and `pos` is not advanced.
+    /// - Encoding failed before the step ran (pool exhausted while pinning pages): `sess` is not poisoned and `pos` is not
+    ///   advanced, and the pages pinned so far are unpinned; but session pages (SWA, logical, summary slots) may already be
+    ///   attached to `sess` (`reset_session` frees them).
     /// - The step's own command buffer failed: `sess` is poisoned, `pos` is not advanced, the pages the step pinned are unpinned.
     /// - A logits-slice buffer failed (non-`use_b1_mv` path): `sess` is poisoned and `pos` is NOT advanced, but the step's K/V
     ///   and CS update are already in, so the position cannot be retried; no logits are returned.
@@ -4952,8 +4953,9 @@ impl<'a> Kv256kPool<'a> {
     /// `step_one` that returns a GPU failure instead of aborting.
     ///
     /// State after `Err`: depends on where it came from.
-    /// - Encoding failed before the step ran (pool exhausted while pinning pages): `sess` is untouched and not poisoned, the
-    ///   pages pinned so far are unpinned, and `pos` is not advanced, as in `step_one`.
+    /// - Encoding failed before the step ran (pool exhausted while pinning pages): `sess` is not poisoned and `pos` is not
+    ///   advanced, and the pages pinned so far are unpinned; but `sess.next_tok` is already `tok_in` and session pages (SWA,
+    ///   logical, summary slots) may already be attached (`reset_session` frees them), as in `step_one`.
     /// - The step's own command buffer failed: `sess` is poisoned (the step updated its CS state and SWA rings in place, so a
     ///   retry would apply them twice), `pos` is not advanced, the pages the step pinned are unpinned.
     /// - Anything failing after the step completed, i.e. the page summary (its GPU wait or the summary page allocation):
@@ -6756,6 +6758,18 @@ mod checked_tests {
         &rest[..end]
     }
 
+    /// `src` without `//` comments (doc comments included), so a guard named in a comment does not count as a guard.
+    fn without_comments(src: &str) -> String {
+        src.lines().map(|l| l.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn a_guard_named_only_in_a_comment_does_not_count() {
+        let body = without_comments("fn f() {\n    // sess.refuse_if_poisoned(\"f\")?;\n    /// refuse_if_poisoned(\n}");
+        assert!(!body.contains("refuse_if_poisoned("));
+        assert!(without_comments("    sess.refuse_if_poisoned(\"f\")?; // ok").contains("refuse_if_poisoned("));
+    }
+
     /// Every pub entry point that takes a session must refuse a poisoned one, directly or through the `_impl` it delegates
     /// to. This is a source check (the behavioural one needs a model, see the ignored test): the census finds the entry
     /// points itself, so a new one added without the guard fails here.
@@ -6786,8 +6800,8 @@ mod checked_tests {
         for n in &found {
             if n == "reset_session" { continue; }          // frees the session and clears the poison: the way out
             let holder = if delegate(n).is_empty() { n.as_str() } else { delegate(n) };
-            let body = fn_body(src, holder);
-            assert!(body.contains("refuse_if_poisoned"), "pub fn {n} takes a session but {holder} never calls refuse_if_poisoned");
+            let body = without_comments(fn_body(src, holder));
+            assert!(body.contains("refuse_if_poisoned("), "pub fn {n} takes a session but {holder} never calls refuse_if_poisoned");
             guarded += 1;
         }
         assert!(guarded >= 10, "census found only {guarded} guarded entry points in {found:?}");
