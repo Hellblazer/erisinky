@@ -268,13 +268,27 @@ pub(crate) struct ArgmaxArgs { pub logits_off: u32, pub n: u32, pub part_off: u3
 
 // ----------------------------------------------------------------------------- weights
 #[derive(Clone, Copy, Default, Debug)]
-pub struct QW { pub off: u64, pub row_bytes: u32, pub ty: u32, pub rows: u32, pub k: u32, pub expert_bytes: u64 }
+pub struct QW {
+    /// byte offset into the weight chunk `ch` (what the kernels add to buffer 0); equals `abs` when the file is one chunk
+    pub off: u64,
+    pub row_bytes: u32, pub ty: u32, pub rows: u32, pub k: u32, pub expert_bytes: u64,
+    /// byte offset from the start of the mapped file
+    pub abs: u64, pub nbytes: u64,
+    /// index of the weight chunk (`Engine::wx`) that holds the tensor
+    pub ch: u16,
+}
 
 fn qw(g: &Gguf, name: &str) -> QW {
     let t = g.tensor(name);
     let rb = t.row_bytes();
-    QW { off: t.file_off, row_bytes: rb as u32, ty: t.ty, rows: t.ne[1] as u32, k: t.ne[0] as u32, expert_bytes: rb * t.ne[1] }
+    QW { off: t.file_off, abs: t.file_off, nbytes: t.nbytes, ch: 0, row_bytes: rb as u32, ty: t.ty, rows: t.ne[1] as u32, k: t.ne[0] as u32, expert_bytes: rb * t.ne[1] }
 }
+
+impl QW {
+    /// bytes of the file the tensor (all its experts) covers
+    fn span(&self) -> (u64, u64) { (self.abs, self.nbytes) }
+}
+
 
 pub struct Layer {
     pub swa: bool,
@@ -289,6 +303,18 @@ pub struct Layer {
     pub k_conv_t: u32, pub v_conv_t: u32, pub attn_post_conv_t: u32, pub ffn_post_conv_t: u32,
     pub router: u32, pub exp_bias: u32,
     pub gu: QW, pub dn: QW,
+}
+
+impl Layer {
+    /// every tensor the layer's dispatches read from the weight buffer
+    fn qws_mut(&mut self) -> Vec<&mut QW> {
+        let mut v = vec![&mut self.wq, &mut self.wgate, &mut self.wk, &mut self.wv, &mut self.wo, &mut self.wrel, &mut self.wsink, &mut self.gu, &mut self.dn];
+        if let Some(q) = self.kconvp.as_mut() { v.push(q); }
+        if let Some(q) = self.vconvp.as_mut() { v.push(q); }
+        v
+    }
+    /// the weight chunk holding the layer's tensors
+    #[inline] pub(crate) fn ch(&self) -> u16 { self.gu.ch }
 }
 
 pub struct LoopW { pub msg_query: u32, pub down: [u32; 4], pub gain: [u32; 4], pub forget: [u32; 4] }
@@ -392,7 +418,11 @@ impl VecAlloc {
 pub struct Engine {
     pub g: Gguf,
     pub gpu: Gpu,
-    pub(crate) w: Buf, pub pb: Buf, pub cs: Buf, pub toks: Buf, pub(crate) ctr: Buf,
+    /// weight chunk 0 (the only chunk when the device holds the file in one buffer); every kernel reads weights from buffer 0
+    pub(crate) w: Buf,
+    /// all weight chunks, and their (file offset, length): a dispatch binds the chunk of the tensors it reads (`wsel`)
+    pub(crate) wx: Vec<Buf>, pub(crate) wchunks: Vec<(usize, usize)>, wcur: Cell<u16>,
+    pub pb: Buf, pub cs: Buf, pub toks: Buf, pub(crate) ctr: Buf,
     /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
     act: std::cell::RefCell<Buf>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
@@ -504,8 +534,8 @@ impl Engine {
         let tok_norm = pb.f32(&g, "token_embd_norm.weight");
         let output_norm = pb.f32(&g, "output_norm.weight");
         let output_res_query = pb.f32(&g, "output_res_query.weight");
-        let tok_embd = qw(&g, "token_embd.weight");
-        let output = qw(&g, "output.weight");
+        let mut tok_embd = qw(&g, "token_embd.weight");
+        let mut output = qw(&g, "output.weight");
         assert_eq!(tok_embd.ty, T_Q4_K);
         assert_eq!(output.ty, T_Q6_K);
         let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
@@ -514,7 +544,36 @@ impl Engine {
         let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"));
         let kvb = if kv8 { 1 } else { 2 };
         let gpu = Gpu::new(&src, KERNELS);
-        let w = gpu.buffer_nocopy(g.map, g.map_len);
+        // weight buffers: one over the whole mapping when the device allows a buffer that large, else several chunks
+        let wchunks = {
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let mut limit = gpu.max_buffer_len() / page * page;
+            if let Ok(v) = std::env::var("INK_WEIGHT_CHUNK_GIB") {
+                let gib: f64 = v.parse().unwrap_or_else(|_| panic!("INK_WEIGHT_CHUNK_GIB={v}: not a number"));
+                limit = limit.min(((gib * (1u64 << 30) as f64) as usize / page * page).max(page));
+            }
+            // one group per layer, one for the embedding, one for the head: no dispatch reads across them
+            let mut groups: Vec<Vec<(u64, u64)>> = layers.iter_mut().map(|l: &mut Layer| l.qws_mut().into_iter().map(|q| q.span()).collect()).collect();
+            groups.push(vec![tok_embd.span()]);
+            groups.push(vec![output.span()]);
+            let (chunks, of_group) = crate::wchunk::plan(&groups, g.map_len, limit, page)
+                .unwrap_or_else(|e| panic!("[inkling] cannot load {path}: {e} (device maxBufferLength {:.2} GiB)", gpu.max_buffer_len() as f64 / (1u64 << 30) as f64));
+            let rebase = |q: &mut QW, ch: usize| { q.ch = ch as u16; q.off = q.abs - chunks[ch].start as u64; };
+            for (i, l) in layers.iter_mut().enumerate() { for q in l.qws_mut() { rebase(q, of_group[i]); } }
+            rebase(&mut tok_embd, of_group[N_PHYS]);
+            rebase(&mut output, of_group[N_PHYS + 1]);
+            if chunks.len() > 1 {
+                let sizes: Vec<String> = chunks.iter().map(|c| format!("{:.2}", c.len as f64 / (1u64 << 30) as f64)).collect();
+                eprintln!("[inkling] weights in {} Metal buffers (maxBufferLength {:.2} GiB, limit {:.2} GiB): {} GiB",
+                          chunks.len(), gpu.max_buffer_len() as f64 / (1u64 << 30) as f64, limit as f64 / (1u64 << 30) as f64, sizes.join(" + "));
+            } else {
+                eprintln!("[inkling] weights in 1 Metal buffer ({:.2} GiB)", chunks[0].len as f64 / (1u64 << 30) as f64);
+            }
+            chunks
+        };
+        let wx: Vec<Buf> = wchunks.iter().map(|c| gpu.buffer_nocopy(unsafe { g.map.add(c.start) }, c.len)).collect();
+        let w = wx[0].clone();
+        let wchunks: Vec<(usize, usize)> = wchunks.iter().map(|c| (c.start, c.len)).collect();
         pb.data.extend(std::iter::repeat(0u8).take(128 * NREL * 4));   // k_attn_h reads up to 95 rows past a relative-bias table
         let pbuf = gpu.buffer_with(&pb.data);
 
@@ -563,7 +622,7 @@ impl Engine {
             situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
-            g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
+            g, gpu, w, wx, wchunks, wcur: Cell::new(0), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
@@ -997,6 +1056,7 @@ impl Engine {
             t.pending.borrow_mut()[h] = Some(ocb);
             t.half.set(h ^ 1);
             self.bind(&cx.e);
+            self.wsel(&cx.e, self.wcur.get());     // the new encoder carries on inside the same layer
         }
         // whatever last used this half must be finished before it is overwritten
         let h = t.half.get();
@@ -1293,6 +1353,7 @@ impl Engine {
             e.pso(&self.gpu.pso(name));
             let mut bytes = 0usize;
             for l in 0..N_PHYS {
+            self.wsel_layer(&e, l);
                 for chunk in 0..4 {
                     let gu = &self.layers[l].gu;
                     let off = gu.off + ((rep * 4 + chunk) % 16) as u64 * 8 * gu.expert_bytes;
@@ -1330,6 +1391,7 @@ impl Engine {
             let mut bytes = 0usize;
             let mut sels = Vec::new();
             for l in 0..N_PHYS {
+            self.wsel_layer(&e, l);
                 if only_type != 0 && self.layers[l].dn.ty != only_type { continue; }
                 for it in 0..4 {
                     let dn = &self.layers[l].dn;
@@ -1365,15 +1427,19 @@ impl Engine {
         struct TouchArgs { lo: u32, hi: u32, n16: u32, pad: u32 }
         let t0 = std::time::Instant::now();
         let chunk = 1usize << 30;
-        let mut off = 0usize;
         let cb = self.gpu.cmd();
         let e = Enc::new(&cb); self.bind(&e);
         e.pso(&self.gpu.pso("k_touch"));
-        while off < self.g.file_len {
-            let n = chunk.min(self.g.file_len - off) / 16;
-            let ta = TouchArgs { lo: off as u32, hi: (off >> 32) as u32, n16: n as u32, pad: 0 };
-            e.bytes(&ta, 5); e.dispatch((4096, 1, 1), 256);
-            off += chunk;
+        for (ci, &(start, len)) in self.wchunks.iter().enumerate() {
+            self.wsel(&e, ci as u16);
+            let len = len.min(self.g.file_len.saturating_sub(start));
+            let mut off = 0usize;
+            while off < len {
+                let n = chunk.min(len - off) / 16;
+                let ta = TouchArgs { lo: off as u32, hi: (off >> 32) as u32, n16: n as u32, pad: 0 };
+                e.bytes(&ta, 5); e.dispatch((4096, 1, 1), 256);
+                off += chunk;
+            }
         }
         e.end(); cb.commit(); cb.waitUntilCompleted();
         eprintln!("[inkling] warmed {:.1} GiB of weights in {:.0?}", self.g.file_len as f64 / (1u64 << 30) as f64, t0.elapsed());
@@ -1409,6 +1475,7 @@ impl Engine {
             self.bind(&e);
             let mut bytes = 0usize;
             for l in 0..N_PHYS {
+            self.wsel_layer(&e, l);
                 for it in 0..2 {
                     let sel = ar.logits + 100000 + ((l * 2 + it) as u32) * 16;
                     unsafe { for k in 0..TOPK {
@@ -1462,6 +1529,7 @@ impl Engine {
             let mut flops = 0.0;
             for l in &self.layers {
                 let w = &l.wq;
+                self.wsel(&e, w.ch);
                 let sg = GSeg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
                                 in_off: b.inp[0], out_off: b.gain_o[0], ldo: w.rows, ..Default::default() };
                 e.pso(&self.gpu.pso(name)); e.bytes(&sg, 5); e.bytes(&tt, 9);
@@ -1489,6 +1557,7 @@ impl Engine {
                 let e = Enc::new(&cb);
                 self.bind(&e);
                 for l in &self.layers {
+                self.wsel(&e, l.ch());
                     for (c, (name, _, tg)) in MOE_CLS.iter().enumerate() {
                         let g = if which == 0 { MoeGemmHArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
@@ -1556,6 +1625,7 @@ impl Engine {
                 let cb = self.gpu.cmd();
                 let e = Enc::new(&cb);
                 self.bind(&e);
+                self.wsel(&e, w.ch);
                 let tt = t as u32;
                 for _ in 0..8 {
                     let sg = GSeg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
@@ -1590,6 +1660,7 @@ impl Engine {
             let mut flops = 0.0;
             for l in &self.layers {
                 let w = &l.wq;
+                self.wsel(&e, w.ch);
                 let sg = GSeg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
                                 in_off: b.inp[0], out_off: b.gain_o[0], ldo: w.rows, ..Default::default() };
                 e.pso(&self.gpu.pso(name)); e.bytes(&sg, 5); e.bytes(&tt, 9);
@@ -1624,6 +1695,7 @@ impl Engine {
                 e.pso(&self.gpu.pso(name));
                 for l in 0..6 {
                     let w = &self.layers[l].gu;
+                    self.wsel(&e, w.ch);
                     let a = BatchProbeArgs { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, expert_bytes: w.expert_bytes as u32, row_bytes: w.row_bytes,
                                              wtype: w.ty, nrows: w.rows, k: w.k, xh_off: b.xh[0], out_off: b.vec(0), cnt: cnt as u32, nexp: nexp as u32, pad: 0 };
                     e.bytes(&a, 5);
@@ -1658,6 +1730,7 @@ impl Engine {
                 e.pso(&self.gpu.pso(name));
                 for l in 0..6 {
                     let w = &self.layers[l].dn;
+                    self.wsel(&e, w.ch);
                     let a = BatchProbeArgs { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, expert_bytes: w.expert_bytes as u32, row_bytes: w.row_bytes,
                                              wtype: w.ty, nrows: w.rows, k: w.k, xh_off: b.xh[0], out_off: b.vec(0), cnt: cnt as u32, nexp: nexp as u32, pad: 0 };
                     e.bytes(&a, 5);
@@ -1705,6 +1778,7 @@ impl Engine {
             let mut best = f64::MAX;
             for rep in 0..4 {
                 let cb = self.gpu.cmd(); let e = Enc::new(&cb); self.bind(&e);
+                self.wsel(&e, self.output.ch);
                 e.buf(&logits_buf, 0, 2);
                 let xbytes = (bt * E * 2).div_ceil(256) * 256;
                 let mut sg = Self::hseg(w, 0, (xbytes / 4) as u32);
@@ -1737,6 +1811,14 @@ impl Engine {
     pub(crate) fn act_buf(&self) -> std::cell::Ref<'_, Buf> {
         self.act.borrow()
     }
+
+    /// Bind weight chunk `ch` at index 0. Every dispatch that reads a tensor must have the chunk of that tensor bound: callers
+    /// select at the embedding, at the start of each layer and at the head. A no-op while the file is one buffer.
+    #[inline] pub(crate) fn wsel(&self, e: &Enc, ch: u16) {
+        if self.wx.len() > 1 { self.wcur.set(ch); e.buf(&self.wx[ch as usize], 0, 0); }
+    }
+    /// bind the chunk holding physical layer `ip`
+    #[inline] pub(crate) fn wsel_layer(&self, e: &Enc, ip: usize) { self.wsel(e, self.layers[ip].ch()); }
 
     fn bind(&self, e: &Enc) {
         e.buf(&self.w, 0, 0);
@@ -1846,6 +1928,7 @@ impl Engine {
     fn encode_step_cx(&self, cx: &mut Cx, pos: usize, logits: bool, argmax: bool) {
         let e = &cx.e;
         self.bind(e);
+        self.wsel(e, self.tok_embd.ch);
         let ar = self.ar;
         // embedding -> vec 0 (x0)
         let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
@@ -1876,6 +1959,7 @@ impl Engine {
             let mut st = blocks.clone(); st.push(cur);
             let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
             self.mix(e, C_OMIX, &[j]);
+            self.wsel(e, self.output.ch);
             self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
         }
         if logits && argmax {
@@ -1893,6 +1977,7 @@ impl Engine {
         self.done.set(self.done.get() + 1);
         let e = &cx.e;
         let l = &self.layers[ip];
+        self.wsel(e, l.ch());
         let ar = self.ar;
         let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
         let cs_slot = (slot * NCH * 3) as u32;
@@ -2183,6 +2268,7 @@ impl Engine {
         assert!(t <= self.ba.get().cap, "batch arena: call ensure_batch() first");
         let e = Enc::new(cb);
         self.bind(&e);
+        self.wsel(&e, self.tok_embd.ch);
         let b = self.ba.get();
         let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
                              norm_off: self.tok_norm, out0: b.vec(0), out1: b.vec(0), tok_index: p0 as u32, eps: self.eps };
@@ -2214,6 +2300,7 @@ impl Engine {
             st.push(b.vec(cur) + last);
             let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
             self.mix(&e, C_OMIX, &[j]);
+            self.wsel(&e, self.output.ch);
             self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
             if argmax {
                 let nparts = 128u32;
@@ -2229,6 +2316,7 @@ impl Engine {
     fn layer_b(&self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
                msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], ts: usize) -> usize {
         let l = &self.layers[ip];
+        self.wsel(e, l.ch());
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
         let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);

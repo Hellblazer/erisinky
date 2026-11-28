@@ -798,6 +798,7 @@ impl<'a> BatchEngine<'a> {
         let eng = self.eng;
 
         // 1. Embedding -> vec(0)
+        eng.wsel(&e, eng.tok_embd.ch);
         let ea = EmbedArgs {
             emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32, row_bytes: eng.tok_embd.row_bytes,
             norm_off: eng.tok_norm, out0: d.vec(0), out1: d.vec(0), tok_index: 0, eps: eng.eps,
@@ -833,6 +834,7 @@ impl<'a> BatchEngine<'a> {
 
         // 4. lm_head + greedy argmax OR vocab-sliced GPU top-k/top-p sampler -> writes next token ids to toks[tok_out_idx]
         e.buf(&self.toks[tok_out_idx], 0, 6);
+        eng.wsel(&e, eng.output.ch);
         let w = &eng.output;
         match sample {
             Some(sc) if !sc.greedy() => {
@@ -887,6 +889,7 @@ impl<'a> BatchEngine<'a> {
     ) -> usize {
         let eng = self.eng;
         let l = &eng.layers[ip];
+        eng.wsel(e, l.ch());
         let d = self.da;
         let ctl = msg.map(|_| &eng.loops[ip - LOOP_START]);
         let es = E as u32;
@@ -1302,6 +1305,7 @@ impl<'a> BatchEngine<'a> {
         e.buf(&pmeta, 0, 7);
 
         let d = self.da;
+        eng.wsel(&e, eng.tok_embd.ch);
         let ea = EmbedArgs {
             emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32, row_bytes: eng.tok_embd.row_bytes,
             norm_off: eng.tok_norm, out0: d.vec(0), out1: d.vec(0), tok_index: 0, eps: eng.eps,
@@ -1345,6 +1349,7 @@ impl<'a> BatchEngine<'a> {
             };
             self.go(&e, C_OMIX, "k_out_mix_gather", &oma, (n_fin, 1, 1), 32);
             e.buf(&out_tok_buf, 0, 6);
+            eng.wsel(&e, eng.output.ch);
             let w = &eng.output;
             match sample {
                 Some(sc) if !sc.greedy() => {
@@ -1410,6 +1415,7 @@ impl<'a> BatchEngine<'a> {
     ) -> usize {
         let eng = self.eng;
         let l = &eng.layers[ip];
+        eng.wsel(e, l.ch());
         let d = self.da;
         let ctl = msg.map(|_| &eng.loops[ip - LOOP_START]);
         let es = E as u32;
@@ -1874,6 +1880,7 @@ impl<'a> BatchEngine<'a> {
         let cb = eng.gpu.cmd();
         let e = Enc::new(&cb);
         self.bind_batch(&e, 0, 0);
+        eng.wsel(&e, eng.tok_embd.ch);
         let ea = EmbedArgs {
             emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32, row_bytes: eng.tok_embd.row_bytes,
             norm_off: eng.tok_norm, out0: d.vec(0), out1: d.vec(0), tok_index: 0, eps: eng.eps,
@@ -1914,6 +1921,7 @@ impl<'a> BatchEngine<'a> {
             let cb2 = eng.gpu.cmd();
             let e2 = Enc::new(&cb2);
             self.bind_batch(&e2, 0, 0);
+            eng.wsel(&e2, eng.output.ch);
             let la = LmHeadArgs {
                 w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty,
                 n_vocab: eng.n_vocab as u32, k: w.k, xh_off: d.fh, part_off: d.slice_buf,

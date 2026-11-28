@@ -843,6 +843,7 @@ impl MoEOptBench {
             emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32, row_bytes: eng.tok_embd.row_bytes,
             norm_off: eng.tok_norm, out0: da.vec(0), out1: da.vec(0), tok_index: 0, eps: eng.eps,
         };
+        eng.wsel(&e, eng.tok_embd.ch);
         enc_go(eng, &e, skip, C_EMBED, "k_embed", &ea, (b_len, 1, 1), 256);
 
         let mut va = VecAlloc { next: 1, n: B_NVEC };
@@ -851,6 +852,7 @@ impl MoEOptBench {
 
         let run_layer = |slot: usize, ip: usize, cur_v: usize, blks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]| -> usize {
             let l = &eng.layers[ip];
+            eng.wsel(&e, l.ch());
             let ctl = msg.map(|_| &eng.loops[ip - LOOP_START]);
             let es = E as u32;
 
@@ -999,6 +1001,7 @@ impl MoEOptBench {
         enc_mix_b(eng, &e, skip, C_OMIX, &[jo], b_len);
 
         e.buf(toks_out, 0, 6);
+        eng.wsel(&e, eng.output.ch);
         let w = &eng.output;
         let nvch = eng.n_vocab.div_ceil(LM_VCHUNK);
         let la = LmHeadArgs {
@@ -1081,8 +1084,10 @@ pub fn run_bench_moe_opt(eng: &Engine, batches: &[usize], max_mem_gb: Option<f64
                 emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32, row_bytes: eng.tok_embd.row_bytes,
                 norm_off: eng.tok_norm, out0: da.vec(0), out1: da.vec(0), tok_index: 0, eps: eng.eps,
             };
+            eng.wsel(&e, eng.tok_embd.ch);
             enc_go(eng, &e, 0, C_EMBED, "k_embed", &ea, (b_chk, 1, 1), 256);
             let l = &eng.layers[0];
+            eng.wsel(&e, l.ch());
             let mut jf = eng.mix_job_off(&[da.vec(0)], l.ffn_res_query as i32, 1, &[da.fin], &[l.ffn_norm as i32], E as u32);
             jf.hout[0] = da.fh as i32; jf.nof32 = 1;
             enc_mix_b(eng, &e, 0, C_MIXF, &[jf], b_chk);
@@ -3319,6 +3324,7 @@ impl<'a> Kv256kPool<'a> {
                 emb_lo: self.eng.tok_embd.off as u32, emb_hi: (self.eng.tok_embd.off >> 32) as u32, row_bytes: self.eng.tok_embd.row_bytes,
                 norm_off: self.eng.tok_norm, out0: da.vec(0), out1: da.vec(0), tok_index: 0, eps: self.eng.eps,
             };
+            self.eng.wsel(&e, self.eng.tok_embd.ch);
             enc_go(self.eng, &e, 0, C_EMBED, "k_embed", &ea, (t, 1, 1), 256);
 
             let mut va = VecAlloc { next: 1, n: B_NVEC };
@@ -3328,6 +3334,7 @@ impl<'a> Kv256kPool<'a> {
 
             let run_chunk_layer = |slot: usize, ip: usize, cur_v: usize, blks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]| -> usize {
                 let l = &self.eng.layers[ip];
+                self.eng.wsel(&e, l.ch());
                 let ctl = msg.map(|_| &self.eng.loops[ip - LOOP_START]);
                 let es = E as u32;
 
@@ -3713,6 +3720,7 @@ impl<'a> Kv256kPool<'a> {
                 tok_index: 0,
                 eps: self.eng.eps,
             };
+            self.eng.wsel(&e, self.eng.tok_embd.ch);
             enc_go(self.eng, &e, 0, C_EMBED, "k_embed", &ea, (t, 1, 1), 256);
 
             let mut va = VecAlloc { next: 1, n: B_NVEC };
@@ -3721,6 +3729,7 @@ impl<'a> Kv256kPool<'a> {
 
             let run_chunk_layer = |slot: usize, ip: usize, cur_v: usize, blks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]| -> usize {
                 let l = &self.eng.layers[ip];
+                self.eng.wsel(&e, l.ch());
                 let ctl = msg.map(|_| &self.eng.loops[ip - LOOP_START]);
                 let es = E as u32;
 
@@ -4119,6 +4128,7 @@ impl<'a> Kv256kPool<'a> {
             emb_lo: self.eng.tok_embd.off as u32, emb_hi: (self.eng.tok_embd.off >> 32) as u32, row_bytes: self.eng.tok_embd.row_bytes,
             norm_off: self.eng.tok_norm, out0: da.vec(0), out1: da.vec(0), tok_index: 0, eps: self.eng.eps,
         };
+        self.eng.wsel(&e, self.eng.tok_embd.ch);
         enc_go(self.eng, &e, skip, C_EMBED, "k_embed", &ea, (b_len, 1, 1), 256);
 
         let max_pos = sessions.iter().map(|s| s.pos).max().unwrap_or(0);
@@ -4137,6 +4147,7 @@ impl<'a> Kv256kPool<'a> {
 
         let run_dec_layer = |slot: usize, ip: usize, cur_v: usize, blks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]| -> usize {
             let l = &self.eng.layers[ip];
+            self.eng.wsel(&e, l.ch());
             let ctl = msg.map(|_| &self.eng.loops[ip - LOOP_START]);
             let es = E as u32;
 
@@ -4348,6 +4359,7 @@ impl<'a> Kv256kPool<'a> {
 
         if run_argmax {
             e.buf(&self.toks[tok_out_idx], 0, 6);
+            self.eng.wsel(&e, self.eng.output.ch);
             let w = &self.eng.output;
             let nvch = self.eng.n_vocab.div_ceil(LM_VCHUNK);
             let la = LmHeadArgs {
@@ -4395,6 +4407,7 @@ impl<'a> Kv256kPool<'a> {
 
         let run_layer_mv = |slot: usize, ip: usize, cur_v: usize, blks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]| -> usize {
             let l = &self.eng.layers[ip];
+            self.eng.wsel(e, l.ch());
             let ctl = msg.map(|_| &self.eng.loops[ip - LOOP_START]);
 
             // 1. Attention inputs: depth mix (+ loop controllers via k_mv + k_ctrl_apply)
@@ -4652,6 +4665,7 @@ impl<'a> Kv256kPool<'a> {
             &st, self.eng.output_res_query as i32, 1, &[da.b1_fout], &[self.eng.output_norm as i32], 0,
         );
         enc_mix_mv(self.eng, e, skip, C_OMIX, &[jo]);
+        self.eng.wsel(e, self.eng.output.ch);
         enc_mv(self.eng, e, skip, C_LMHEAD, &[Engine::seg(&self.eng.output, da.b1_fout, da.b1_logits)]);
 
         if run_argmax {
@@ -4707,6 +4721,7 @@ impl<'a> Kv256kPool<'a> {
                 let cb2 = self.eng.gpu.cmd();
                 let e2 = Enc::new(&cb2);
                 e2.buf(&self.eng.w, 0, 0);
+                self.eng.wsel(&e2, self.eng.output.ch);
                 e2.buf(&self.act, 0, 2);
                 let la = LmHeadArgs {
                     w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty,

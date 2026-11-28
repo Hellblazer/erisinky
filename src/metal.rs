@@ -43,6 +43,9 @@ impl Gpu {
         p
     }
 
+    /// largest buffer the device can create
+    pub fn max_buffer_len(&self) -> usize { self.dev.maxBufferLength() }
+
     pub fn buffer(&self, len: usize) -> Buf {
         self.dev.newBufferWithLength_options(len.max(16), MTLResourceOptions::StorageModeShared).expect("alloc buffer")
     }
