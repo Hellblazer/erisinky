@@ -14,6 +14,7 @@ use crate::engine::{
     slot_of, Engine, Prune, EXT, HD, LOOP_END, LOOP_START, NEXP, NH, NKV, N_PASS, N_PHYS, N_SLOT,
     TOPK,
 };
+use crate::metal::CmdBufWait;
 use crate::tokenizer::Tokenizer;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -138,7 +139,7 @@ pub fn run_kv_probe(
         let cb = eng.gpu.cmd();
         eng.encode_prefill(&cb, p0, t, p0 + t == n, false);
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         p0 += t;
     }
     let pf_sec = t_pf.elapsed().as_secs_f64();
@@ -169,7 +170,7 @@ pub fn run_kv_probe(
         let cb = eng.gpu.cmd();
         eng.encode_prefill(&cb, n, d, false, false);
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         eng.restore(&snap);
         true
     } else {
@@ -957,7 +958,7 @@ fn run_reference_decode(
         let cb = eng.gpu.cmd();
         eng.encode_step(&cb, n + i, true, false);
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         let lg: Vec<f32> = eng
             .logits()
             .iter()
@@ -1001,7 +1002,7 @@ fn eval_decode_no_restore(
         let cb = eng.gpu.cmd();
         eng.encode_step(&cb, n + i, true, false);
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         for (dst, &raw) in lg.iter_mut().zip(eng.logits().iter()) {
             *dst = softcap_f32(raw, eng.softcap);
         }
@@ -3431,7 +3432,7 @@ fn probe_sparse(
                 let cb = eng.gpu.cmd();
                 eng.encode_step(&cb, n + step_i, true, false);
                 cb.commit();
-                cb.waitUntilCompleted();
+                cb.wait_ok();
                 for (dst, &raw) in lg.iter_mut().zip(eng.logits().iter()) {
                     *dst = softcap_f32(raw, eng.softcap);
                 }
@@ -3940,7 +3941,7 @@ fn probe_zipf(
         let cb = eng.gpu.cmd();
         eng.encode_step(&cb, pos, false, false);
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         prompt_routes.push(eng.routes());
     }
     let pf_r_sec = t0.elapsed().as_secs_f64();
