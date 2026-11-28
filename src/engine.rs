@@ -50,6 +50,8 @@ struct Tier {
     /// this step's file reads in execution order, and the round (staging half fill) that is loaded
     plan: RefCell<Vec<Chunk>>, execs: RefCell<Vec<ExecPlan>>, loaded: Cell<usize>,
     pub read_bytes: Cell<u64>, pub read_time: Cell<std::time::Duration>, unaligned: Cell<bool>,
+    /// the intermediate command buffers of the steps in flight (see `CmdLog`)
+    mids: CmdLog,
 }
 #[derive(Clone, Copy)]
 struct Chunk { exec: usize, kind: usize, i: usize, c0: usize, c1: usize, round: usize, off: usize, sp0: usize, ns: usize, kps: usize }
@@ -612,7 +614,7 @@ impl Engine {
                         min_n: std::env::var("INK_TIER_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(512),
                         stg: RefCell::new(gpu.buffer(16384)), half: Cell::new(0), pending: RefCell::new([None, None]),
                         plan: RefCell::new(Vec::new()), execs: RefCell::new(Vec::new()), loaded: Cell::new(usize::MAX),
-                        read_bytes: Cell::new(0), read_time: Cell::new(Default::default()), unaligned: Cell::new(false) })
+                        read_bytes: Cell::new(0), read_time: Cell::new(Default::default()), unaligned: Cell::new(false), mids: CmdLog::default() })
         } else { None };
         let eng = Engine {
             eps: g.f(&a("attention.layer_norm_rms_epsilon")) as f32,
@@ -633,7 +635,6 @@ impl Engine {
             max_ctx, n_vocab,
         };
         let mut eng = eng;
-        eng.check_working_set();
         eng.ensure_batch(64);
         let ok = !eng.hgemm || eng.layout_ok();
         eng.release_batch();
@@ -642,44 +643,8 @@ impl Engine {
             eng.hgemm = false;
         }
         if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
+        eng.gpu.check_working_set();
         eng
-    }
-
-    /// Refuse to continue when the weights plus the K/V cache and prefill scratch planned for `max_ctx` do not fit in the
-    /// device's working set. Metal does not fail an over-committed buffer at creation: the command buffers fail later, and
-    /// before l6ql the engine never looked, so a 24 GB Mac at the default wired limit produced wrong output with no error.
-    /// The plan is the single-stream engine's: modes that keep their K/V in their own pool (batch, kv256k) overstate it by
-    /// the legacy cache, and `INK_ALLOW_OVERCOMMIT=1` lets them (or a deliberate overcommit) through with a warning.
-    /// `INK_WORKING_SET_GIB` simulates a device with that working set (a test hook).
-    fn check_working_set(&self) {
-        let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
-        let weights: usize = self.wchunks.iter().map(|c| c.1).sum();
-        let params = self.pb.length();
-        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        let n_full = N_SLOT - n_swa;
-        let per_pos = |n: usize| n * 2 * NKV * HD * self.kvb;      // bytes per cached position across `n` slots
-        let kv = if self.tier.is_some() {
-            per_pos(n_swa) * self.max_ctx.min(EXT)      // --kv-disk keeps only the hot rings in memory
-        } else {
-            per_pos(n_swa) * self.max_ctx.min(EXT) + per_pos(n_full) * self.max_ctx
-        };
-        // the prefill arena for the largest chunk replaces the decode arena while a prefill runs
-        let scratch = BArena::new(self.ar.total, self.chunk.div_ceil(64) * 64, self.hgemm, self.kvb).end as usize * 4;
-        let misc = (self.max_ctx + 8) * 4 + N_SLOT * NCH * 3 * 4 + 4096 * 4;
-        let need = weights + params + kv + scratch + misc;
-        let budget = self.gpu.working_set_bytes();
-        if need <= budget { return; }
-        let msg = format!(
-            "planned GPU memory {:.2} GiB (weights {:.2} + params {:.2} + K/V at {} tokens {:.2} + prefill scratch {:.2}) exceeds the working set \
-             {:.2} GiB{}: Metal would fail the work and return wrong output. Raise iogpu.wired_limit_mb, reduce context (-c), or set INK_ALLOW_OVERCOMMIT=1 to run anyway",
-            gib(need), gib(weights), gib(params), self.max_ctx, gib(kv), gib(scratch), gib(budget),
-            if std::env::var("INK_WORKING_SET_GIB").is_ok() { " (INK_WORKING_SET_GIB)" } else { "" });
-        if std::env::var("INK_ALLOW_OVERCOMMIT").map_or(false, |v| v == "1") {
-            eprintln!("[inkling] WARNING: {msg}");
-        } else {
-            eprintln!("[inkling] error: {msg}");
-            std::process::exit(2);
-        }
     }
 
     /// (k_base, v_base, cap) of a slot's K/V inside its buffer (offsets in cache elements: fp16, or bytes with --kv8)
@@ -727,6 +692,7 @@ impl Engine {
         assert!(n_full * 2 * NKV * n * HD < u32::MAX as usize, "single-stream dense KV cache ({n} tok) exceeds 32-bit offsets; use 64-bit Kv256kPool for 256K+");
         grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
         grow(&self.kv_full, &self.full_cap, n, self.max_ctx, n_full);
+        self.gpu.check_working_set();
     }
     /// Allocate (or enlarge) the batch arena for a prefill of `t` tokens. Nothing may be in flight on the GPU.
     pub fn ensure_batch(&self, t: usize) {
@@ -735,6 +701,7 @@ impl Engine {
         let nb = BArena::new(self.ar.total, t, self.hgemm, self.kvb);
         self.realloc_act(nb.end as usize * 4);
         self.ba.set(nb);
+        self.gpu.check_working_set();
     }
     /// Allocate everything a prefill of `t` tokens ending at context length `n` needs and let the GPU map it now.
     /// The first use of a new buffer costs ~20 ms per GiB; a caller that knows its prompt before it starts the clock
@@ -754,6 +721,7 @@ impl Engine {
         e.barrier();
         self.bind_kv(&e, false); e.dispatch((1, 1, 1), 32);
         e.end(); cb.commit(); cb.wait_ok();
+        self.gpu.check_working_set();
     }
     /// Release the engine's own K/V buffers back to minimum size (e.g. after copying prefix KV into BatchEngine). GPU idle.
     pub fn shrink_kv(&self) {
@@ -891,6 +859,13 @@ impl Engine {
     fn tier_wait(&self) {
         let t = self.tier.as_ref().unwrap();
         for p in t.pending.borrow_mut().iter_mut() { if let Some(cb) = p.take() { cb.wait_ok(); } }
+        t.mids.check_ok();
+    }
+    /// Wait for a step's final command buffer (`step`'s result), then check the intermediate buffers of the `--kv-disk` tier,
+    /// which are complete by queue order. Every wait on a `step` result goes through here.
+    pub fn wait_step(&self, cb: &CmdBuf) {
+        cb.wait_ok();
+        if let Some(t) = &self.tier { t.mids.check_ok(); }
     }
     /// Start keeping only the newest positions in memory: `n` positions are cached, in the normal layout. GPU idle.
     fn tier_enter(&self, n: usize) {
@@ -993,6 +968,7 @@ impl Engine {
         }
         if s > t.stg.borrow().length() { *t.stg.borrow_mut() = self.gpu.buffer(s); t.half.set(0); }
         t.next.set(pos + 64);
+        self.gpu.check_working_set();
     }
     /// One decode step, committed: returns the command buffer whose completion means the step is done.
     pub fn step(&self, pos: usize, logits: bool, argmax: bool) -> CmdBuf {
@@ -1090,6 +1066,7 @@ impl Engine {
             oe.end();
             let ocb = cx.cb.replace(ncb).unwrap();
             ocb.commit();
+            t.mids.push(&ocb);     // the caller waits only the step's final buffer; Engine::wait_step checks these
             let h = t.half.get();
             t.pending.borrow_mut()[h] = Some(ocb);
             t.half.set(h ^ 1);

@@ -276,7 +276,8 @@ fn check(o: &Opts) {
             }
         } else if kv_disk {
             eng.gen_reserve(pos);
-            eng.step(pos, true, false).wait_ok();
+            let cbs = eng.step(pos, true, false);
+            eng.wait_step(&cbs);
         } else { eng.encode_step(&cb, pos, true, false); }
         cb.commit();
         cb.wait_ok();
@@ -467,6 +468,7 @@ fn vcost(o: &Opts) {
 
 fn main() {
     let (cmd, o) = parse();
+    if let Err(e) = metal::WorkingSetPolicy::from_env() { eprintln!("[inkling] error: {e}"); std::process::exit(2); }
     match cmd.as_str() {
         "check" => check(&o),
         "debug" => debug(&o),

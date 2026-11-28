@@ -4,6 +4,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -17,6 +18,8 @@ pub struct Gpu {
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     lib: Retained<ProtocolObject<dyn MTLLibrary>>,
     psos: std::cell::RefCell<HashMap<String, Pso>>,
+    ws: WorkingSetPolicy,
+    ws_warned: Cell<bool>,
 }
 
 impl Gpu {
@@ -29,7 +32,8 @@ impl Gpu {
         let lib = dev
             .newLibraryWithSource_options_error(&NSString::from_str(src), Some(&opts))
             .unwrap_or_else(|e| panic!("Metal compile failed:\n{}", e.localizedDescription()));
-        let g = Gpu { dev, queue, lib, psos: Default::default() };
+        let ws = WorkingSetPolicy::from_env().unwrap_or_else(|e| panic!("{e}"));
+        let g = Gpu { dev, queue, lib, psos: Default::default(), ws, ws_warned: Cell::new(false) };
         for k in kernels { g.pso(k); }
         g
     }
@@ -46,16 +50,24 @@ impl Gpu {
     /// largest buffer the device can create
     pub fn max_buffer_len(&self) -> usize { self.dev.maxBufferLength() }
 
-    /// The working-set budget the load check compares against: the device's recommendedMaxWorkingSetSize, or
+    /// The working-set budget the allocation check compares against: the device's recommendedMaxWorkingSetSize, or
     /// `INK_WORKING_SET_GIB` (a test hook that simulates a smaller device).
     pub fn working_set_bytes(&self) -> usize {
-        match std::env::var("INK_WORKING_SET_GIB") {
-            Ok(v) => {
-                let gib: f64 = v.parse().unwrap_or_else(|_| panic!("INK_WORKING_SET_GIB={v}: not a number"));
-                (gib * GIB) as usize
-            }
-            Err(_) => self.dev.recommendedMaxWorkingSetSize() as usize,
-        }
+        self.ws.override_bytes.unwrap_or(self.dev.recommendedMaxWorkingSetSize() as usize)
+    }
+
+    /// Compare what the device has actually allocated to this process (`currentAllocatedSize`, which counts the no-copy
+    /// weight buffers: measured on macOS 26, a 4 GiB file mapping wrapped by `newBufferWithBytesNoCopy` adds 4 GiB) with
+    /// the working-set budget. Over it, warn once: the working set is a hint, not a limit, and many configurations run
+    /// above it, so this is not a prediction of failure; a failing command buffer is still caught by `wait_ok`.
+    /// `INK_STRICT_WORKING_SET=1` makes it fatal instead. Call after allocations settle (not between a grow and the
+    /// release of the buffer it replaces), e.g. after load and after a K/V or prefill-arena grow.
+    pub fn check_working_set(&self) {
+        let used = self.dev.currentAllocatedSize() as usize;
+        let Some(msg) = working_set_report(used, self.working_set_bytes(), self.ws.override_bytes.is_some()) else { return };
+        if self.ws.strict { fatal(&format!("{msg}; refusing to continue (INK_STRICT_WORKING_SET=1)")); }
+        if !self.ws_warned.replace(true) { eprintln!("[inkling] WARNING: {msg}. This is a warning, not a failure: the working set is a hint and many runs complete above it. \
+            If output is wrong or the run aborts with a command-buffer error, raise iogpu.wired_limit_mb or reduce context (-c)"); }
     }
 
     pub fn buffer(&self, len: usize) -> Buf {
@@ -83,6 +95,42 @@ impl Gpu {
 
 const GIB: f64 = (1u64 << 30) as f64;
 
+/// Where `INK_WORKING_SET_GIB` / `INK_STRICT_WORKING_SET` are read. `INK_ALLOW_OVERCOMMIT` (l6ql r0) is gone and is ignored:
+/// the check no longer refuses by default, so there is nothing to allow.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct WorkingSetPolicy {
+    /// simulated budget in bytes (`INK_WORKING_SET_GIB`), a test hook
+    pub override_bytes: Option<usize>,
+    /// `INK_STRICT_WORKING_SET=1`: exceeding the budget is fatal instead of a warning
+    pub strict: bool,
+}
+
+impl WorkingSetPolicy {
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_vars(std::env::var("INK_WORKING_SET_GIB").ok().as_deref(), std::env::var("INK_STRICT_WORKING_SET").ok().as_deref())
+    }
+    pub fn from_vars(gib: Option<&str>, strict: Option<&str>) -> Result<Self, String> {
+        let override_bytes = match gib {
+            None => None,
+            Some(v) => match v.trim().parse::<f64>() {
+                Ok(g) if g.is_finite() && g > 0.0 => Some((g * GIB) as usize),
+                _ => return Err(format!("INK_WORKING_SET_GIB={v:?} is not a positive number of GiB (for example 10 or 17.5)")),
+            },
+        };
+        Ok(WorkingSetPolicy { override_bytes, strict: strict == Some("1") })
+    }
+}
+
+/// The working-set warning text when `used` exceeds `budget`, else `None`.
+pub fn working_set_report(used: usize, budget: usize, simulated: bool) -> Option<String> {
+    if used <= budget { return None; }
+    Some(format!("GPU allocation {:.2} GiB exceeds the working set {:.2} GiB{} (weights, K/V cache and scratch allocated so far)",
+        used as f64 / GIB, budget as f64 / GIB, if simulated { " (INK_WORKING_SET_GIB)" } else { " (recommendedMaxWorkingSetSize)" }))
+}
+
+/// MTLCommandBufferErrorOutOfMemory
+const ERR_OUT_OF_MEMORY: isize = 8;
+
 /// Why a completed command buffer failed, or `None` if it finished cleanly (status Completed, no error).
 /// Metal reports GPU memory exhaustion (and watchdog timeouts, invalid resources) only through this status and error;
 /// `waitUntilCompleted` itself returns normally, and the output buffers just hold stale or zero data.
@@ -95,10 +143,16 @@ pub fn cmdbuf_failure(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<Strin
         None => "none".to_string(),
     };
     let ws = cb.device().recommendedMaxWorkingSetSize() as f64 / GIB;
-    Some(format!(
-        "Metal command buffer failed (status={}, error={}): likely GPU memory pressure; weights+KV exceed the device working set \
-         (recommendedMaxWorkingSetSize {:.2} GiB); raise iogpu.wired_limit_mb or reduce context",
-        status_name(status), err_txt, ws))
+    Some(failure_message(&status_name(status), &err_txt, err.as_ref().map(|e| e.code()), ws))
+}
+
+/// The GPU-memory advice appears only for MTLCommandBufferErrorOutOfMemory; any other failure is reported plainly.
+fn failure_message(status: &str, err_txt: &str, code: Option<isize>, ws_gib: f64) -> String {
+    let base = format!("Metal command buffer failed (status={status}, error={err_txt})");
+    if code == Some(ERR_OUT_OF_MEMORY) {
+        format!("{base}: GPU memory exhausted; weights+KV exceed what the device can wire (recommendedMaxWorkingSetSize {ws_gib:.2} GiB); \
+                 raise iogpu.wired_limit_mb or reduce context")
+    } else { base }
 }
 
 fn status_name(s: MTLCommandBufferStatus) -> String {
@@ -113,16 +167,46 @@ fn status_name(s: MTLCommandBufferStatus) -> String {
     }
 }
 
+/// Report a fatal GPU/config condition and abort. Explicit rather than a panic: with panic=unwind (debug builds) a panic on
+/// a worker thread could be swallowed, and a wrong result must never be mistaken for a right one.
+pub fn fatal(msg: &str) -> ! {
+    eprintln!("[inkling] {msg}");
+    std::process::abort()
+}
+
 /// `waitUntilCompleted` that aborts loudly when the command buffer did not complete cleanly. Every wait in the engine goes
 /// through this, so a GPU failure can never be mistaken for a (wrong) result.
 pub trait CmdBufWait {
-    fn wait_ok(&self);
+    /// wait, then return the failure text if the buffer did not complete cleanly
+    fn wait_check(&self) -> Result<(), String>;
+    fn wait_ok(&self) { if let Err(msg) = self.wait_check() { fatal(&msg); } }
 }
 impl CmdBufWait for ProtocolObject<dyn MTLCommandBuffer> {
-    fn wait_ok(&self) {
+    fn wait_check(&self) -> Result<(), String> {
         self.waitUntilCompleted();
-        if let Some(msg) = cmdbuf_failure(self) { panic!("[inkling] {msg}"); }
+        match cmdbuf_failure(self) { Some(m) => Err(m), None => Ok(()) }
     }
+}
+
+/// Command buffers committed ahead of a step's final one (the `--kv-disk` tier commits one per staging round). The caller
+/// waits only the final buffer; the queue is in order, so once it completes these have too, and `check` reads their status
+/// without waiting (waiting would break the two-deep pipeline). Buffers still in flight stay for the next check.
+#[derive(Default)]
+pub struct CmdLog { v: RefCell<Vec<CmdBuf>> }
+impl CmdLog {
+    pub fn push(&self, cb: &CmdBuf) { self.v.borrow_mut().push(cb.clone()); }
+    /// failure text of the first finished buffer that failed; finished buffers are dropped from the log
+    pub fn check(&self) -> Option<String> {
+        let mut first = None;
+        self.v.borrow_mut().retain(|cb| {
+            let st = cb.status();
+            if st != MTLCommandBufferStatus::Completed && st != MTLCommandBufferStatus::Error { return true; }
+            if first.is_none() { first = cmdbuf_failure(cb); }
+            false
+        });
+        first
+    }
+    pub fn check_ok(&self) { if let Some(msg) = self.check() { fatal(&msg); } }
 }
 
 pub struct Enc {
@@ -181,8 +265,23 @@ mod tests {
         (cb, keep)
     }
 
+    /// The induced failure depends on Metal not reusing the freed indirect buffer before the GPU reads it, so under parallel
+    /// tests it can silently succeed. The induction tests share this lock and retry until the failure took.
+    static INDUCE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A completed command buffer whose status is Error (retries the induction; fails the test if it never takes).
+    fn failed_cb(g: &Gpu, out: &Buf) -> CmdBuf {
+        for _ in 0..200 {
+            let (cb, _keep) = run(g, out, true);
+            cb.waitUntilCompleted();   // the raw wait returns normally even though the work failed: the bug this guards
+            if cb.status() == MTLCommandBufferStatus::Error { return cb; }
+        }
+        panic!("could not induce a command-buffer failure in 200 attempts");
+    }
+
     #[test]
     fn clean_command_buffer_passes_the_check() {
+        let _l = INDUCE.lock().unwrap_or_else(|e| e.into_inner());
         let g = Gpu::new(SRC, &["k_fill"]);
         let out = g.buffer(32 * 4);
         let (cb, _keep) = run(&g, &out, false);
@@ -193,27 +292,95 @@ mod tests {
 
     #[test]
     fn gpu_failure_is_reported_loudly() {
+        let _l = INDUCE.lock().unwrap_or_else(|e| e.into_inner());
         let g = Gpu::new(SRC, &["k_fill"]);
         let out = g.buffer(32 * 4);
-        let (cb, _keep) = run(&g, &out, true);
-        cb.waitUntilCompleted();   // the raw wait returns normally even though the work failed: the bug this guards
-        assert_eq!(cb.status(), MTLCommandBufferStatus::Error);
+        let cb = failed_cb(&g, &out);
         let msg = cmdbuf_failure(&cb).expect("failure not detected");
         assert!(msg.contains("Metal command buffer failed"), "{msg}");
         assert!(msg.contains("status=Error"), "{msg}");
         assert!(msg.contains("Invalid Resource"), "{msg}");
-        assert!(msg.contains("GPU memory"), "{msg}");
-        assert!(msg.contains("recommendedMaxWorkingSetSize"), "{msg}");
+        // not an out-of-memory error, so no GPU-memory advice
+        assert!(!msg.contains("GPU memory"), "{msg}");
         eprintln!("{msg}");
     }
 
     #[test]
-    fn wait_ok_panics_on_gpu_failure() {
+    fn wait_check_returns_the_failure() {
+        let _l = INDUCE.lock().unwrap_or_else(|e| e.into_inner());
         let g = Gpu::new(SRC, &["k_fill"]);
         let out = g.buffer(32 * 4);
-        let (cb, _keep) = run(&g, &out, true);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb.wait_ok()));
-        let msg = *r.expect_err("wait_ok did not panic").downcast::<String>().unwrap();
-        assert!(msg.contains("[inkling] Metal command buffer failed"), "{msg}");
+        let cb = failed_cb(&g, &out);
+        let msg = cb.wait_check().expect_err("wait_check did not report the failure");
+        assert!(msg.contains("Metal command buffer failed"), "{msg}");
+    }
+
+    /// S1: an intermediate command buffer that failed is reported after the final one has been waited, without waiting again.
+    #[test]
+    fn failed_intermediate_command_buffer_is_reported() {
+        let _l = INDUCE.lock().unwrap_or_else(|e| e.into_inner());
+        let g = Gpu::new(SRC, &["k_fill"]);
+        let out = g.buffer(32 * 4);
+        let mid = failed_cb(&g, &out);
+        let log = CmdLog::default();
+        log.push(&mid);
+        let (fin, _keep) = run(&g, &out, false);
+        fin.wait_ok();                       // the caller waits only the final buffer
+        let msg = log.check().expect("the failed intermediate was not reported");
+        assert!(msg.contains("Invalid Resource"), "{msg}");
+        assert!(log.check().is_none(), "a reported buffer must leave the log");
+        // a clean intermediate is not reported
+        let (ok, _keep2) = run(&g, &out, false);
+        log.push(&ok);
+        ok.wait_ok();
+        assert!(log.check().is_none());
+    }
+
+    #[test]
+    fn out_of_memory_gets_gpu_memory_advice_other_codes_do_not() {
+        let oom = failure_message("Error", "x (code 8)", Some(8), 17.0);
+        assert!(oom.contains("GPU memory") && oom.contains("iogpu.wired_limit_mb"), "{oom}");
+        let other = failure_message("Error", "x (code 9)", Some(9), 17.0);
+        assert!(!other.contains("GPU memory") && other.contains("status=Error") && other.contains("code 9"), "{other}");
+        let none = failure_message("Error", "none", None, 17.0);
+        assert!(!none.contains("GPU memory"), "{none}");
+    }
+
+    #[test]
+    fn working_set_policy_parses_and_rejects_garbage() {
+        let p = WorkingSetPolicy::from_vars(Some("10"), None).unwrap();
+        assert_eq!(p.override_bytes, Some(10 << 30));
+        assert!(!p.strict);
+        assert!(WorkingSetPolicy::from_vars(None, Some("1")).unwrap().strict);
+        assert!(!WorkingSetPolicy::from_vars(None, Some("0")).unwrap().strict);
+        assert_eq!(WorkingSetPolicy::from_vars(None, None).unwrap(), WorkingSetPolicy::default());
+        for bad in ["abc", "", "-3", "0", "nan", "inf"] {
+            let e = WorkingSetPolicy::from_vars(Some(bad), None).unwrap_err();
+            assert!(e.contains("INK_WORKING_SET_GIB"), "{e}");
+        }
+    }
+
+    #[test]
+    fn working_set_report_only_over_budget() {
+        assert!(working_set_report(10 << 30, 10 << 30, false).is_none());
+        let m = working_set_report(11 << 30, 10 << 30, true).unwrap();
+        assert!(m.contains("11.00 GiB") && m.contains("10.00 GiB") && m.contains("INK_WORKING_SET_GIB"), "{m}");
+        assert!(working_set_report(11 << 30, 10 << 30, false).unwrap().contains("recommendedMaxWorkingSetSize"));
+    }
+
+    /// Every wait goes through `wait_ok`/`wait_check`, which check the command buffer's status; a raw `waitUntilCompleted`
+    /// anywhere else would bring back silent wrong output.
+    #[test]
+    fn no_raw_wait_until_completed_outside_metal_rs() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut seen = 0;
+        for ent in std::fs::read_dir(&dir).unwrap() {
+            let path = ent.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") || path.file_name().unwrap() == "metal.rs" { continue; }
+            seen += 1;
+            let txt = std::fs::read_to_string(&path).unwrap();
+            assert!(!txt.contains("waitUntilCompleted"), "{} calls waitUntilCompleted directly; use wait_ok()", path.display());
+        }
+        assert!(seen >= 10, "guard scanned only {seen} files");
     }
 }

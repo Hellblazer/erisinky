@@ -93,13 +93,13 @@ impl<'a> Session<'a> {
                         let pos = inflight.back().unwrap().0 + 1;
                         if pos >= eng.gen_capacity() {
                             // the K/V buffers must grow (or, with --kv-disk, be re-sized): nothing may be in flight meanwhile
-                            for (_, cb) in inflight.iter() { cb.wait_ok(); }
+                            for (_, cb) in inflight.iter() { eng.wait_step(cb); }
                             eng.gen_reserve(pos);
                         }
                         inflight.push_back(step(pos));
                     }
                     let (pos, cb) = inflight.pop_front().unwrap();
-                    cb.wait_ok();
+                    eng.wait_step(&cb);
                     self.n_past = pos + 1;
                     tok = eng.token_at(pos + 1);
                     n += 1;
@@ -107,7 +107,7 @@ impl<'a> Session<'a> {
                     if stop {
                         // the remaining in-flight step consumes `tok` (a real token): keep it in the context
                         match inflight.pop_front() {
-                            Some((p2, cb2)) => { cb2.wait_ok(); self.n_past = p2 + 1; self.pending = None; }
+                            Some((p2, cb2)) => { eng.wait_step(&cb2); self.n_past = p2 + 1; self.pending = None; }
                             None => self.pending = Some(tok),
                         }
                         break;
@@ -118,7 +118,7 @@ impl<'a> Session<'a> {
             while !stop {
                 eng.set_tokens(self.n_past, &[tok]);
                 eng.gen_reserve(self.n_past);
-                eng.step(self.n_past, true, false).wait_ok();
+                { let cb = eng.step(self.n_past, true, false); eng.wait_step(&cb); }
                 self.n_past += 1;
                 tok = sampler.sample(eng.logits());
                 n += 1;
