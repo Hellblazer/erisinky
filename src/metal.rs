@@ -181,6 +181,31 @@ pub trait CmdBufWait {
     fn wait_check(&self) -> Result<(), String>;
     fn wait_ok(&self) { if let Err(msg) = self.wait_check() { fatal(&msg); } }
 }
+
+/// `wait_check` when `checked`, else `wait_ok` (which aborts on failure and so only ever returns `Ok`). The one switch the
+/// aborting and the Result-returning forms of an operation share: the operation is written once and takes `checked`.
+pub fn wait_mode(cb: &CmdBuf, checked: bool) -> Result<(), String> {
+    if checked {
+        let r = cb.wait_check();
+        #[cfg(test)]
+        if r.is_ok() && inject::fire() { return Err(inject::MSG.to_string()); }
+        r
+    } else { cb.wait_ok(); Ok(()) }
+}
+
+/// Test-only fault injection for the model-backed tests, which cannot make a real command buffer fail inside a pool call:
+/// `fail_nth_checked_wait(n)` makes the n-th next `wait_mode(.., true)` that would have succeeded report a failure instead.
+#[cfg(test)]
+pub(crate) mod inject {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    pub const MSG: &str = "Metal command buffer failed (status=Error, error=injected by a test)";
+    static NTH: AtomicUsize = AtomicUsize::new(0);
+    pub fn fail_nth_checked_wait(n: usize) { NTH.store(n, Ordering::SeqCst); }
+    pub fn pending() -> bool { NTH.load(Ordering::SeqCst) > 0 }
+    pub(super) fn fire() -> bool {
+        NTH.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |k| if k > 0 { Some(k - 1) } else { None }).map_or(false, |prev| prev == 1)
+    }
+}
 impl CmdBufWait for ProtocolObject<dyn MTLCommandBuffer> {
     fn wait_check(&self) -> Result<(), String> {
         self.waitUntilCompleted();
@@ -195,6 +220,8 @@ impl CmdBufWait for ProtocolObject<dyn MTLCommandBuffer> {
 pub struct CmdLog { v: RefCell<Vec<CmdBuf>> }
 impl CmdLog {
     pub fn push(&self, cb: &CmdBuf) { self.v.borrow_mut().push(cb.clone()); }
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool { self.v.borrow().is_empty() }
     /// failure text of the first finished buffer that failed; finished buffers are dropped from the log
     pub fn check(&self) -> Option<String> {
         let mut first = None;
@@ -207,6 +234,36 @@ impl CmdLog {
         first
     }
     pub fn check_ok(&self) { if let Some(msg) = self.check() { fatal(&msg); } }
+    /// `check` for a caller that has waited the last buffer of an in-order queue and will drop the log: no buffer may still be
+    /// pending then, so one that is (never committed, or its queue order was broken) is reported as a failure, not kept for a
+    /// next check that never comes. The log is empty afterwards. Do not use it in a pipeline that has later steps in flight;
+    /// their buffers are legitimately pending, and `check` is the call for that.
+    pub fn check_final(&self) -> Option<String> {
+        let mut first = self.check();
+        let pending: Vec<String> = self.v.borrow_mut().drain(..).map(|cb| status_name(cb.status())).collect();
+        if first.is_none() && !pending.is_empty() {
+            first = Some(format!(
+                "{} command buffer(s) were still pending after the final wait (status {}); their result was never checked",
+                pending.len(), pending.join(", ")));
+        }
+        first
+    }
+    pub fn check_final_ok(&self) { if let Some(msg) = self.check_final() { fatal(&msg); } }
+}
+
+/// Wait for a step's final buffer, then read the status of the intermediate buffers committed ahead of it (`mids`, which are
+/// complete by queue order). A failure of the final buffer is reported in preference to one of the intermediates. `mids` is
+/// drained of finished buffers either way, so a failure is reported once and never again on a later call.
+pub fn wait_step_check(cb: &CmdBuf, mids: Option<&CmdLog>) -> Result<(), String> {
+    let fin = cb.wait_check();
+    let mid = mids.and_then(|m| m.check());
+    prefer_final(fin, mid)
+}
+
+/// The failure to report for a step: the final buffer's if it failed, else the first intermediate's.
+fn prefer_final(fin: Result<(), String>, mid: Option<String>) -> Result<(), String> {
+    fin?;
+    match mid { Some(m) => Err(m), None => Ok(()) }
 }
 
 pub struct Enc {
@@ -382,5 +439,256 @@ mod tests {
             assert!(!txt.contains("waitUntilCompleted"), "{} calls waitUntilCompleted directly; use wait_ok()", path.display());
         }
         assert!(seen >= 10, "guard scanned only {seen} files");
+    }
+}
+
+/// Fixtures that force a failed command buffer, for tests in this file and in other modules (`kv256k`).
+#[cfg(test)]
+pub(crate) mod induce {
+    use super::*;
+
+    pub const SRC: &str = r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void k_fill(device uint* o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i % 32] = i + 1; }
+    "#;
+
+    /// `SRC` plus a kernel that spins for `n` iterations (`spin_cb`), to keep a committed buffer observably unfinished.
+    pub const SPIN_SRC: &str = r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void k_fill(device uint* o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i % 32] = i + 1; }
+        kernel void k_spin(device uint* o [[buffer(0)]], constant uint& n [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+            uint x = i + 1;
+            for (uint k = 0; k < n; k++) { x = x * 1664525u + 1013904223u + (x >> 7); }
+            o[i % 32] = x;
+        }
+    "#;
+
+    /// A committed, not waited buffer that keeps one threadgroup busy for roughly `iters` dependent steps (`Gpu` built from
+    /// `SPIN_SRC` with kernels `k_fill` and `k_spin`). Commit it after the buffers that must finish first: the queue is in order.
+    pub fn spin_cb(g: &Gpu, out: &Buf, iters: u32) -> CmdBuf {
+        let cb = g.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&g.pso("k_spin"));
+        e.buf(out, 0, 0);
+        e.bytes(&iters, 1);
+        e.dispatch((1, 1, 1), 32);
+        e.end();
+        cb.commit();
+        cb
+    }
+
+    /// The induced failure can silently not take under parallel tests, so these tests share a lock and `failed_cb` retries.
+    pub static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A committed `k_fill` buffer; with `free_early` its indirect-arguments buffer is freed before the GPU reads it, which
+    /// makes Metal fail it with status=Error (see `tests::run`). Returns the buffer to keep alive otherwise.
+    pub fn run(g: &Gpu, out: &Buf, free_early: bool) -> (CmdBuf, Option<Buf>) {
+        let ind = g.buffer(16);
+        unsafe { let p = ind.contents().as_ptr() as *mut u32; *p = 1; *p.add(1) = 1; *p.add(2) = 1; }
+        let cb = g.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&g.pso("k_fill"));
+        e.buf(out, 0, 0);
+        e.dispatch_indirect(&ind, 0, 32);
+        e.end();
+        let keep = if free_early { drop(ind); None } else { Some(ind) };
+        cb.commit();
+        (cb, keep)
+    }
+
+    /// A completed command buffer whose status is Error; panics if the failure never took in 200 attempts.
+    pub fn failed_cb(g: &Gpu, out: &Buf) -> CmdBuf {
+        for _ in 0..200 {
+            let (cb, _keep) = run(g, out, true);
+            cb.waitUntilCompleted();
+            if cb.status() == MTLCommandBufferStatus::Error { return cb; }
+        }
+        panic!("could not induce a command-buffer failure in 200 attempts");
+    }
+
+    /// Run test `name` of this binary in a child process with `INK_ABORT_CHILD=name` and report how it ended: the signal that
+    /// killed it (6 = SIGABRT) and its stderr. The child test body must do the aborting call only when it sees that variable.
+    pub fn run_child(name: &str) -> (Option<i32>, String) {
+        use std::os::unix::process::ExitStatusExt;
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("INK_ABORT_CHILD", name)
+            .output()
+            .expect("spawn the test binary");
+        (out.status.signal(), String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+
+    /// True in the child process of `run_child(name)`.
+    pub fn in_child(name: &str) -> bool { std::env::var("INK_ABORT_CHILD").as_deref() == Ok(name) }
+}
+
+/// The Result-returning forms of the waits (bead go6n) and `CmdLog::check_final` (bead ssu7).
+#[cfg(test)]
+mod checked_tests {
+    use super::*;
+    use super::induce::*;
+
+    fn gpu() -> (Gpu, Buf) {
+        let g = Gpu::new(SRC, &["k_fill"]);
+        let out = g.buffer(32 * 4);
+        (g, out)
+    }
+
+    #[test]
+    fn wait_mode_checked_returns_the_failure_and_passes_a_clean_buffer() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, out) = gpu();
+        let bad = failed_cb(&g, &out);
+        let msg = wait_mode(&bad, true).expect_err("a failed buffer was reported as clean");
+        assert!(msg.contains("Invalid Resource"), "{msg}");
+        let (ok, _keep) = run(&g, &out, false);
+        wait_mode(&ok, true).expect("a clean buffer was reported as failed");
+        let (ok2, _keep2) = run(&g, &out, false);
+        wait_mode(&ok2, false).expect("unchecked wait of a clean buffer");
+    }
+
+    /// The aborting form still aborts: `wait_mode(.., false)` is `wait_ok`. Run in a child, since the abort kills the process.
+    #[test]
+    fn wait_mode_unchecked_still_aborts_on_failure() {
+        const NAME: &str = "metal::checked_tests::wait_mode_unchecked_still_aborts_on_failure";
+        if in_child(NAME) {
+            let (g, out) = gpu();
+            let bad = failed_cb(&g, &out);
+            let _ = wait_mode(&bad, false);
+            return;      // not reached: the line above aborts
+        }
+        if std::env::var("INK_ABORT_CHILD").is_ok() { return; }   // some other test's child
+        let (sig, err) = run_child(NAME);
+        assert_eq!(sig, Some(6), "the unchecked wait did not abort; stderr: {err}");
+        assert!(err.contains("[inkling] Metal command buffer failed"), "aborted for another reason: {err}");
+    }
+
+    #[test]
+    fn wait_step_check_reports_final_then_intermediate_and_drains_the_log() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, out) = gpu();
+        // clean step, clean intermediate
+        let log = CmdLog::default();
+        let (mid_ok, _k1) = run(&g, &out, false);
+        log.push(&mid_ok);
+        let (fin_ok, _k2) = run(&g, &out, false);
+        wait_step_check(&fin_ok, Some(&log)).expect("clean step reported as failed");
+        // failed intermediate, clean final: the intermediate is reported, once
+        let mid_bad = failed_cb(&g, &out);
+        log.push(&mid_bad);
+        let (fin2, _k3) = run(&g, &out, false);
+        let msg = wait_step_check(&fin2, Some(&log)).expect_err("failed intermediate not reported");
+        assert!(msg.contains("Invalid Resource"), "{msg}");
+        let (fin3, _k4) = run(&g, &out, false);
+        wait_step_check(&fin3, Some(&log)).expect("a reported intermediate was reported again");
+        // failed final: reported, and the failed intermediate is drained too (not left to be reported against the next step)
+        let mid_bad2 = failed_cb(&g, &out);
+        log.push(&mid_bad2);
+        let fin_bad = failed_cb(&g, &out);
+        assert!(wait_step_check(&fin_bad, Some(&log)).is_err());
+        assert!(log.check().is_none(), "the log kept a finished buffer after a failed step");
+        // no log (no --kv-disk tier)
+        let (fin4, _k5) = run(&g, &out, false);
+        wait_step_check(&fin4, None).expect("clean step without a log");
+        assert!(wait_step_check(&failed_cb(&g, &out), None).is_err());
+    }
+
+    /// ssu7: only the last buffer is waited and a middle one failed; `check_final` reports it, and drops the log.
+    #[test]
+    fn check_final_reports_a_failed_middle_buffer_when_only_the_last_was_waited() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, out) = gpu();
+        let log = CmdLog::default();
+        let (first, _k1) = run(&g, &out, false);
+        log.push(&first);
+        let mid = failed_cb(&g, &out);
+        log.push(&mid);
+        let (last, _k2) = run(&g, &out, false);
+        log.push(&last);
+        let never = g.cmd();                  // a buffer that is still pending after the final wait
+        log.push(&never);
+        last.wait_ok();                       // the caller waits only the final buffer
+        let msg = log.check_final().expect("the failed middle buffer was not reported");
+        assert!(msg.contains("Invalid Resource"), "{msg}");
+        // `check` would report the same failure but keep the pending buffer; `check_final` drops the whole log
+        assert!(log.v.borrow().is_empty(), "check_final left {} buffer(s) in the log", log.v.borrow().len());
+        assert!(log.check_final().is_none(), "check_final must leave the log empty");
+    }
+
+    #[test]
+    fn the_final_failure_is_preferred_over_an_intermediate_one() {
+        let fin = Err::<(), String>("final failed".into());
+        assert_eq!(prefer_final(fin.clone(), Some("mid failed".into())), fin);
+        assert_eq!(prefer_final(Ok(()), Some("mid failed".into())), Err("mid failed".into()));
+        assert_eq!(prefer_final(fin.clone(), None), fin);
+        assert_eq!(prefer_final(Ok(()), None), Ok(()));
+    }
+
+    /// `Engine::wait_step` is `wait_step_check`, which reads the intermediates with `check`, not `check_final`: a later step's
+    /// buffer committed ahead of time (the two-deep pipeline) is legitimately pending and must stay in the log, not be an error.
+    #[test]
+    fn wait_step_keeps_check_and_leaves_a_legitimately_pending_mid_in_the_log() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, out) = gpu();
+        let log = CmdLog::default();
+        let (done_mid, _k1) = run(&g, &out, false);
+        log.push(&done_mid);
+        let later = g.cmd();                  // the next step's buffer, not yet finished
+        log.push(&later);
+        let (fin, _k2) = run(&g, &out, false);
+        wait_step_check(&fin, Some(&log)).expect("a pending later buffer was treated as a failure");
+        assert_eq!(log.v.borrow().len(), 1, "the pending buffer must stay for the next check, the finished one must go");
+        // and the source: wait_step_check must not call check_final
+        let src = include_str!("metal.rs");
+        let at = src.find("pub fn wait_step_check(").unwrap();
+        let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
+        assert!(body.contains("m.check()") && !body.contains("check_final"), "{body}");
+    }
+
+    #[test]
+    fn check_final_reports_a_buffer_that_never_finished() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, out) = gpu();
+        let log = CmdLog::default();
+        let never = g.cmd();                  // created, never committed: still NotEnqueued after any wait
+        log.push(&never);
+        let (last, _k) = run(&g, &out, false);
+        last.wait_ok();
+        // `check` keeps it for later, which is the silent gap
+        assert!(log.check().is_none());
+        let msg = log.check_final().expect("a pending buffer went unreported");
+        assert!(msg.contains("still pending") && msg.contains("NotEnqueued"), "{msg}");
+        assert!(log.check_final().is_none());
+    }
+
+    #[test]
+    fn check_final_passes_a_clean_or_empty_log() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, out) = gpu();
+        let log = CmdLog::default();
+        assert!(log.check_final().is_none());
+        let (a, _k1) = run(&g, &out, false);
+        log.push(&a);
+        let (b, _k2) = run(&g, &out, false);
+        b.wait_ok();
+        assert!(log.check_final().is_none());
+    }
+
+    #[test]
+    fn check_final_ok_aborts_on_a_pending_buffer() {
+        const NAME: &str = "metal::checked_tests::check_final_ok_aborts_on_a_pending_buffer";
+        if in_child(NAME) {
+            let (g, _out) = gpu();
+            let log = CmdLog::default();
+            log.push(&g.cmd());
+            log.check_final_ok();
+            return;
+        }
+        if std::env::var("INK_ABORT_CHILD").is_ok() { return; }
+        let (sig, err) = run_child(NAME);
+        assert_eq!(sig, Some(6), "check_final_ok did not abort; stderr: {err}");
+        assert!(err.contains("still pending"), "aborted for another reason: {err}");
     }
 }
