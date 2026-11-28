@@ -273,11 +273,27 @@ impl JVal {
     }
 }
 
+/// Maximum container nesting accepted by `parse_json`. Deeper input is an
+/// error rather than a stack overflow.
+const MAX_JSON_DEPTH: usize = 128;
+
 pub fn parse_json(s: &str) -> Result<JVal, String> {
     let b = s.as_bytes();
     let mut i = 0usize;
-    let v = parse_jval(b, &mut i)?;
+    let v = parse_jval(b, &mut i, 0)?;
+    skip_ws(b, &mut i);
+    if i < b.len() {
+        return Err(format!("trailing data at {i}"));
+    }
     Ok(v)
+}
+
+fn parse_hex4(b: &[u8], at: usize) -> Result<u16, String> {
+    if at + 4 > b.len() {
+        return Err("short \\u escape".into());
+    }
+    let hex = std::str::from_utf8(&b[at..at + 4]).map_err(|e| e.to_string())?;
+    u16::from_str_radix(hex, 16).map_err(|e| e.to_string())
 }
 
 fn skip_ws(b: &[u8], i: &mut usize) {
@@ -314,34 +330,27 @@ fn parse_jstr(b: &[u8], i: &mut usize) -> Result<String, String> {
                 b'r' => out.push('\r'),
                 b't' => out.push('\t'),
                 b'u' => {
-                    if *i + 4 > b.len() {
-                        return Err("short \\u escape".into());
-                    }
-                    let hex = std::str::from_utf8(&b[*i..*i + 4]).map_err(|e| e.to_string())?;
-                    let code = u16::from_str_radix(hex, 16).map_err(|e| e.to_string())?;
+                    let code = parse_hex4(b, *i)?;
                     *i += 4;
-                    if (0xD800..=0xDBFF).contains(&code)
-                        && *i + 6 <= b.len()
-                        && b[*i] == b'\\'
-                        && b[*i + 1] == b'u'
-                    {
-                        let hex2 = std::str::from_utf8(&b[*i + 2..*i + 6]).map_err(|e| e.to_string())?;
-                        if let Ok(lo) = u16::from_str_radix(hex2, 16) {
-                            if (0xDC00..=0xDFFF).contains(&lo) {
-                                *i += 6;
-                                let cp = 0x10000 + (((code as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
-                                if let Some(ch) = char::from_u32(cp) {
-                                    out.push(ch);
-                                    continue;
-                                }
-                            }
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        // A high surrogate must be followed by a \uXXXX low surrogate.
+                        if !(*i + 6 <= b.len() && b[*i] == b'\\' && b[*i + 1] == b'u') {
+                            return Err("lone high surrogate in \\u escape".into());
                         }
-                    }
-                    if let Some(ch) = char::from_u32(code as u32) {
-                        out.push(ch);
+                        let lo = parse_hex4(b, *i + 2)?;
+                        if !(0xDC00..=0xDFFF).contains(&lo) {
+                            return Err("high surrogate not followed by a low surrogate".into());
+                        }
+                        *i += 6;
+                        let cp = 0x10000 + (((code as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
+                        out.push(char::from_u32(cp).ok_or("invalid surrogate pair")?);
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        return Err("lone low surrogate in \\u escape".into());
+                    } else {
+                        out.push(char::from_u32(code as u32).ok_or("invalid \\u escape")?);
                     }
                 }
-                _ => out.push(e as char),
+                _ => return Err(format!("unknown escape '\\{}'", e as char)),
             }
         } else {
             // Decode UTF-8 multi-byte characters cleanly
@@ -367,7 +376,7 @@ fn parse_jstr(b: &[u8], i: &mut usize) -> Result<String, String> {
     Err("unterminated string".into())
 }
 
-fn parse_jval(b: &[u8], i: &mut usize) -> Result<JVal, String> {
+fn parse_jval(b: &[u8], i: &mut usize, depth: usize) -> Result<JVal, String> {
     skip_ws(b, i);
     if *i >= b.len() {
         return Err("unexpected EOF".into());
@@ -375,6 +384,9 @@ fn parse_jval(b: &[u8], i: &mut usize) -> Result<JVal, String> {
     match b[*i] {
         b'"' => Ok(JVal::Str(parse_jstr(b, i)?)),
         b'{' => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(format!("nesting deeper than {MAX_JSON_DEPTH}"));
+            }
             *i += 1;
             let mut pairs = Vec::new();
             skip_ws(b, i);
@@ -390,7 +402,7 @@ fn parse_jval(b: &[u8], i: &mut usize) -> Result<JVal, String> {
                     return Err(format!("expected ':' at {}", *i));
                 }
                 *i += 1;
-                let v = parse_jval(b, i)?;
+                let v = parse_jval(b, i, depth + 1)?;
                 pairs.push((k, v));
                 skip_ws(b, i);
                 if *i < b.len() && b[*i] == b',' {
@@ -405,6 +417,9 @@ fn parse_jval(b: &[u8], i: &mut usize) -> Result<JVal, String> {
             }
         }
         b'[' => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(format!("nesting deeper than {MAX_JSON_DEPTH}"));
+            }
             *i += 1;
             let mut arr = Vec::new();
             skip_ws(b, i);
@@ -413,7 +428,7 @@ fn parse_jval(b: &[u8], i: &mut usize) -> Result<JVal, String> {
                 return Ok(JVal::Arr(arr));
             }
             loop {
-                arr.push(parse_jval(b, i)?);
+                arr.push(parse_jval(b, i, depth + 1)?);
                 skip_ws(b, i);
                 if *i < b.len() && b[*i] == b',' {
                     *i += 1;
@@ -2043,5 +2058,159 @@ impl<'a> MsEngine<'a> {
             active_m: m,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nest_arr(n: usize) -> String {
+        format!("{}{}", "[".repeat(n), "]".repeat(n))
+    }
+
+    fn nest_obj(n: usize) -> String {
+        format!("{}1{}", "{\"a\":".repeat(n), "}".repeat(n))
+    }
+
+    #[test]
+    fn depth_128_arrays_parse_and_129_fails() {
+        assert!(parse_json(&nest_arr(128)).is_ok());
+        assert!(parse_json(&nest_arr(129)).is_err());
+    }
+
+    #[test]
+    fn depth_128_objects_parse_and_129_fails() {
+        assert!(parse_json(&nest_obj(128)).is_ok());
+        assert!(parse_json(&nest_obj(129)).is_err());
+    }
+
+    #[test]
+    fn trailing_data_is_an_error() {
+        assert!(parse_json("{\"a\":1} x").is_err());
+        assert!(parse_json("{} {}").is_err());
+        assert!(parse_json("1 2").is_err());
+        assert!(parse_json("[1]]").is_err());
+    }
+
+    #[test]
+    fn trailing_whitespace_is_accepted() {
+        assert!(parse_json("{\"a\":1}  \n").is_ok());
+        assert!(parse_json("\t [1, 2] \r\n").is_ok());
+    }
+
+    #[test]
+    fn lone_surrogates_are_errors() {
+        assert!(parse_json(r#""\ud800""#).is_err());
+        assert!(parse_json(r#""\udc00""#).is_err());
+        assert!(parse_json(r#""\ud800x""#).is_err());
+        assert!(parse_json(r#""\ud800A""#).is_err());
+        assert!(parse_json(r#""\ud800A""#).is_err());
+        assert!(parse_json(r#""\ud800\ud800""#).is_err());
+        assert!(parse_json(r#""\ude00\ud83d""#).is_err());
+    }
+
+    #[test]
+    fn unknown_escape_is_an_error() {
+        assert!(parse_json(r#""\q""#).is_err());
+        assert!(parse_json(r#""a\xb""#).is_err());
+    }
+
+    #[test]
+    fn surrogate_pair_decodes() {
+        let v = parse_json(r#""😀""#).unwrap();
+        assert_eq!(v.as_str(), Some("\u{1F600}"));
+        let v = parse_json("\"a\u{1F600}b\"").unwrap();
+        assert_eq!(v.as_str(), Some("a\u{1F600}b"));
+    }
+
+    #[test]
+    fn bmp_unicode_escape_decodes() {
+        let v = parse_json(r#""Aé中""#).unwrap();
+        assert_eq!(v.as_str(), Some("A\u{e9}\u{4e2d}"));
+    }
+
+    #[test]
+    fn simple_escapes_decode() {
+        let v = parse_json(r#""\"\\\/\b\f\n\r\t""#).unwrap();
+        assert_eq!(v.as_str(), Some("\"\\/\x08\x0c\n\r\t"));
+    }
+
+    #[test]
+    fn nested_values_read_back() {
+        let v = parse_json(r#"{"a":{"b":[1,{"c":"x"},[true,null]]},"d":[]}"#).unwrap();
+        let b = v.get("a").unwrap().get("b").unwrap().as_arr().unwrap();
+        assert_eq!(b.len(), 3);
+        assert_eq!(b[0].as_f64(), Some(1.0));
+        assert_eq!(b[1].get("c").unwrap().as_str(), Some("x"));
+        let inner = b[2].as_arr().unwrap();
+        assert_eq!(inner[0].as_bool(), Some(true));
+        assert!(matches!(inner[1], JVal::Null));
+        assert_eq!(v.get("d").unwrap().as_arr().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn numbers_with_exponents_parse() {
+        assert_eq!(parse_json("1e3").unwrap().as_f64(), Some(1000.0));
+        assert_eq!(parse_json("-2.5E-2").unwrap().as_f64(), Some(-0.025));
+        assert_eq!(parse_json("0.5").unwrap().as_f64(), Some(0.5));
+        assert_eq!(parse_json("[1E+2]").unwrap().as_arr().unwrap()[0].as_f64(), Some(100.0));
+    }
+
+    #[test]
+    fn literals_parse() {
+        assert_eq!(parse_json("true").unwrap().as_bool(), Some(true));
+        assert_eq!(parse_json("false").unwrap().as_bool(), Some(false));
+        assert!(matches!(parse_json("null").unwrap(), JVal::Null));
+        assert!(parse_json("tru").is_err());
+    }
+
+    #[test]
+    fn openai_style_body_parses() {
+        let body = r#"{"model":"qwen","messages":[{"role":"system","content":"be brief"},
+            {"role":"user","content":"hi é 😀"}],"max_tokens":256,
+            "stream":true,"temperature":0.7}"#;
+        let v = parse_json(body).unwrap();
+        assert_eq!(v.get("model").unwrap().as_str(), Some("qwen"));
+        assert_eq!(v.get("messages").unwrap().as_arr().unwrap().len(), 2);
+        assert_eq!(v.get("max_tokens").unwrap().as_u64(), Some(256));
+        assert_eq!(v.get("stream").unwrap().as_bool(), Some(true));
+        assert_eq!(v.get("temperature").unwrap().as_f64(), Some(0.7));
+    }
+
+    /// Each line of a qwen-code capture is `{seq, ts, method, path, body}`
+    /// where `body` is the real chat-completions request.
+    fn check_capture(name: &str, jsonl: &str, want_model: &str) {
+        let mut n = 0;
+        for (ln, line) in jsonl.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+            let rec = parse_json(line).unwrap_or_else(|e| panic!("{name} line {ln}: {e}"));
+            let body = rec.get("body").unwrap_or_else(|| panic!("{name} line {ln}: no body"));
+            assert_eq!(body.get("model").and_then(JVal::as_str), Some(want_model), "{name} line {ln}");
+            assert_eq!(body.get("stream").and_then(JVal::as_bool), Some(true), "{name} line {ln}");
+            let msgs = body.get("messages").and_then(JVal::as_arr).unwrap();
+            assert!(!msgs.is_empty(), "{name} line {ln}");
+            for m in msgs {
+                assert!(m.get("role").and_then(JVal::as_str).is_some(), "{name} line {ln}");
+            }
+            assert_eq!(body.get("tools").and_then(JVal::as_arr).map(|t| t.len()), Some(63), "{name} line {ln}");
+            n += 1;
+        }
+        assert!(n > 0, "{name}: no records examined");
+    }
+
+    #[test]
+    fn real_qwen_code_bodies_round_trip() {
+        let run2 = include_str!("../tests/fixtures/qwen-code-0.15.6/run-2.jsonl");
+        let think = include_str!("../tests/fixtures/qwen-code-0.15.6/thinking/run-1.jsonl");
+        check_capture("run-2", run2, "qwen");
+        check_capture("thinking/run-1", think, "inkling-2-mini");
+        // message counts grow turn by turn: spot-check first and last of run-2
+        let counts: Vec<usize> = run2
+            .lines()
+            .map(|l| {
+                parse_json(l).unwrap().get("body").unwrap().get("messages").unwrap().as_arr().unwrap().len()
+            })
+            .collect();
+        assert_eq!((counts.first().copied(), counts.last().copied()), (Some(4), Some(23)));
     }
 }
