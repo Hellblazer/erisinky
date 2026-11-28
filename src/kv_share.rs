@@ -9,7 +9,7 @@
 //!   slots carry the true prefix-induced KV offset shift — and `blk.5` (slot 5) is a natural early check layer!
 
 use crate::engine::{Engine, EXT, HD, LOOP_END, LOOP_START, NCH, NH, NKV, NREL, N_PHYS, N_SLOT};
-use crate::metal::{Buf, Enc};
+use crate::metal::{Buf, CmdBufWait, Enc};
 use crate::tokenizer::Tokenizer;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::HashMap;
@@ -1112,7 +1112,7 @@ pub fn gpu_kv_diff_extract(
     e.dispatch((args.n_tok as usize, 1, 1), HD);
     e.end();
     cb.commit();
-    cb.waitUntilCompleted();
+    cb.wait_ok();
 }
 
 /// Dispatch `k_kvcomm_apply_offset` in-place on GPU to align a staged KV slice with KVCOMM offsets.
@@ -1133,7 +1133,7 @@ pub fn gpu_kvcomm_apply_offset(
     e.dispatch((args.n_tok as usize, NKV, 1), HD);
     e.end();
     cb.commit();
-    cb.waitUntilCompleted();
+    cb.wait_ok();
 }
 
 /// Dispatch `k_attn_master_diff_b` (and `k_attn_combine_b` if `args.nsplit > 1`) on GPU; returns GPU duration (seconds).
@@ -1175,7 +1175,7 @@ pub fn gpu_attn_master_diff_b(
     }
     e.end();
     cb.commit();
-    cb.waitUntilCompleted();
+    cb.wait_ok();
     cb.GPUEndTime() - cb.GPUStartTime()
 }
 
@@ -1190,7 +1190,7 @@ fn prefill_range(eng: &Engine, toks: &[u32], p0: usize, logits_end: bool) {
         let cb = eng.gpu.cmd();
         eng.encode_prefill(&cb, p0 + off, t, logits_end && (off + t == toks.len()), false);
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         off += t;
     }
 }
@@ -1474,7 +1474,7 @@ fn apply_kvcomm_offsets_on_gpu(
 
     e.end();
     cb.commit();
-    cb.waitUntilCompleted();
+    cb.wait_ok();
     drop(skv);
     drop(fkv);
 }
@@ -1514,7 +1514,7 @@ fn eval_patched_decode(
             let cb = eng.gpu.cmd();
             eng.encode_step(&cb, pos, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
         }
         let lg: Vec<f32> = eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect();
         let kl = kl_div(&gt_logits[step], &lg);
@@ -2826,7 +2826,7 @@ pub fn run_kv_share_probe(eng: &Engine, tk: &Tokenizer, decode_steps: usize) {
                 let cb = eng.gpu.cmd();
                 eng.encode_step(&cb, pos, true, false);
                 cb.commit();
-                cb.waitUntilCompleted();
+                cb.wait_ok();
             }
             let lg: Vec<f32> = eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect();
             let tok = argmax(&lg) as u32;

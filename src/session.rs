@@ -1,7 +1,7 @@
 //! A generation session: owns the context (tokens + KV/conv state on the GPU), prefill and decode loops.
 
 use crate::engine::Engine;
-use crate::metal::CmdBuf;
+use crate::metal::{CmdBuf, CmdBufWait};
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
 use objc2_metal::MTLCommandBuffer;
@@ -51,16 +51,16 @@ impl<'a> Session<'a> {
         self.eng.ensure_batch(all.len().min(self.eng.chunk));
         self.stats.peak_scratch = self.stats.peak_scratch.max(self.eng.mem().1);
         let mut p0 = self.n_past;
-        let mut last: Option<CmdBuf> = None;
+        let mut chain: Vec<CmdBuf> = Vec::new();
         while p0 < end {
             let t = (end - p0).min(self.eng.chunk);
             let cb = self.eng.gpu.cmd();
             self.eng.encode_prefill(&cb, p0, t, p0 + t == end, true);
             cb.commit();
-            last = Some(cb);
+            chain.push(cb);
             p0 += t;
         }
-        last.unwrap().waitUntilCompleted();
+        for cb in &chain { cb.wait_ok(); }   // in order: a failed chunk is not hidden behind a clean last one
         self.n_past = end;
         self.stats.prompt_tokens += all.len();
         self.stats.prompt_time += t0.elapsed();
@@ -93,13 +93,13 @@ impl<'a> Session<'a> {
                         let pos = inflight.back().unwrap().0 + 1;
                         if pos >= eng.gen_capacity() {
                             // the K/V buffers must grow (or, with --kv-disk, be re-sized): nothing may be in flight meanwhile
-                            for (_, cb) in inflight.iter() { cb.waitUntilCompleted(); }
+                            for (_, cb) in inflight.iter() { eng.wait_step(cb); }
                             eng.gen_reserve(pos);
                         }
                         inflight.push_back(step(pos));
                     }
                     let (pos, cb) = inflight.pop_front().unwrap();
-                    cb.waitUntilCompleted();
+                    eng.wait_step(&cb);
                     self.n_past = pos + 1;
                     tok = eng.token_at(pos + 1);
                     n += 1;
@@ -107,7 +107,7 @@ impl<'a> Session<'a> {
                     if stop {
                         // the remaining in-flight step consumes `tok` (a real token): keep it in the context
                         match inflight.pop_front() {
-                            Some((p2, cb2)) => { cb2.waitUntilCompleted(); self.n_past = p2 + 1; self.pending = None; }
+                            Some((p2, cb2)) => { eng.wait_step(&cb2); self.n_past = p2 + 1; self.pending = None; }
                             None => self.pending = Some(tok),
                         }
                         break;
@@ -118,7 +118,7 @@ impl<'a> Session<'a> {
             while !stop {
                 eng.set_tokens(self.n_past, &[tok]);
                 eng.gen_reserve(self.n_past);
-                eng.step(self.n_past, true, false).waitUntilCompleted();
+                { let cb = eng.step(self.n_past, true, false); eng.wait_step(&cb); }
                 self.n_past += 1;
                 tok = sampler.sample(eng.logits());
                 n += 1;

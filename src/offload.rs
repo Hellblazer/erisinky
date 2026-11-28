@@ -20,7 +20,7 @@ use crate::engine::{
     C_COMB2, C_DOWN, C_EMBED, C_GATHER, C_GU, C_KVPREP, C_LMHEAD, C_MIXA, C_MIXF, C_OMIX, C_QKV, C_ROUTER, C_TOPK,
     C_WO, E, EXT, FF, HD, LOOP_END, LOOP_START, NCH, NEXP, NH, NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
 };
-use crate::metal::{Buf, CmdBuf, Enc, Gpu, Pso};
+use crate::metal::{Buf, CmdBuf, CmdBufWait, Enc, Gpu, Pso};
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCompileOptions, MTLDevice, MTLLanguageVersion, MTLLibrary, MTLMathMode,
@@ -379,8 +379,8 @@ pub fn evict_offloaded_mmap(eng: &Engine, offload_mask: &[bool; N_PHYS]) -> u64 
         }
         let l = &eng.layers[ip];
         for (foff, nbytes) in [
-            (l.gu.off, l.gu.expert_bytes * NEXP as u64),
-            (l.dn.off, l.dn.expert_bytes * NEXP as u64),
+            (l.gu.abs, l.gu.expert_bytes * NEXP as u64),
+            (l.dn.abs, l.dn.expert_bytes * NEXP as u64),
         ] {
             if let Some((start, end)) = interior_page_range(foff, nbytes, page, eng.g.map_len) {
                 let len = end - start;
@@ -427,8 +427,8 @@ pub fn measure_ram(eng: &Engine, offload_mask: &[bool; N_PHYS]) -> RamStats {
         }
         let l = &eng.layers[ip];
         for (foff, nbytes) in [
-            (l.gu.off, l.gu.expert_bytes * NEXP as u64),
-            (l.dn.off, l.dn.expert_bytes * NEXP as u64),
+            (l.gu.abs, l.gu.expert_bytes * NEXP as u64),
+            (l.dn.abs, l.dn.expert_bytes * NEXP as u64),
         ] {
             offloaded_logical_bytes += nbytes;
             if let Some((start, end)) = interior_page_range(foff, nbytes, page, n_pages * page) {
@@ -766,14 +766,14 @@ impl DiskExpertLoader {
             let dn_stg_off = gu_total.div_ceil(4096) * 4096;
             let stg_bytes = dn_stg_off + dn_total;
             assert!(
-                l.gu.off + gu_total <= eng.g.file_len as u64 && l.dn.off + dn_total <= eng.g.file_len as u64,
+                l.gu.abs + gu_total <= eng.g.file_len as u64 && l.dn.abs + dn_total <= eng.g.file_len as u64,
                 "layer {ip} expert tensor exceeds GGUF file length"
             );
             specs[ip] = LayerDiskSpec {
-                gu_file_off: l.gu.off,
+                gu_file_off: l.gu.abs,
                 gu_expert_bytes: l.gu.expert_bytes,
                 gu_total_bytes: gu_total,
-                dn_file_off: l.dn.off,
+                dn_file_off: l.dn.abs,
                 dn_expert_bytes: l.dn.expert_bytes,
                 dn_total_bytes: dn_total,
                 dn_stg_off,
@@ -1070,6 +1070,7 @@ fn encode_layer_pre_moe(
 ) {
     let eng = be.eng;
     let l = &eng.layers[ip];
+    eng.wsel(e, l.ch());
     let d = be.da;
     let ctl = msg.map(|_| &eng.loops[ip - LOOP_START]);
     let es = E as u32;
@@ -1309,7 +1310,7 @@ fn encode_layer_post_moe(
     let d = be.da;
 
     let (gu_off, dn_off) = match src {
-        ExpertWeightSrc::Resident => (l.gu.off, l.dn.off),
+        ExpertWeightSrc::Resident => { eng.wsel(e, l.ch()); (l.gu.off, l.dn.off) }
         ExpertWeightSrc::Staged { buf, dn_off } => {
             e.buf(buf, 0, 0);
             (0u64, dn_off)
@@ -1378,6 +1379,7 @@ fn encode_layer_post_moe(
     // Restore dense weights buffer(0) immediately after staged MoE kernels!
     if matches!(src, ExpertWeightSrc::Staged { .. }) {
         e.buf(&eng.w, 0, 0);
+        eng.wsel(e, l.ch());
     }
 
     // 7. Fused MoE combine + vectorized SoA ring post-conv + residual -> vec(out)
@@ -1423,6 +1425,7 @@ fn encode_lmhead_sample(
     let eng = be.eng;
     let d = be.da;
     e.buf(tok_out_buf, 0, 6);
+    eng.wsel(e, eng.output.ch);
     let w = &eng.output;
     match sample {
         Some(sc) if !sc.greedy() => {
@@ -1526,6 +1529,7 @@ fn read_active_experts(be: &BatchEngine, b_len: usize, mut hist: Option<&mut [u6
 fn sum_gpu_time(cbs: &[CmdBuf]) -> Duration {
     let mut secs = 0.0f64;
     for cb in cbs {
+        cb.wait_ok();   // also checks status/error: command buffers committed without their own wait are verified here
         let dt = cb.GPUEndTime() - cb.GPUStartTime();
         if dt.is_finite() && dt > 0.0 {
             secs += dt;
@@ -1740,6 +1744,7 @@ fn run_offloaded_body(
     let mut cb = eng.gpu.cmd();
     let mut enc = Enc::new(&cb);
     be.bind_batch(&enc, 0, 0);
+    eng.wsel(&enc, eng.tok_embd.ch);
     let ea = EmbedArgs {
         emb_lo: eng.tok_embd.off as u32,
         emb_hi: (eng.tok_embd.off >> 32) as u32,
@@ -1769,7 +1774,7 @@ fn run_offloaded_body(
 
         if sparse_io {
             // Sparse active-expert path: wait for router/topk, read back active IDs, pread ONLY active experts!
-            cb.waitUntilCompleted();
+            cb.wait_ok();
             all_cbs.push(cb);
 
             let active = read_active_experts(be, b_len, expert_hist.as_deref_mut().map(|h| &mut h[ex.ip]));
@@ -1831,7 +1836,7 @@ fn run_offloaded_body(
             // Wait for any previous GPU use of stg[next_buf] BEFORE starting SSD prefetch into stg[next_buf]!
             let next_buf = cur_buf ^ 1;
             if let Some(prev_cb) = pending_gpu[next_buf].take() {
-                prev_cb.waitUntilCompleted();
+                prev_cb.wait_ok();
             }
             if let Some(next_ip) = next_off[k] {
                 loader.prefetch_layer(next_ip, next_buf);
@@ -1854,12 +1859,12 @@ fn run_offloaded_body(
     }
     enc.end();
     cb.commit();
-    cb.waitUntilCompleted();
+    cb.wait_ok();
     all_cbs.push(cb);
 
     for p in pending_gpu.iter_mut() {
         if let Some(pcb) = p.take() {
-            pcb.waitUntilCompleted();
+            pcb.wait_ok();
         }
     }
 
@@ -1914,6 +1919,7 @@ pub fn step_offloaded_logits(
         let cb2 = eng.gpu.cmd();
         let e2 = Enc::new(&cb2);
         be.bind_batch(&e2, 0, 0);
+        eng.wsel(&e2, eng.output.ch);
         let la = LmHeadArgs {
             w_lo: w.off as u32,
             w_hi: (w.off >> 32) as u32,
@@ -1936,7 +1942,7 @@ pub fn step_offloaded_logits(
         }
         e2.end();
         cb2.commit();
-        cb2.waitUntilCompleted();
+        cb2.wait_ok();
         let sp = unsafe { (be.act.contents().as_ptr() as *const f32).add(d.slice_buf as usize) };
         for b in 0..b_len {
             let sl = unsafe { std::slice::from_raw_parts(sp.add(b * vcount), vcount) };
@@ -2109,6 +2115,7 @@ pub fn step_hot_cold_tokens(
     let mut cb = eng.gpu.cmd();
     let mut enc = Enc::new(&cb);
     be.bind_batch(&enc, 0, 0);
+    eng.wsel(&enc, eng.tok_embd.ch);
     let ea = EmbedArgs {
         emb_lo: eng.tok_embd.off as u32,
         emb_hi: (eng.tok_embd.off >> 32) as u32,
@@ -2133,7 +2140,7 @@ pub fn step_hot_cold_tokens(
 
         enc.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         all_cbs.push(cb);
 
         let sp = loader.layer_spec(ex.ip);
@@ -2185,7 +2192,7 @@ pub fn step_hot_cold_tokens(
     encode_lmhead_sample(be, &enc, b_len, &be.toks[1], 0, 0, sample);
     enc.end();
     cb.commit();
-    cb.waitUntilCompleted();
+    cb.wait_ok();
     all_cbs.push(cb);
 
     hc.step.wall_time = t_wall.elapsed();
@@ -2506,6 +2513,7 @@ pub fn run_macro_batch_bench(
             let e = Enc::new(&cb_emb);
             be.bind_batch(&e, 0, 0);
             e.buf(&macro_toks[cur_tok_in], 0, 6);
+            eng.wsel(&e, eng.tok_embd.ch);
             e.buf(&macro_states, 0, 9);
             for m in 0..n_micro {
                 let b_start = m * b_micro;
@@ -2598,7 +2606,7 @@ pub fn run_macro_batch_bench(
                 // Immediately start prefetching NEXT offloaded layer into stg[cur_buf ^ 1] while GPU runs all M micro-batches!
                 let next_buf = cur_buf ^ 1;
                 if let Some(prev_cb) = pending_gpu[next_buf].take() {
-                    prev_cb.waitUntilCompleted();
+                    prev_cb.wait_ok();
                 }
                 if let Some(next_ip) = next_off[k] {
                     loader.prefetch_layer(next_ip, next_buf);
@@ -2631,13 +2639,13 @@ pub fn run_macro_batch_bench(
             }
             e.end();
             cb_tail.commit();
-            cb_tail.waitUntilCompleted();
+            cb_tail.wait_ok();
             all_cbs.push(cb_tail);
         }
 
         for p in pending_gpu.iter_mut() {
             if let Some(pcb) = p.take() {
-                pcb.waitUntilCompleted();
+                pcb.wait_ok();
             }
         }
 

@@ -5,7 +5,7 @@
 use crate::engine::{
     Engine, MoeGemmHArgs, E, FF, LOOP_END, LOOP_START, NEXP, N_PHYS, TOPK,
 };
-use crate::metal::{Buf, Enc};
+use crate::metal::{Buf, CmdBufWait, Enc};
 use crate::multistream::{json_escape, parse_json, JVal};
 use crate::sampler::Sampler;
 use crate::session::Session;
@@ -680,7 +680,7 @@ impl PersonaHook {
         }
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
     }
 
     pub(crate) fn encode_lin(&self, eng: &Engine, e: &Enc, t: usize, tmp_base: u32, specs: &[LinSpec]) {
@@ -968,7 +968,7 @@ pub fn run_persona_check(model: &str, eris_path: &str, ziz_path: &str, ctx: usiz
     let cb = eng.gpu.cmd();
     eng.encode_prefill(&cb, 0, toks.len(), true, false);
     cb.commit();
-    cb.waitUntilCompleted();
+    cb.wait_ok();
     let base_pf = eng.logits().to_vec();
 
     // Load both adapters
@@ -995,7 +995,7 @@ pub fn run_persona_check(model: &str, eris_path: &str, ziz_path: &str, ctx: usiz
         let cb = eng.gpu.cmd();
         eng.encode_step(&cb, pos, pos + 1 == toks.len(), false);
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
     }
     let base_dec = eng.logits().to_vec();
     let (ba1, ba2, bmd, bkl) = kl_and_diff(&base_pf, &base_dec, eng.softcap);
@@ -1009,7 +1009,7 @@ pub fn run_persona_check(model: &str, eris_path: &str, ziz_path: &str, ctx: usiz
     let cb = eng.gpu.cmd();
     eng.encode_prefill(&cb, 0, toks.len(), true, false);
     cb.commit();
-    cb.waitUntilCompleted();
+    cb.wait_ok();
     let zero_pf = eng.logits().to_vec();
     let (a1, a2, maxd, kl) = kl_and_diff(&zero_pf, &base_pf, eng.softcap);
     println!("[Test 1] strength=0.0 vs base: argmax {a1} vs {a2} | maxdiff={maxd:.6} | KL={kl:.8}");
@@ -1034,7 +1034,7 @@ pub fn run_persona_check(model: &str, eris_path: &str, ziz_path: &str, ctx: usiz
         let cb = eng.gpu.cmd();
         eng.encode_prefill(&cb, 0, toks.len(), true, false);
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         let lg_pf = eng.logits().to_vec();
 
         // Step-by-step decode
@@ -1044,7 +1044,7 @@ pub fn run_persona_check(model: &str, eris_path: &str, ziz_path: &str, ctx: usiz
             let cb = eng.gpu.cmd();
             eng.encode_step(&cb, pos, pos + 1 == toks.len(), false);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
         }
         let lg_dec = eng.logits().to_vec();
         let (p1, d1, md, kl) = kl_and_diff(&lg_pf, &lg_dec, eng.softcap);

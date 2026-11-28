@@ -12,4 +12,5 @@ pub mod sampler;
 pub mod session;
 pub mod tokenizer;
 pub mod unicode_tables;
+pub mod wchunk;
 pub mod webui;

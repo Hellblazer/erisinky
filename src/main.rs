@@ -5,6 +5,7 @@ use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_US
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
 use inkling::tokenizer::Tokenizer;
+use inkling::metal::CmdBufWait;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -270,15 +271,16 @@ fn check(o: &Opts) {
                 let cbp = eng.gpu.cmd();
                 eng.encode_prefill(&cbp, p0, t, p0 + t == pf, false);
                 cbp.commit();
-                cbp.waitUntilCompleted();
+                cbp.wait_ok();
                 p0 += t;
             }
         } else if kv_disk {
             eng.gen_reserve(pos);
-            eng.step(pos, true, false).waitUntilCompleted();
+            let cbs = eng.step(pos, true, false);
+            eng.wait_step(&cbs);
         } else { eng.encode_step(&cb, pos, true, false); }
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         // dev: INK_KVQ=kbits,vbits rounds the cache as it is written, to measure what a coarser cache would cost
         if let Ok(v) = std::env::var("INK_KVQ") {
             let (kb, vb) = v.split_once(',').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())).unwrap();
@@ -326,7 +328,7 @@ fn debug(o: &Opts) {
         let cb = eng.gpu.cmd();
         eng.encode_step(&cb, pos, o.stop == usize::MAX, false);
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
     }
     let ar = eng.ar;
     stats("x0", &eng.arena(0, engine::E));
@@ -357,7 +359,7 @@ fn prof(o: &Opts) {
         eng.skip.set(skip);
         let mut ts = Vec::new();
         let cbs: Vec<_> = (0..reps).map(|r| { let cb = eng.gpu.cmd(); eng.encode_step(&cb, if vary { pos + r } else { pos }, true, false); cb.commit(); cb }).collect();
-        for cb in &cbs { cb.waitUntilCompleted(); ts.push(cb.GPUEndTime() - cb.GPUStartTime()); }
+        for cb in &cbs { cb.wait_ok(); ts.push(cb.GPUEndTime() - cb.GPUStartTime()); }
         ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
         ts[reps / 2] * 1e3
     };
@@ -390,12 +392,12 @@ fn prof_pf(o: &Opts) {
     let p0 = o.n.min(o.ctx - t);
     // fill the cache up to p0 so attention sees a realistic context
     let mut q = 0;
-    while q < p0 { let n = (p0 - q).min(t); let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, q, n, false, false); cb.commit(); cb.waitUntilCompleted(); q += n; }
+    while q < p0 { let n = (p0 - q).min(t); let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, q, n, false, false); cb.commit(); cb.wait_ok(); q += n; }
     let once = |skip: u32| -> f64 {
         eng.skip.set(skip);
         let cb = eng.gpu.cmd();
         eng.encode_prefill(&cb, p0, t, true, true);
-        cb.commit(); cb.waitUntilCompleted();
+        cb.commit(); cb.wait_ok();
         (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3
     };
     once(0); once(0);
@@ -434,7 +436,7 @@ fn routes(o: &Opts) {
         eng.set_tokens(pos, &[tok]);
         let cb = eng.gpu.cmd();
         eng.encode_step(&cb, pos, true, true);
-        cb.commit(); cb.waitUntilCompleted();
+        cb.commit(); cb.wait_ok();
         sess.n_past += 1;
         let r = eng.routes();
         out += &format!("G {tok} {}\n", r.iter().map(|x| x.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join(";"));
@@ -453,7 +455,7 @@ fn vcost(o: &Opts) {
     let pos = 300usize;
     let time = |f: &dyn Fn(&metal::CmdBuf)| -> f64 {
         let mut ts = Vec::new();
-        for _ in 0..12 { let cb = eng.gpu.cmd(); f(&cb); cb.commit(); cb.waitUntilCompleted(); ts.push(cb.GPUEndTime() - cb.GPUStartTime()); }
+        for _ in 0..12 { let cb = eng.gpu.cmd(); f(&cb); cb.commit(); cb.wait_ok(); ts.push(cb.GPUEndTime() - cb.GPUStartTime()); }
         ts.sort_by(|a, b| a.partial_cmp(b).unwrap()); ts[6] * 1e3
     };
     let step = time(&|cb| eng.encode_step(cb, pos, true, true));
@@ -466,6 +468,7 @@ fn vcost(o: &Opts) {
 
 fn main() {
     let (cmd, o) = parse();
+    if let Err(e) = metal::WorkingSetPolicy::from_env() { eprintln!("[inkling] error: {e}"); std::process::exit(2); }
     match cmd.as_str() {
         "check" => check(&o),
         "debug" => debug(&o),
@@ -496,7 +499,7 @@ fn main() {
             let t = pt.len().min(eng.chunk);
             eng.reset();
             eng.set_tokens(0, &pt);
-            let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, t, false, false); cb.commit(); cb.waitUntilCompleted();
+            let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, t, false, false); cb.commit(); cb.wait_ok();
             let tl = eng.moe_tiles();
             let (gu, dn) = eng.kbench_moe_pf(t);
             println!("T={t}: tiles {} x8sg {} x4sg | gate/up {gu:.1} TFLOPs, down {dn:.1} TFLOPs (real flops)", tl[0].len(), tl[1].len());
@@ -538,7 +541,7 @@ fn main() {
                 let cb = gpu.cmd(); let e = metal::Enc::new(&cb);
                 e.pso(&gpu.pso("k_w")); e.buf(&buf, 0, 0); e.bytes(&[first, stride], 1);
                 e.dispatch((n.div_ceil(64), 1, 1), 64); e.end();
-                let t = std::time::Instant::now(); cb.commit(); cb.waitUntilCompleted(); t.elapsed().as_secs_f64() * 1e3
+                let t = std::time::Instant::now(); cb.commit(); cb.wait_ok(); t.elapsed().as_secs_f64() * 1e3
             };
             let mib = |m: usize| (m << 18) as u32;      // MiB -> uint index
             let rd = |m: usize| unsafe { *(ptr.add(m << 20) as *const u32) };
@@ -581,7 +584,7 @@ fn main() {
             eng.reset(); eng.reserve(n + d + 1, false); eng.ensure_batch(n.min(eng.chunk)); eng.qcap_alloc(n);
             eng.set_tokens(0, &pt);
             let mut p0 = 0;
-            while p0 < n { let t = (n - p0).min(eng.chunk); let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, p0, t, p0 + t == n, false); cb.commit(); cb.waitUntilCompleted(); p0 += t; }
+            while p0 < n { let t = (n - p0).min(eng.chunk); let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, p0, t, p0 + t == n, false); cb.commit(); cb.wait_ok(); p0 += t; }
             let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
             let first = am(eng.logits()) as u32;
             let snap = eng.snapshot();
@@ -592,7 +595,7 @@ fn main() {
                 for i in 0..d {
                     if let Some(tt) = toks { tok = tt[i]; }
                     eng.set_tokens(n + i, &[tok]);
-                    let cb = eng.gpu.cmd(); eng.encode_step(&cb, n + i, true, false); cb.commit(); cb.waitUntilCompleted();
+                    let cb = eng.gpu.cmd(); eng.encode_step(&cb, n + i, true, false); cb.commit(); cb.wait_ok();
                     let lg: Vec<f32> = eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect();
                     ts.push(tok); tok = am(&lg) as u32; lgs.push(lg);
                 }
@@ -631,7 +634,7 @@ fn main() {
             let n = pt.len().min(eng.chunk);
             eng.reset(); eng.reserve(n + 1, false); eng.ensure_batch(n);
             eng.set_tokens(0, &pt);
-            let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, n, false, false); cb.commit(); cb.waitUntilCompleted();
+            let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, n, false, false); cb.commit(); cb.wait_ok();
             println!("last layer, {n} keys, last 48 queries x 24 heads: share of keys within a margin of the best score");
             for (m, mean, worst) in eng.kv_screen(n, 48, &[8.0, 12.0, 17.0, 25.0]) {
                 println!("  within {m:4.0} logits (weight > e^-{m:.0}): mean {:6.2}% of keys, worst head {:6.2}%", mean * 100.0, worst * 100.0);

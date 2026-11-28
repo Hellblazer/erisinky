@@ -7,7 +7,7 @@ use crate::engine::{
     ToHalfArgs, TopkBArgs, VecAlloc, BLOCK, B_NVEC, E, EXT, FF, HD, LOOP_END, LOOP_START, NCH,
     NEXP, NH, NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
 };
-use crate::metal::{Buf, Enc};
+use crate::metal::{Buf, CmdBufWait, Enc};
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -1623,6 +1623,7 @@ impl<'a> MsEngine<'a> {
     ) -> usize {
         let eng = self.eng;
         let l = &eng.layers[ip];
+        eng.wsel(e, l.ch());
         let ll = &self.adapter.layers[ip];
         let d = self.arena;
         let ctl = msg.map(|_| &eng.loops[ip - LOOP_START]);
@@ -1886,6 +1887,7 @@ impl<'a> MsEngine<'a> {
             e.buf(&self.meta_buf, 0, 7);
 
             // 1. Multi-Stream Embedding -> vec(0)
+            eng.wsel(&e, eng.tok_embd.ch);
             let ea = MsEmbedArgs {
                 emb_lo: eng.tok_embd.off as u32,
                 emb_hi: (eng.tok_embd.off >> 32) as u32,
@@ -1976,6 +1978,7 @@ impl<'a> MsEngine<'a> {
             self.go(&e, "k_ms_out_prep", &op, (4, 1, 1), 256);
 
             // 5. Full lm_head GEMM for the 4 output tokens -> f32 d.logits[4 * n_vocab]
+            eng.wsel(&e, eng.output.ch);
             let w = &eng.output;
             let la = LmHeadArgs {
                 w_lo: w.off as u32,
@@ -1995,7 +1998,7 @@ impl<'a> MsEngine<'a> {
             e.end();
         }
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
 
         // CPU exact silence_adapter + tool_adapter logit patching + softcap + sampling (<0.3 ms!)
         let nv = self.eng.n_vocab;
