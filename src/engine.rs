@@ -864,8 +864,22 @@ impl Engine {
     /// Wait for a step's final command buffer (`step`'s result), then check the intermediate buffers of the `--kv-disk` tier,
     /// which are complete by queue order. Every wait on a `step` result goes through here.
     pub fn wait_step(&self, cb: &CmdBuf) {
-        cb.wait_ok();
-        if let Some(t) = &self.tier { t.mids.check_ok(); }
+        if let Err(msg) = self.wait_step_check(cb) { fatal(&msg); }
+    }
+    /// `wait_step` that returns the failure text instead of aborting. Same two checks: the final buffer, then (with `--kv-disk`)
+    /// the intermediates, with the final buffer's failure reported first.
+    ///
+    /// State after `Err`: the engine must be discarded (or its session re-prefilled from scratch). The failed step wrote this
+    /// position's K/V and advanced the recurrent state in place, so neither re-running the step nor continuing from it is
+    /// sound. What this call does guarantee is that dropping or re-waiting the engine cannot abort later: the failure is
+    /// reported once (the intermediate log is drained) and, with `--kv-disk`, the in-flight staging buffers are forgotten so
+    /// the next `step` or `tier_wait` does not re-wait the failed one with `wait_ok`. Other steps still in flight are not waited.
+    pub fn wait_step_check(&self, cb: &CmdBuf) -> Result<(), String> {
+        let r = wait_step_check(cb, self.tier.as_ref().map(|t| &t.mids));
+        if r.is_err() {
+            if let Some(t) = &self.tier { for p in t.pending.borrow_mut().iter_mut() { *p = None; } }
+        }
+        r
     }
     /// Start keeping only the newest positions in memory: `n` positions are cached, in the normal layout. GPU idle.
     fn tier_enter(&self, n: usize) {
