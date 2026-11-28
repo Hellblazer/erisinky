@@ -20,7 +20,7 @@ Every POST in these files carries the same 63-entry `tools` array, so no
 side request (title, summary, next-speaker check) appears in this capture.
 Every request has `stream: true`, `stream_options` and `max_tokens: 16384`
 (no `max_completion_tokens`, no `reasoning_effort`). Each run starts a fresh
-message list; within a run, the message count grows by two per turn.
+message list; within a run, the message count grows by two per turn (by more after a turn with parallel tool calls: run-2 and run-3 go 4, 7, 9, ...).
 
 Scrub: the capturing user's home directory was replaced with `/Users/user`
 and the data volume's name with `/Volumes/data` in all three files. Each file was then checked with
@@ -56,7 +56,7 @@ backend, captured 2026-11-28 for RDR-017 P0, so that the fixtures contain
   carries none.
 - Covered: array content (user context blocks), null assistant content on
   tool-call turns, reasoning_content on echoed turns. Parallel tool calls are
-  present in run-1 to run-3 (19 multi-call assistant turns) and absent from this run.
+  present in run-1 to run-3 (3 distinct multi-call assistant turns, one per run, echoed in later requests) and absent from this run.
 - Absent: tool-level error results (none appear in any run), response SSE (the
   proxy records request bodies only). Non-ASCII is present in the user context
   (box-drawing characters from a directory listing) and in assistant text (em
