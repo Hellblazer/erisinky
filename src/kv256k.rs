@@ -1572,6 +1572,12 @@ impl HotRamLruCache {
     }
 
     /// Allocate a hot `pid` for `logical_id`, evicting the LRU unpinned page to `NvmeColdStore` if full.
+    ///
+    /// State after `Err` (all hot pages pinned, or the victim's cold spill failed): the cache is exactly as it was before the
+    /// call. A failed spill gives back the cold slot it took (the slot goes to the store's free list), and the victim keeps its
+    /// hot mapping, its dirty flag and its pre-existing cold slot, if it had one, so a page that belongs to another live session
+    /// is neither lost nor aliased. A victim that was dirty and already had a cold slot keeps that slot, whose contents the
+    /// failed write may have partly overwritten; the hot copy is still the page's data and stays dirty.
     pub fn alloc_for_logical(
         &mut self, logical_id: u64, pin_now: bool, dirty: bool,
         cold: &mut NvmeColdStore, kv_comp: &Buf, kv_scales: &Buf,
@@ -1595,11 +1601,20 @@ impl HotRamLruCache {
                 }
             }
             let (vp, _) = victim.ok_or_else(|| "HotRamLruCache exhausted: all hot pages are pinned!".to_string())?;
-            if let Some(old_lid) = self.hot_to_logical[vp].take() {
-                if self.dirty[vp] || !self.logical_to_cold.contains_key(&old_lid) {
+            // The victim's mapping is dropped only after its spill succeeds: a spill `Err` must leave the cache as it was.
+            if let Some(old_lid) = self.hot_to_logical[vp] {
+                let has_cold = self.logical_to_cold.contains_key(&old_lid);
+                if self.dirty[vp] || !has_cold {
                     let cslot = *self.logical_to_cold.entry(old_lid).or_insert_with(|| cold.alloc_slot());
-                    cold.spill_hot_page(cslot, vp as u32, kv_comp, kv_scales, self.hot_cap)?;
+                    if let Err(m) = cold.spill_hot_page(cslot, vp as u32, kv_comp, kv_scales, self.hot_cap) {
+                        if !has_cold {
+                            self.logical_to_cold.remove(&old_lid);
+                            cold.free_slot(cslot);
+                        }
+                        return Err(m);
+                    }
                 }
+                self.hot_to_logical[vp] = None;
                 self.logical_to_hot.remove(&old_lid);
                 self.evictions += 1;
             }
@@ -2235,6 +2250,34 @@ fn wait_for(sess: &mut Kv256kSession, cb: &CmdBuf, checked: bool) -> Result<(), 
     wait_mode(cb, checked).map_err(|m| { sess.poisoned = true; m })
 }
 
+const SUM_POOL_EXHAUSTED: &str = "KvPageSummary/Wht2 pool exhausted";
+
+/// Summary pages for logical pages `0..n_completed` of `sess`, for a load that recomputes every one of them. A page that
+/// already has one (an earlier load of the same session, which a failed or repeated load leaves behind) keeps it, so a retry
+/// never strands the earlier page; the others take a page from `free_sum` in page order. The result is recorded in
+/// `sess.sum_pages` and returned in page order.
+///
+/// State after `Err` (the pool ran dry): `sess.sum_pages` is as it was and every page taken here is back on `free_sum` in its
+/// old order, so nothing is recorded that was never computed and nothing leaks.
+fn claim_summary_pages(free_sum: &mut Vec<u32>, sess: &mut Kv256kSession, n_completed: usize) -> Result<Vec<u32>, String> {
+    let mut spids = Vec::with_capacity(n_completed);
+    let mut taken: Vec<u32> = Vec::new();
+    for lp in 0..n_completed {
+        let have = sess.sum_pages[lp];
+        if have != u32::MAX {
+            spids.push(have);
+        } else if let Some(p) = free_sum.pop() {
+            taken.push(p);
+            spids.push(p);
+        } else {
+            while let Some(p) = taken.pop() { free_sum.push(p); }
+            return Err(SUM_POOL_EXHAUSTED.to_string());
+        }
+    }
+    sess.sum_pages[..n_completed].copy_from_slice(&spids);
+    Ok(spids)
+}
+
 /// What a failed `append_fp16_kv_from_engine*` does to the pins it took and to the session. Checked: the pins are released and
 /// the session is poisoned. Unchecked: nothing, so the aborting entry point keeps the failure state it always had (pins held,
 /// no poison).
@@ -2623,7 +2666,7 @@ impl<'a> Kv256kPool<'a> {
     pub fn free_swa_outer_page(&mut self, pid: u32) { self.swa_outer_free.push(pid); }
 
     pub fn alloc_sum_page(&mut self) -> Result<u32, String> {
-        self.free_sum.pop().ok_or_else(|| "KvPageSummary/Wht2 pool exhausted".to_string())
+        self.free_sum.pop().ok_or_else(|| SUM_POOL_EXHAUSTED.to_string())
     }
     pub fn free_sum_page(&mut self, spid: u32) { self.free_sum.push(spid); }
 
@@ -2752,16 +2795,32 @@ impl<'a> Kv256kPool<'a> {
 
     /// Load a live session's complete post-prefill state (`0..n_toks`) directly from `self.eng`'s
     /// exact `kv_full`, `kv_swa`, and `cs` buffers on GPU (used for exact E2E 48-layer logit KL verification!).
+    ///
+    /// Aborts the process on a GPU failure (`load_session_from_engine_checked` returns it). A non-GPU `Err` leaves whatever the
+    /// call had attached to `sess` in place and does not poison the session; the summary pages are all-or-nothing and a repeated
+    /// load reuses the ones already recorded (see the checked form).
     pub fn load_session_from_engine(&mut self, sess: &mut Kv256kSession, n_toks: usize, next_tok: u32) -> Result<(), String> {
         self.load_session_impl(sess, n_toks, next_tok, false)
     }
 
     /// `load_session_from_engine` that returns a GPU failure instead of aborting.
     ///
-    /// State after a GPU `Err`: `sess` is poisoned, `sess.pos` and `sess.next_tok` are unchanged (the load is not recorded), and
-    /// the pool is reusable once the caller runs `reset_session(sess)`, which frees what the partial load attached (CS slot,
-    /// SWA pages, logical and summary pages) and clears the poison. Hot pages this call pinned are unpinned before it returns.
-    /// A session that was already poisoned is refused with `Err` before anything runs.
+    /// State after `Err`, by failure point (`sess.pos` and `sess.next_tok` are unchanged in every case: the load is not
+    /// recorded; hot pages this call pinned are unpinned before it returns):
+    /// - The session is already poisoned (refused before anything runs), or the FP16 CS slot pool is exhausted (`alloc_cs`,
+    ///   only when `sess` has no CS slot yet). Nothing was written: `sess` and the pool are untouched and the poison is not
+    ///   changed.
+    /// - The CS broadcast fails, or any later `Err`: a SWA page allocation fails, a SWA load or copy fails, a hot-page
+    ///   allocation fails (all pinned, or a cold-store spill fails), the compress fails, the summary pages cannot all be
+    ///   allocated, or the summarize fails. `sess` is poisoned, because the CS slot (and with it any state the session
+    ///   already had) was overwritten. The pool is reusable once the caller runs `reset_session(sess)`, which frees what the
+    ///   partial load attached (CS slot, SWA pages, logical and summary pages) and clears the poison.
+    /// - Summary pages are all-or-nothing: when the pool cannot supply all of them, `sess.sum_pages` is as it was and none is
+    ///   held. After a failed summarize kernel the pages are recorded in `sess.sum_pages` but hold undefined contents; the
+    ///   poison covers that (`reset_session` frees them).
+    ///
+    /// A load that finds summary pages already recorded for the session (a repeated load) reuses them instead of taking new
+    /// ones, in both forms, so a retry never strands the earlier pages.
     pub fn load_session_from_engine_checked(&mut self, sess: &mut Kv256kSession, n_toks: usize, next_tok: u32) -> Result<(), String> {
         self.load_session_impl(sess, n_toks, next_tok, true)
     }
@@ -2780,8 +2839,6 @@ impl<'a> Kv256kPool<'a> {
     }
 
     fn load_session_steps(&mut self, sess: &mut Kv256kSession, n_toks: usize, checked: bool, hot_pids: &mut Vec<u32>) -> Result<(), String> {
-        let pt = self.cfg.page_toks;
-
         // 1. Allocate & broadcast FP16 CS slot from Engine's fp32 CS (`prefix_len = n_toks`)
         let cs_slot = match sess.cs_slot {
             Some(c) => c,
@@ -2808,6 +2865,18 @@ impl<'a> Kv256kPool<'a> {
             cb.commit();
             wait_for(sess, &cb, checked)?;
         }
+
+        // The CS broadcast completed: `sess` now holds the engine's recurrent state, so whatever fails from here on (a SWA,
+        // hot-page or summary page allocation as much as a kernel) leaves it half-loaded. Checked mode poisons it; unchecked
+        // mode is left alone, so the aborting entry point behaves as before.
+        let r = self.load_session_after_cs(sess, n_toks, checked, hot_pids);
+        poison_if_checked(sess, checked, &r);
+        r
+    }
+
+    /// Steps 2 to 4 of `load_session_steps`: everything after the CS broadcast completed.
+    fn load_session_after_cs(&mut self, sess: &mut Kv256kSession, n_toks: usize, checked: bool, hot_pids: &mut Vec<u32>) -> Result<(), String> {
+        let pt = self.cfg.page_toks;
 
         // 2. Load SWA window (`[first_pos .. n_toks)`) from `eng.kv_swa` into Tiered SWA or legacy SWA
         let nkeys_swa = n_toks.min(EXT);
@@ -2938,9 +3007,9 @@ impl<'a> Kv256kPool<'a> {
         if n_completed > 0 {
             let pid_off = 0usize;
             let spid_off = n_completed.div_ceil(16) * 16;
-            for lp in 0..n_completed {
-                let spid = self.alloc_sum_page()?;
-                sess.sum_pages[lp] = spid;
+            // all-or-nothing: a pool that runs dry leaves `sess.sum_pages` as it was and every page taken here back in the pool
+            let spids = claim_summary_pages(&mut self.free_sum, sess, n_completed)?;
+            for (lp, &spid) in spids.iter().enumerate() {
                 unsafe {
                     *mp.add(pid_off + lp) = hot_pids[lp];
                     *mp.add(spid_off + lp) = spid;
@@ -3052,11 +3121,10 @@ impl<'a> Kv256kPool<'a> {
     ///   `reset_session(sess)`, which also clears the poison; do not free those resources yourself. A poisoned session is
     ///   refused with `Err` by every step, prefill, load and append until then. The poison is set even for a failure that
     ///   wrote nothing (the first page allocation after the CS step, say): the cost is one `reset_session`.
-    /// - A cold-store spill failure inside the hot-page allocation is not rolled back (`alloc_for_logical` drops the evicted
-    ///   page's hot mapping before it spills): the victim keeps a stale `logical_to_hot` entry and a cold slot that holds no
-    ///   data, and its hot page is not freed. `reset_session(sess)` recovers that only when the evicted page belongs to
-    ///   `sess`. When it belongs to another live session, the pool is left inconsistent (that session's page can alias the
-    ///   hot page when it is reused). The rollback is pre-existing work, tracked as bead s0sn item (b).
+    /// - A hot-page allocation that fails because the cold-store spill of the evicted page failed leaves the hot cache and the
+    ///   cold store as they were (`alloc_for_logical` rolls the eviction back, see its doc), whichever session the evicted
+    ///   page belongs to. Nothing of another live session is touched, and `reset_session(sess)` returns the pool to its
+    ///   baseline like any other failure. The cold store's slot counter may have moved on; the slot is on its free list.
     pub fn append_fp16_kv_from_engine_checked(
         &mut self,
         sess: &mut Kv256kSession,
@@ -4939,6 +5007,19 @@ impl<'a> Kv256kPool<'a> {
 
     /// Upload metadata for a batch of active 256K sessions and encode ONE complete 48-layer sparse-WHT decode step
     /// (6-class MoE + FP16 CS + Tiered SWA + DC-mean + WHT-2bit-sketch/Quest + WHT-K3V2/KV4/KV2 sparse attention + fused argmax).
+    ///
+    /// This only encodes: it commits nothing and waits for nothing, so it has no GPU failure of its own and no checked form
+    /// (bead s0sn item c). The caller commits the returned buffer, waits it and releases the returned pins with `unpin_pids`.
+    /// Every caller in this repository and in inkling-ikv waits with the aborting `wait_ok`, so a GPU failure ends the process
+    /// before any session can be reused and nothing needs poisoning. A caller that waits with a `Result`-returning wait and
+    /// carries on must set `poisoned` on every session of the batch when the wait fails (the step updates their CS state and
+    /// SWA rings in place, so a retry would apply it twice); `step_one_checked` and `step_single_logits_checked` do that for
+    /// the one-session case and are the ones to use.
+    ///
+    /// State after `Err` (a poisoned session in the batch, which is refused before anything runs, or a hot-page allocation that
+    /// fails while pinning): the pages pinned so far are unpinned, nothing was written to the GPU and no session is poisoned.
+    /// Session pages (SWA, logical, summary slots) may already be attached, as in `step_one`; the hot cache is as it was
+    /// before the failing allocation (see `HotRamLruCache::alloc_for_logical`).
     pub fn upload_and_encode_decode_step(
         &mut self, sessions: &mut [Kv256kSession], meta_idx: usize, tok_in_idx: usize, tok_out_idx: usize, skip: u32,
     ) -> Result<(CmdBuf, Vec<u32>), String> {
@@ -6940,11 +7021,213 @@ mod checked_tests {
     }
 
     /// Pool bookkeeping that must come back to its baseline after any failed call (and after `reset_session`): pins, the CS,
-    /// summary and SWA free lists, the LRU's free hot pages and its hot and cold maps, and the cold store's free slots.
-    /// (The cold free slots are only a baseline while nothing spills: these tests stay well inside the hot cache.)
+    /// summary and SWA free lists, the LRU's free hot pages and its hot and cold maps, and the cold slots in use (those taken
+    /// and not freed: a failed spill hands its slot back, so the count returns to its baseline while the free list may grow).
     fn books(p: &Kv256kPool<'_>) -> Books {
         (p.lru.pin_count.iter().sum::<u32>(), p.free_cs.len(), p.free_sum.len(), p.swa_inner_free.len(), p.swa_outer_free.len(), p.swa_free.len(),
-         p.lru.free_pids.len(), p.lru.logical_to_hot.len(), p.lru.logical_to_cold.len(), p.cold.free_slots.len())
+         p.lru.free_pids.len(), p.lru.logical_to_hot.len(), p.lru.logical_to_cold.len(), (p.cold.next_slot as usize) - p.cold.free_slots.len())
+    }
+
+    // ---- the hot cache and the cold store on their own (no engine, so these run on any Mac) ----
+
+    /// Everything `alloc_for_logical` may touch, in a comparable form.
+    #[derive(Debug, PartialEq)]
+    struct LruState {
+        free: Vec<u32>, hot_to_logical: Vec<Option<u64>>, to_hot: Vec<(u64, u64)>, to_cold: Vec<(u64, u64)>,
+        pins: Vec<u32>, dirty: Vec<bool>, last_used: Vec<u64>, clock: u64, evictions: u64, cold_in_use: u64,
+    }
+    fn lru_state(l: &HotRamLruCache, c: &NvmeColdStore) -> LruState {
+        let sorted = |m: Vec<(u64, u64)>| { let mut m = m; m.sort(); m };
+        LruState {
+            free: l.free_pids.clone(), hot_to_logical: l.hot_to_logical.clone(),
+            to_hot: sorted(l.logical_to_hot.iter().map(|(&k, &v)| (k, v as u64)).collect()),
+            to_cold: sorted(l.logical_to_cold.iter().map(|(&k, &v)| (k, v)).collect()),
+            pins: l.pin_count.clone(), dirty: l.dirty.clone(), last_used: l.last_used.clone(), clock: l.clock, evictions: l.evictions,
+            cold_in_use: c.next_slot - c.free_slots.len() as u64,
+        }
+    }
+    /// The cache's own bookkeeping agrees with itself: the two maps are inverse, a free page is mapped to nothing and listed
+    /// once, and every page is either free or mapped. A failed eviction that drops the victim's mapping early breaks this.
+    fn assert_lru_consistent(l: &HotRamLruCache, what: &str) {
+        for (&lid, &pid) in &l.logical_to_hot {
+            assert_eq!(l.hot_to_logical[pid as usize], Some(lid), "{what}: logical {lid} maps to hot {pid}, which does not map back");
+        }
+        let mut free = l.free_pids.clone();
+        free.sort();
+        free.dedup();
+        assert_eq!(free.len(), l.free_pids.len(), "{what}: a page is on the free list twice");
+        for (pid, m) in l.hot_to_logical.iter().enumerate() {
+            match m {
+                Some(lid) => {
+                    assert_eq!(l.logical_to_hot.get(lid), Some(&(pid as u32)), "{what}: hot {pid} holds logical {lid} that does not map back");
+                    assert!(!l.free_pids.contains(&(pid as u32)), "{what}: mapped hot page {pid} is on the free list");
+                }
+                None => assert!(l.free_pids.contains(&(pid as u32)), "{what}: hot page {pid} is neither mapped nor free"),
+            }
+        }
+    }
+
+    /// A cold store whose spill fails: its file is read-only, so `write_all_at` returns EBADF. Returns the working file.
+    fn break_cold_store(c: &mut NvmeColdStore) -> File {
+        let ro = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).expect("open a read-only file");
+        std::mem::replace(&mut c.file, ro)
+    }
+
+    /// A 2-page hot cache with real (shared-storage) buffers, a cold store and the Gpu that keeps them alive.
+    fn tiny_cache() -> (Gpu, Buf, Buf, NvmeColdStore, HotRamLruCache) {
+        let g = Gpu::new(SRC, &["k_fill"]);
+        let cold = NvmeColdStore::new(64, 3).expect("cold store");
+        let hot_cap = 2;
+        let comp = g.buffer(N_FULL * hot_cap * cold.payload_slot_bytes);
+        let sc = g.buffer(N_FULL * hot_cap * cold.scale_slot_bytes);
+        (g, comp, sc, cold, HotRamLruCache::new(hot_cap))
+    }
+
+    #[test]
+    fn a_failed_spill_leaves_the_cache_and_the_cold_store_as_they_were() {
+        let (_g, comp, sc, mut cold, mut lru) = tiny_cache();
+        // two live pages of "another session": 11 is the least recently used, both unpinned and dirty, neither has a cold copy
+        lru.alloc_for_logical(11, false, true, &mut cold, &comp, &sc).unwrap();
+        lru.alloc_for_logical(12, false, true, &mut cold, &comp, &sc).unwrap();
+        assert_lru_consistent(&lru, "setup");
+        let before = lru_state(&lru, &cold);
+        let good = break_cold_store(&mut cold);
+
+        let e = lru.alloc_for_logical(99, true, true, &mut cold, &comp, &sc).unwrap_err();
+        assert!(e.contains("cold spill write_all_at"), "{e}");
+        assert_eq!(lru_state(&lru, &cold), before, "a failed spill changed the cache or the cold store");
+        assert_lru_consistent(&lru, "after the failed spill");
+        assert_eq!(lru.peek_hot(11), Some(0), "the victim lost its hot page");
+        assert!(!lru.logical_to_cold.contains_key(&11), "a cold entry that points at no data was left behind");
+
+        // the owner of the victim keeps using it, and the pool still works once the store does
+        lru.free_logical(11, &mut cold);
+        assert_lru_consistent(&lru, "the victim's owner freed it");
+        cold.file = good;
+        assert_eq!(lru.alloc_for_logical(99, true, true, &mut cold, &comp, &sc).unwrap(), 0, "the freed page is reused");
+        assert_eq!(lru.alloc_for_logical(98, true, true, &mut cold, &comp, &sc).unwrap(), 1, "page 12 is now the victim and spills");
+        assert_eq!((lru.peek_hot(12), lru.evictions), (None, 1));
+        assert!(lru.logical_to_cold.contains_key(&12));
+        assert_lru_consistent(&lru, "after the pool recovered");
+    }
+
+    #[test]
+    fn a_failed_spill_of_a_page_that_already_has_a_cold_copy_keeps_that_copy() {
+        let (_g, comp, sc, mut cold, mut lru) = tiny_cache();
+        lru.alloc_for_logical(11, false, true, &mut cold, &comp, &sc).unwrap();
+        lru.alloc_for_logical(12, false, true, &mut cold, &comp, &sc).unwrap();
+        // page 11 was spilled before, came back and was dirtied again: it has a cold slot and must be written again
+        let slot = cold.alloc_slot();
+        lru.logical_to_cold.insert(11, slot);
+        let before = lru_state(&lru, &cold);
+        let good = break_cold_store(&mut cold);
+        assert!(lru.alloc_for_logical(99, false, false, &mut cold, &comp, &sc).is_err());
+        assert_eq!(lru_state(&lru, &cold), before);
+        assert_eq!(lru.logical_to_cold.get(&11), Some(&slot), "the page's existing cold slot was dropped or freed");
+        assert!(!cold.free_slots.contains(&slot), "the page's existing cold slot was freed");
+        assert_lru_consistent(&lru, "after the failed spill");
+
+        cold.file = good;
+        let pid = lru.alloc_for_logical(99, false, false, &mut cold, &comp, &sc).unwrap();
+        assert_eq!(pid, 0);
+        assert_eq!((lru.peek_hot(11), lru.peek_hot(99), lru.evictions), (None, Some(0), 1));
+        assert_eq!(lru.logical_to_cold.get(&11), Some(&slot), "the eviction that worked must keep using the page's cold slot");
+        assert_lru_consistent(&lru, "after the eviction that worked");
+    }
+
+    #[test]
+    fn an_eviction_that_works_still_spills_unmaps_and_counts() {
+        let (_g, comp, sc, mut cold, mut lru) = tiny_cache();
+        lru.alloc_for_logical(11, false, true, &mut cold, &comp, &sc).unwrap();
+        lru.alloc_for_logical(12, false, true, &mut cold, &comp, &sc).unwrap();
+        let pid = lru.alloc_for_logical(99, true, true, &mut cold, &comp, &sc).unwrap();
+        assert_eq!(pid, 0, "the least recently used page is the victim");
+        assert_eq!((lru.peek_hot(11), lru.peek_hot(99), lru.hot_to_logical[0], lru.evictions), (None, Some(0), Some(99), 1));
+        assert_eq!(lru.logical_to_cold.len(), 1, "the victim has a cold copy");
+        assert_eq!(cold.bytes_written, cold.aligned_page_bytes as u64, "the victim was not written");
+        assert_eq!((lru.pin_count[0], lru.dirty[0]), (1, true));
+        assert_lru_consistent(&lru, "after the eviction");
+    }
+
+    #[test]
+    fn an_allocation_with_every_hot_page_pinned_fails_and_changes_nothing() {
+        let (_g, comp, sc, mut cold, mut lru) = tiny_cache();
+        lru.alloc_for_logical(11, true, true, &mut cold, &comp, &sc).unwrap();
+        lru.alloc_for_logical(12, true, true, &mut cold, &comp, &sc).unwrap();
+        let before = lru_state(&lru, &cold);
+        let e = lru.alloc_for_logical(99, true, true, &mut cold, &comp, &sc).unwrap_err();
+        assert!(e.contains("all hot pages are pinned"), "{e}");
+        assert_eq!(lru_state(&lru, &cold), before);
+    }
+
+    /// The load has one body for both forms; what a failure after the CS broadcast does to the session is a property of the
+    /// source's shape (the behavioural check needs a model, see the ignored `failed_allocations_...` test): everything after the
+    /// broadcast runs inside one call whose `Err` is passed through `poison_if_checked`, and the summary pages are claimed all
+    /// or nothing, never one `alloc_sum_page` at a time.
+    #[test]
+    fn a_load_that_fails_after_the_cs_broadcast_poisons_in_checked_mode_and_claims_its_summary_pages_whole() {
+        let full = include_str!("kv256k.rs");
+        let src = &full[..full.find("#[cfg(test)]\nmod tests").expect("test module marker")];
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let steps = flat(&without_comments(fn_body(src, "load_session_steps")));
+        let tail = flat(&without_comments(fn_body(src, "load_session_after_cs")));
+        let at = |h: &str, n: &str| h.find(n).unwrap_or_else(|| panic!("`{n}` is missing from {h}"));
+        assert!(at(&steps, "wait_for(sess, &cb, checked)?;") < at(&steps, "let r = self.load_session_after_cs(sess, n_toks, checked, hot_pids);"),
+                "the CS broadcast wait must come before the call that is poisoned");
+        assert!(at(&steps, "let r = self.load_session_after_cs(") < at(&steps, "poison_if_checked(sess, checked, &r);"));
+        assert!(steps.contains("poison_if_checked(sess, checked, &r); r }"), "{steps}");
+        assert!(tail.contains("claim_summary_pages(&mut self.free_sum, sess, n_completed)?"), "{tail}");
+        assert!(!tail.contains("alloc_sum_page"), "the load takes summary pages one at a time again");
+    }
+
+    // ---- summary pages of a load ----
+
+    fn sess_with_sum(sum: &[u32]) -> Kv256kSession {
+        let mut s = Kv256kSession::new(0);
+        s.sum_pages = sum.to_vec();
+        s
+    }
+
+    #[test]
+    fn claiming_summary_pages_takes_them_in_page_order_and_records_them() {
+        let mut free = vec![10, 11, 12, 13, 14];
+        let mut s = sess_with_sum(&[u32::MAX; 4]);
+        let got = claim_summary_pages(&mut free, &mut s, 3).unwrap();
+        assert_eq!(got, vec![14, 13, 12], "page order is pop order, as the load always allocated");
+        assert_eq!(s.sum_pages, vec![14, 13, 12, u32::MAX]);
+        assert_eq!(free, vec![10, 11]);
+    }
+
+    #[test]
+    fn a_dry_pool_leaves_the_session_and_the_pool_as_they_were() {
+        let mut free = vec![1, 2, 3];
+        let mut s = sess_with_sum(&[u32::MAX; 5]);
+        let e = claim_summary_pages(&mut free, &mut s, 4).unwrap_err();
+        assert!(e.contains("exhausted"), "{e}");
+        assert_eq!(s.sum_pages, vec![u32::MAX; 5], "a page that was never computed was recorded");
+        assert_eq!(free, vec![1, 2, 3], "pages taken before the pool ran dry were not given back, or not in their old order");
+    }
+
+    #[test]
+    fn a_repeated_load_reuses_the_summary_pages_it_already_holds() {
+        // a failed load left pages 0 and 2 recorded; one free page is enough for page 1 only if the others are reused
+        let mut free = vec![5];
+        let mut s = sess_with_sum(&[7, u32::MAX, 9, u32::MAX]);
+        let got = claim_summary_pages(&mut free, &mut s, 3).unwrap();
+        assert_eq!(got, vec![7, 5, 9]);
+        assert_eq!(s.sum_pages, vec![7, 5, 9, u32::MAX]);
+        assert!(free.is_empty());
+        // and a second load of the same session takes nothing at all
+        let again = claim_summary_pages(&mut free, &mut s, 3).unwrap();
+        assert_eq!(again, vec![7, 5, 9]);
+    }
+
+    #[test]
+    fn a_dry_pool_keeps_the_pages_a_session_already_holds() {
+        let mut free = Vec::new();
+        let mut s = sess_with_sum(&[7, u32::MAX]);
+        assert!(claim_summary_pages(&mut free, &mut s, 2).is_err());
+        assert_eq!(s.sum_pages, vec![7, u32::MAX], "an earlier page was dropped (and would leak)");
     }
 
     fn pool_cfg() -> Kv256kConfig {
@@ -7284,5 +7567,158 @@ mod checked_tests {
         let base = books(&pool);
         append_failure_sweep(&mut pool, base, "legacy SWA, fresh session", &[], (0, 70, 0, 70, true), 4);
         append_failure_sweep(&mut pool, base, "legacy SWA, existing session", &[(0, 200, 0, 200, true)], (0, 300, 200, 300, true), 4);
+    }
+
+    /// Failures that are not a GPU wait, reached through the real entry points (bead s0sn): the hot cache runs out of pages
+    /// (every page pinned), a cold-store spill fails while another session's page is the victim, and a load that fails
+    /// after its GPU work (SWA pages, hot pages or summary pages run out). Each must return `Err`, poison a checked session
+    /// and leave an unchecked one alone, never touch the other session's pages, and give the pool back its baseline after
+    /// `reset_session`. One session at a time: the test pool has a single CS slot.
+    #[test]
+    #[ignore = "needs the Inkling-2-Mini GGUF (INK_TEST_MODEL=<path>) and the M5 fp16 tensor path; run with --ignored"]
+    fn failed_allocations_leave_the_pool_consistent() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = std::env::var("INK_TEST_MODEL").expect("set INK_TEST_MODEL to the Inkling-2-Mini GGUF");
+        let eng = Engine::load(&path, 1024);
+        assert!(eng.hgemm, "the Kv256kPool needs the M5 fp16 tensor path, which this device lacks");
+        eng.reserve(1024, false);
+        let mut pool = Kv256kPool::try_new(&eng, pool_cfg()).expect("pool");
+        let base = books(&pool);
+        assert_eq!(base.0, 0);
+        let hot_cap = pool.lru.hot_cap;
+        assert!(hot_cap >= 8, "hot_cap {hot_cap}");
+
+        // ---- m1: every hot page pinned but two free ones, which the append takes before the third page cannot be had.
+        // The pages this call pinned are released by a checked failure (and held by an unchecked one, as before); the
+        // pages pinned from outside stay pinned either way.
+        for checked in [true, false] {
+            let free_all = std::mem::replace(&mut pool.lru.free_pids, vec![1, 0]);
+            for p in 2..hot_cap { pool.lru.pin(p as u32); }
+            let outside = (hot_cap - 2) as u32;
+            let mut s = Kv256kSession::new(50);
+            let call = (0, 200, 0, 200, true);       // four pages
+            let e = if checked { append_checked(&mut pool, &mut s, call) } else { append_unchecked(&mut pool, &mut s, call) }.unwrap_err();
+            assert!(e.contains("all hot pages are pinned"), "checked={checked}: {e}");
+            assert_eq!(s.pos, 0, "checked={checked}");
+            assert_eq!(s.poisoned, checked, "checked={checked}: poison");
+            let mine = pool.lru.pin_count.iter().sum::<u32>() - outside;
+            assert_eq!(mine, if checked { 0 } else { 2 }, "checked={checked}: the pages this call pinned");
+            assert_pool_maps_agree(&pool);
+            pool.reset_session(&mut s);
+            pool.lru.free_pids = free_all;
+            for p in 2..hot_cap { pool.lru.unpin(p as u32); }
+            assert_eq!(books(&pool), base, "checked={checked}: all pages pinned");
+        }
+
+        // ---- m2: the hot cache is full of another session's dirty pages (one page free), and the cold store's spill fails.
+        // The append takes the free page for its first page, then has to evict one of the other session's pages for the
+        // second: that page must stay exactly where it was.
+        for checked in [true, false] {
+            let others: Vec<u64> = (0..hot_cap as u64 - 1).map(|i| 90_000 + i).collect();
+            for &l in &others {
+                pool.lru.alloc_for_logical(l, false, true, &mut pool.cold, &pool.kv_comp, &pool.kv_scales).unwrap();
+            }
+            assert_eq!(pool.lru.free_pids.len(), 1);
+            let at: Vec<Option<u32>> = others.iter().map(|&l| pool.lru.peek_hot(l)).collect();
+            let cold_in_use = books(&pool).9;
+            let good = break_cold_store(&mut pool.cold);
+            let mut s = Kv256kSession::new(51);
+            let call = (0, 70, 0, 70, true);          // two pages
+            let e = if checked { append_checked(&mut pool, &mut s, call) } else { append_unchecked(&mut pool, &mut s, call) }.unwrap_err();
+            assert!(e.contains("cold spill write_all_at"), "checked={checked}: {e}");
+            assert_eq!((s.pos, s.poisoned), (0, checked), "checked={checked}");
+            assert_eq!(pool.lru.pin_count.iter().sum::<u32>(), if checked { 0 } else { 1 }, "checked={checked}: pins");
+            assert_eq!(others.iter().map(|&l| pool.lru.peek_hot(l)).collect::<Vec<_>>(), at, "checked={checked}: another session's page moved");
+            assert!(others.iter().all(|l| !pool.lru.logical_to_cold.contains_key(l)), "checked={checked}: a cold entry with no data");
+            assert_eq!(books(&pool).9, cold_in_use, "checked={checked}: the failed spill kept its cold slot");
+            let mut hot: Vec<u32> = pool.lru.logical_to_hot.values().copied().collect();
+            hot.extend(&pool.lru.free_pids);
+            hot.sort();
+            assert_eq!(hot, (0..hot_cap as u32).collect::<Vec<_>>(), "checked={checked}: a hot page is lost or listed twice");
+            assert_pool_maps_agree(&pool);
+            assert!(others.iter().all(|&l| pool.lru.hot_to_logical[pool.lru.peek_hot(l).unwrap() as usize] == Some(l)),
+                    "checked={checked}: the victim's hot page no longer maps back to it");
+            pool.cold.file = good;
+            pool.reset_session(&mut s);
+            for &l in &others { pool.lru.free_logical(l, &mut pool.cold); }
+            assert_eq!(books(&pool), base, "checked={checked}: spill failure");
+        }
+
+        // ---- a: a load whose summary pages run dry midway (200 tokens: three completed pages, one free summary page)
+        let all_sum = std::mem::take(&mut pool.free_sum);
+        pool.free_sum.push(all_sum[0]);
+        let mut s = Kv256kSession::new(52);
+        let e = pool.load_session_from_engine_checked(&mut s, 200, 0).unwrap_err();
+        assert!(e.contains("exhausted"), "{e}");
+        assert!(s.poisoned && s.pos == 0, "poisoned={} pos={}", s.poisoned, s.pos);
+        assert!(s.sum_pages.iter().all(|&p| p == u32::MAX), "a summary that was never computed was recorded: {:?}", s.sum_pages);
+        assert_eq!(pool.free_sum.len(), 1, "the free summary page was kept");
+        assert_eq!(pool.lru.pin_count.iter().sum::<u32>(), 0);
+        pool.reset_session(&mut s);
+        // unchecked: the same Err, no poison; after the pool is refilled the retry succeeds without leaking a summary page
+        let mut s = Kv256kSession::new(53);
+        let e = pool.load_session_from_engine(&mut s, 200, 0).unwrap_err();
+        assert!(e.contains("exhausted"), "{e}");
+        assert!(!s.poisoned && s.pos == 0, "the aborting path changed: poisoned={} pos={}", s.poisoned, s.pos);
+        assert!(s.sum_pages.iter().all(|&p| p == u32::MAX), "{:?}", s.sum_pages);
+        assert_eq!(pool.free_sum.len(), 1);
+        pool.free_sum = all_sum;
+        let full = pool.free_sum.len();
+        pool.load_session_from_engine(&mut s, 200, 0).expect("the retry");
+        assert_eq!((s.pos, s.poisoned), (200, false));
+        assert_eq!(pool.free_sum.len(), full - 3, "the retry took a different number of summary pages");
+        pool.load_session_from_engine(&mut s, 200, 0).expect("a repeated load");
+        assert_eq!(pool.free_sum.len(), full - 3, "a repeated load took new summary pages and stranded the old ones");
+        pool.reset_session(&mut s);
+        assert_eq!(books(&pool), base, "summary pages leaked");
+
+        // ---- the SWA pages run out after the CS broadcast completed: checked poisons, unchecked does not
+        let stash = std::mem::take(&mut pool.swa_inner_free);
+        for checked in [true, false] {
+            let mut s = Kv256kSession::new(54);
+            let e = if checked { pool.load_session_from_engine_checked(&mut s, 70, 0) } else { pool.load_session_from_engine(&mut s, 70, 0) }.unwrap_err();
+            assert!(e.contains("inner page pool exhausted"), "checked={checked}: {e}");
+            assert_eq!((s.poisoned, s.pos, s.cs_slot.is_some()), (checked, 0, true), "checked={checked}");
+            pool.reset_session(&mut s);
+        }
+        pool.swa_inner_free = stash;
+        assert_eq!(books(&pool), base, "SWA pages");
+
+        // ---- the hot pages run out in the load (all pinned): same
+        let free_all = std::mem::take(&mut pool.lru.free_pids);
+        for p in 0..hot_cap { pool.lru.pin(p as u32); }
+        for checked in [true, false] {
+            let mut s = Kv256kSession::new(55);
+            let e = if checked { pool.load_session_from_engine_checked(&mut s, 70, 0) } else { pool.load_session_from_engine(&mut s, 70, 0) }.unwrap_err();
+            assert!(e.contains("all hot pages are pinned"), "checked={checked}: {e}");
+            assert_eq!((s.poisoned, s.pos), (checked, 0), "checked={checked}");
+            assert_eq!(pool.lru.pin_count.iter().sum::<u32>(), hot_cap as u32, "checked={checked}: only the outside pins");
+            pool.reset_session(&mut s);
+        }
+        for p in 0..hot_cap { pool.lru.unpin(p as u32); }
+        pool.lru.free_pids = free_all;
+        assert_eq!(books(&pool), base, "hot pages");
+
+        // ---- the CS slot pool is exhausted before anything is written: no poison, nothing attached, in either form
+        let stash = std::mem::take(&mut pool.free_cs);
+        for checked in [true, false] {
+            let mut s = Kv256kSession::new(56);
+            let e = if checked { pool.load_session_from_engine_checked(&mut s, 70, 0) } else { pool.load_session_from_engine(&mut s, 70, 0) }.unwrap_err();
+            assert!(e.contains("CS slot pool exhausted"), "checked={checked}: {e}");
+            assert!(!s.poisoned && s.cs_slot.is_none() && s.swa_pages.is_empty() && s.logical_pages.is_empty(), "checked={checked}");
+        }
+        pool.free_cs = stash;
+        assert_eq!(books(&pool), base, "CS slots");
+    }
+
+    /// The hot cache's two maps agree: every logical page maps to a hot page that maps back, and no free page is mapped.
+    fn assert_pool_maps_agree(pool: &Kv256kPool<'_>) {
+        let l = &pool.lru;
+        for (&lid, &pid) in &l.logical_to_hot {
+            assert_eq!(l.hot_to_logical[pid as usize], Some(lid), "logical {lid} maps to hot {pid}, which does not map back");
+        }
+        for &f in &l.free_pids {
+            assert!(l.hot_to_logical[f as usize].is_none(), "free hot page {f} is mapped");
+        }
     }
 }
