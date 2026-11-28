@@ -205,7 +205,7 @@ fn truthy(v: &JVal) -> bool {
 }
 
 /// `json.dumps(s, ensure_ascii=False)` for one string.
-fn json_str(s: &str, out: &mut String) {
+pub(crate) fn json_str(s: &str, out: &mut String) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -226,7 +226,7 @@ fn json_str(s: &str, out: &mut String) {
 /// A JSON number as Python prints what `json.loads` returned. `JVal::Num` keeps
 /// no lexeme, so an integral value prints as an int (`1`, never `1.0`) while it
 /// fits an i64, and anything else as a float repr.
-fn json_num(n: f64, out: &mut String) {
+pub(crate) fn json_num(n: f64, out: &mut String) {
     if n.fract() == 0.0 && n.abs() < 9.2e18 {
         out.push_str(&(n as i64).to_string());
     } else {
@@ -236,7 +236,7 @@ fn json_num(n: f64, out: &mut String) {
 
 /// An object's pairs as a Python dict holds them: a repeated key keeps its
 /// first position and its last value.
-fn dict_pairs(pairs: &[(String, JVal)]) -> Vec<(&str, &JVal)> {
+pub(crate) fn dict_pairs(pairs: &[(String, JVal)]) -> Vec<(&str, &JVal)> {
     let mut at: HashMap<&str, usize> = HashMap::with_capacity(pairs.len());
     let mut out: Vec<(&str, &JVal)> = Vec::with_capacity(pairs.len());
     for (k, v) in pairs {
@@ -254,7 +254,7 @@ fn dict_pairs(pairs: &[(String, JVal)]) -> Vec<(&str, &JVal)> {
 /// `value | tojson(separators=(",", ":"))`, with `sort_keys` for the tool
 /// declarations (T:36) and without it for argument values (T:117). Sorting is
 /// by code point, which is UTF-8 byte order.
-fn tojson(v: &JVal, sort_keys: bool, out: &mut String) {
+pub(crate) fn tojson(v: &JVal, sort_keys: bool, out: &mut String) {
     match v {
         JVal::Null => out.push_str("null"),
         JVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -280,7 +280,7 @@ fn tojson(v: &JVal, sort_keys: bool, out: &mut String) {
     }
 }
 
-fn write_object(ps: &[(&str, &JVal)], sort_values: bool, out: &mut String) {
+pub(crate) fn write_object(ps: &[(&str, &JVal)], sort_values: bool, out: &mut String) {
     out.push('{');
     for (i, (k, v)) in ps.iter().enumerate() {
         if i > 0 {
@@ -336,6 +336,14 @@ fn declare_tools(tools: &[ToolSpec], out: &mut String) {
     out.push_str(END_MESSAGE);
 }
 
+/// A tool call's `args` object (T:115-120): top-level keys sorted by code point, values dumped unsorted so
+/// nested objects keep their member order. The output parser (`parse.rs`) hands the client the same text.
+pub(crate) fn write_sorted_args(pairs: &[(String, JVal)], out: &mut String) {
+    let mut ps = dict_pairs(pairs);
+    ps.sort_by(|a, b| a.0.cmp(b.0));
+    write_object(&ps, false, out);
+}
+
 /// One tool call (T:98-120).
 fn render_call(msg: &Message, tc: &ToolCall, out: &mut String) -> Result<(), RenderError> {
     if let Some(n) = nonempty(&msg.name) {
@@ -343,20 +351,18 @@ fn render_call(msg: &Message, tc: &ToolCall, out: &mut String) -> Result<(), Ren
             return err(format!("assistant name {n} does not match its tool call {}", tc.name));
         }
     }
-    let pairs = match &tc.arguments {
-        v if !truthy(v) => Vec::new(),
+    let pairs: &[(String, JVal)] = match &tc.arguments {
+        v if !truthy(v) => &[],
         JVal::Str(_) => return err("tool call arguments must be a parsed object, not a JSON string; canonicalize upstream"),
-        JVal::Obj(p) => dict_pairs(p),
+        JVal::Obj(p) => p,
         _ => return err("tool call arguments must be an object"),
     };
-    let mut pairs = pairs;
-    pairs.sort_by(|a, b| a.0.cmp(b.0));
     out.push_str("<|message_model|>");
     out.push_str(&tc.name);
     out.push_str("<|content_invoke_tool_json|>{\"name\":");
     json_str(&tc.name, out);
     out.push_str(",\"args\":");
-    write_object(&pairs, false, out);
+    write_sorted_args(pairs, out);
     out.push('}');
     out.push_str(END_MESSAGE);
     Ok(())

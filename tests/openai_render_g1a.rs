@@ -4,92 +4,21 @@
 //! harness (bead gj36.2.6); this test only shows the renderer accepts the whole
 //! set and that its output has the shape T gives it.
 //!
-//! The mapping below (fixture JSON -> `render::Message`) is what the request
-//! parser's typed structs have to reproduce.
+//! The mapping (fixture JSON -> `render::Message`) is `common::reference_*`; the request
+//! parser's typed structs have to reproduce it (`tests/openai_request_path.rs`).
 //!
 //! Set `G1A_DUMP_DIR` to also write each rendered text to `<dir>/<fixture>.txt`.
 
-use inkling::multistream::{parse_json, JVal};
-use inkling::openai::render::{render_chat, Content, Effort, Message, Part, Role, ToolCall, ToolSpec};
+mod common;
+
+use common::{g1a_fixtures, reference_effort as effort, reference_message as message, reference_tool as tool};
+use inkling::multistream::JVal;
+use inkling::openai::render::{render_chat, Message, Role, ToolSpec};
 use std::fs;
 use std::path::PathBuf;
 
-fn s(v: Option<&JVal>) -> Option<String> {
-    v.and_then(|v| v.as_str()).map(str::to_string)
-}
-
-fn part(p: &JVal) -> Part {
-    if let Some(t) = p.as_str() {
-        return Part::Text(t.into());
-    }
-    match s(p.get("type")).as_deref() {
-        None | Some("text") | Some("input_text") => Part::Text(s(p.get("text")).unwrap_or_default()),
-        Some("image") | Some("input_image") | Some("image_url") => Part::Image,
-        Some("audio") | Some("input_audio") | Some("audio_url") => Part::Audio,
-        Some(other) => Part::Unsupported(other.into()),
-    }
-}
-
-fn message(m: &JVal) -> Message {
-    let role = match m.get("role").and_then(JVal::as_str).unwrap() {
-        "system" => Role::System,
-        "user" => Role::User,
-        "assistant" => Role::Assistant,
-        "tool" => Role::Tool,
-        r => panic!("role {r}"),
-    };
-    let content = match m.get("content") {
-        Some(JVal::Str(t)) => Content::Text(t.clone()),
-        Some(JVal::Arr(ps)) => Content::Parts(ps.iter().map(part).collect()),
-        _ => Content::None,
-    };
-    let mut out = Message::new(role, content);
-    out.reasoning = s(m.get("reasoning_content"));
-    out.name = s(m.get("name"));
-    out.tool_call_id = s(m.get("tool_call_id"));
-    for tc in m.get("tool_calls").and_then(JVal::as_arr).unwrap_or(&[]) {
-        let f = tc.get("function").unwrap();
-        // The request parser parses the `arguments` string (T refuses a string).
-        let arguments = match f.get("arguments") {
-            Some(JVal::Str(a)) => parse_json(a).expect("arguments is JSON"),
-            Some(v) => v.clone(),
-            None => JVal::Null,
-        };
-        out.tool_calls.push(ToolCall { id: s(tc.get("id")), name: s(f.get("name")).unwrap(), arguments });
-    }
-    out
-}
-
-fn tool(t: &JVal) -> ToolSpec {
-    let f = t.get("function").unwrap_or(t);
-    ToolSpec {
-        kind: s(t.get("type")),
-        name: s(f.get("name")).unwrap(),
-        description: s(f.get("description")),
-        parameters: f.get("parameters").cloned(),
-    }
-}
-
-fn effort(d: &JVal) -> Option<Effort> {
-    match d.get("reasoning_effort") {
-        Some(JVal::Str(e)) => Some(Effort::Named(e.clone())),
-        Some(JVal::Num(n)) => Some(Effort::Value(*n)),
-        _ => None,
-    }
-}
-
 fn fixtures() -> Vec<(String, JVal)> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/g1a");
-    let mut v = Vec::new();
-    for e in fs::read_dir(&dir).unwrap() {
-        let p = e.unwrap().path();
-        if p.extension().and_then(|x| x.to_str()) == Some("json") {
-            let name = p.file_stem().unwrap().to_string_lossy().into_owned();
-            v.push((name, parse_json(&fs::read_to_string(&p).unwrap()).unwrap()));
-        }
-    }
-    v.sort_by(|a, b| a.0.cmp(&b.0));
-    v
+    g1a_fixtures().into_iter().map(|(n, _, d)| (n, d)).collect()
 }
 
 fn count(hay: &str, needle: &str) -> usize {

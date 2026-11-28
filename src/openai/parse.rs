@@ -6,9 +6,8 @@
 //! (`<|content_thinking|>`, `<|content_text|>`, or `NAME<|content_invoke_tool_json|>`), and
 //! `<|end_message|>` closes it; `<|content_model_end_sampling|>` (EOS) ends the turn.
 //!
-//! The JSON section at the bottom is the serializer for tool-call arguments. Its core functions are
-//! copied verbatim from `render.rs` (gj36.2.3) so that what this parser hands to the client is, byte
-//! for byte, what the renderer writes back on the next request; dedupe them at merge.
+//! The JSON section at the bottom wraps `render.rs`'s serializer for tool-call arguments, so what this
+//! parser hands to the client is, byte for byte, what the renderer writes back on the next request.
 
 use crate::multistream::{parse_json, JVal};
 use crate::tokenizer::Tokenizer;
@@ -363,139 +362,10 @@ pub fn next_tool_call_id() -> String {
 
 // ----------------------------------------------------------------------------- JSON out (as T renders it)
 //
-// `py_float_repr`, `json_str`, `json_num`, `dict_pairs`, `tojson` and `write_object` are copied verbatim
-// from render.rs (gj36.2.3, cb9c50a), where they are private. Dedupe at merge: delete these copies and
-// make render.rs's pub(crate); the wrappers below then call them. The arguments this parser hands out
-// must be byte-identical to what the renderer writes back (T:115-120).
+// The serializer is `render.rs`'s (`json_str`, `tojson`, `write_sorted_args`): the arguments this parser hands
+// out must be byte-identical to what the renderer writes back (T:115-120), so there is one implementation.
 
-use std::collections::HashMap;
-
-/// Python's `repr(float)`: shortest round-trip digits, exponent form below
-/// 1e-4 and from 1e16.
-pub fn py_float_repr(v: f64) -> String {
-    if v.is_nan() {
-        return "nan".into();
-    }
-    if v.is_infinite() {
-        return if v < 0.0 { "-inf" } else { "inf" }.into();
-    }
-    let sign = if v.is_sign_negative() { "-" } else { "" };
-    if v == 0.0 {
-        return format!("{sign}0.0");
-    }
-    // `{:e}` gives the shortest round-trip digits as `d.ddde<exp>`.
-    let sci = format!("{:e}", v.abs());
-    let (mant, exp) = sci.split_once('e').expect("{:e} output has an exponent");
-    let exp: i32 = exp.parse().expect("exponent is an integer");
-    let digits: String = mant.chars().filter(|c| *c != '.').collect();
-    let body = if !(-4..16).contains(&exp) {
-        let mut o = digits[..1].to_string();
-        if digits.len() > 1 {
-            o.push('.');
-            o.push_str(&digits[1..]);
-        }
-        format!("{o}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
-    } else if exp >= 0 {
-        let int_len = exp as usize + 1;
-        if digits.len() <= int_len {
-            format!("{digits}{}.0", "0".repeat(int_len - digits.len()))
-        } else {
-            format!("{}.{}", &digits[..int_len], &digits[int_len..])
-        }
-    } else {
-        format!("0.{}{digits}", "0".repeat((-exp - 1) as usize))
-    };
-    format!("{sign}{body}")
-}
-
-/// `json.dumps(s, ensure_ascii=False)` for one string.
-fn json_str(s: &str, out: &mut String) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-/// A JSON number as Python prints what `json.loads` returned. `JVal::Num` keeps
-/// no lexeme, so an integral value prints as an int (`1`, never `1.0`) while it
-/// fits an i64, and anything else as a float repr.
-fn json_num(n: f64, out: &mut String) {
-    if n.fract() == 0.0 && n.abs() < 9.2e18 {
-        out.push_str(&(n as i64).to_string());
-    } else {
-        out.push_str(&py_float_repr(n));
-    }
-}
-
-/// An object's pairs as a Python dict holds them: a repeated key keeps its
-/// first position and its last value.
-fn dict_pairs(pairs: &[(String, JVal)]) -> Vec<(&str, &JVal)> {
-    let mut at: HashMap<&str, usize> = HashMap::with_capacity(pairs.len());
-    let mut out: Vec<(&str, &JVal)> = Vec::with_capacity(pairs.len());
-    for (k, v) in pairs {
-        match at.get(k.as_str()) {
-            Some(&i) => out[i].1 = v,
-            None => {
-                at.insert(k, out.len());
-                out.push((k, v));
-            }
-        }
-    }
-    out
-}
-
-/// `value | tojson(separators=(",", ":"))`, with `sort_keys` for the tool
-/// declarations (T:36) and without it for argument values (T:117). Sorting is
-/// by code point, which is UTF-8 byte order.
-fn tojson(v: &JVal, sort_keys: bool, out: &mut String) {
-    match v {
-        JVal::Null => out.push_str("null"),
-        JVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        JVal::Num(n) => json_num(*n, out),
-        JVal::Str(s) => json_str(s, out),
-        JVal::Arr(a) => {
-            out.push('[');
-            for (i, x) in a.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                tojson(x, sort_keys, out);
-            }
-            out.push(']');
-        }
-        JVal::Obj(pairs) => {
-            let mut ps = dict_pairs(pairs);
-            if sort_keys {
-                ps.sort_by(|a, b| a.0.cmp(b.0));
-            }
-            write_object(&ps, sort_keys, out);
-        }
-    }
-}
-
-fn write_object(ps: &[(&str, &JVal)], sort_values: bool, out: &mut String) {
-    out.push('{');
-    for (i, (k, v)) in ps.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        json_str(k, out);
-        out.push(':');
-        tojson(v, sort_values, out);
-    }
-    out.push('}');
-}
+use super::render::{json_str, tojson, write_sorted_args};
 
 /// One JSON string as `tojson` writes it.
 pub fn json_string(s: &str) -> String {
@@ -516,10 +386,8 @@ pub fn to_json_compact(v: &JVal, sort_keys: bool) -> String {
 /// A non-object renders as `{}`.
 pub fn tool_call_arguments(args: &JVal) -> String {
     let JVal::Obj(pairs) = args else { return "{}".into() };
-    let mut pairs = dict_pairs(pairs);
-    pairs.sort_by(|a, b| a.0.cmp(b.0));
     let mut out = String::new();
-    write_object(&pairs, false, &mut out);
+    write_sorted_args(pairs, &mut out);
     out
 }
 
@@ -938,22 +806,9 @@ mod tests {
     }
 
     // ------------------------------------------------------------------- round trip with T
-
-    /// T:71-125 for one assistant turn, with the shared serializer. `render.rs` replaces this once merged.
-    fn render_turn(reasoning: &str, content: &str, calls: &[(&str, &str)]) -> String {
-        let mut s = String::new();
-        if !reasoning.is_empty() {
-            s += &format!("<|message_model|><|content_thinking|>{reasoning}<|end_message|>");
-        }
-        if !content.is_empty() || (reasoning.is_empty() && calls.is_empty()) {
-            s += &format!("<|message_model|><|content_text|>{content}<|end_message|>");
-        }
-        for (name, args) in calls {
-            let a = canonical_arguments_str(args).unwrap();
-            s += &format!("<|message_model|>{name}<|content_invoke_tool_json|>{{\"name\":{},\"args\":{a}}}<|end_message|>", json_string(name));
-        }
-        s + "<|content_model_end_sampling|>"
-    }
+    //
+    // The round trip against the real renderer (render_chat) lives in tests/openai_roundtrip.rs; this module
+    // keeps only the token-stream helper the capture test below needs.
 
     /// Token stream for rendered text: specials by literal, the rest one byte per token.
     fn tokens_of(text: &str) -> Vec<(u32, Vec<u8>)> {
@@ -975,28 +830,6 @@ mod tests {
             rest = &rest[ch.len_utf8()..];
         }
         out
-    }
-
-    #[test]
-    fn parse_then_render_gives_back_the_generated_text() {
-        // what the model writes: unsorted args, extra spaces inside the JSON would not survive, so none here
-        let generated = "<|message_model|><|content_thinking|>I should look.<|end_message|>\
-<|message_model|><|content_text|>Looking now.<|end_message|>\
-<|message_model|>edit<|content_invoke_tool_json|>{\"name\":\"edit\",\"args\":{\"a\":\"東京\",\"b\":{\"y\":1,\"x\":2}}}<|end_message|>\
-<|message_model|>glob<|content_invoke_tool_json|>{\"name\":\"glob\",\"args\":{\"pattern\":\"*.rs\"}}<|end_message|>\
-<|content_model_end_sampling|>";
-        let t = run_stream(&tokens_of(generated));
-        let calls: Vec<(&str, &str)> = t.calls.iter().map(|c| (c.name.as_str(), c.arguments.as_str())).collect();
-        assert_eq!(render_turn(&t.reasoning, &t.content, &calls), generated);
-        assert_eq!(t.reason, FinishReason::ToolCalls);
-    }
-
-    #[test]
-    fn render_then_parse_gives_back_the_turn_for_any_argument_order() {
-        let text = render_turn("r", "c", &[("f", r#"{"z":1,"a":"x"}"#)]);
-        let t = run_stream(&tokens_of(&text));
-        assert_eq!((t.reasoning.as_str(), t.content.as_str()), ("r", "c"));
-        assert_eq!(t.calls[0].arguments, r#"{"a":"x","z":1}"#);
     }
 
     // ------------------------------------------------------------------- the thinking-run capture
