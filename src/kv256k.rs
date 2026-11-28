@@ -3039,8 +3039,9 @@ impl<'a> Kv256kPool<'a> {
     ///
     /// State after `Err`, by failure point (`sess.pos` is unchanged in every case: the append is not recorded):
     /// - The session is already poisoned, `n_toks` would reach `max_ctx`, or the FP16 CS slot pool is exhausted (`alloc_cs`,
-    ///   only when `sess` has no CS slot yet). Nothing was written: `sess` and the pool are untouched and `sess` is not
-    ///   poisoned. (`n_toks == 0` is `Ok` and touches nothing.)
+    ///   only when `sess` has no CS slot yet). Nothing was written: `sess` and the pool are untouched, and the call does not
+    ///   change the poison (an already-poisoned session stays poisoned, any other stays unpoisoned). (`n_toks == 0` is `Ok`
+    ///   and touches nothing.)
     /// - Any later `Err`: the CS broadcast or the CS zeroing fails; a SWA page allocation fails; a SWA graduate, load or
     ///   copy fails; a hot-page allocation fails (all hot pages pinned, or a cold-store spill fails); the compress fails; a
     ///   summary page allocation fails; the summarize fails. `sess` is poisoned, because the call may already have attached a
@@ -3051,8 +3052,11 @@ impl<'a> Kv256kPool<'a> {
     ///   `reset_session(sess)`, which also clears the poison; do not free those resources yourself. A poisoned session is
     ///   refused with `Err` by every step, prefill, load and append until then. The poison is set even for a failure that
     ///   wrote nothing (the first page allocation after the CS step, say): the cost is one `reset_session`.
-    /// - A cold-store spill failure inside the hot-page allocation is not rolled back by this call (the LRU drops the
-    ///   victim's hot mapping before it spills); `reset_session` is still the way out.
+    /// - A cold-store spill failure inside the hot-page allocation is not rolled back (`alloc_for_logical` drops the evicted
+    ///   page's hot mapping before it spills): the victim keeps a stale `logical_to_hot` entry and a cold slot that holds no
+    ///   data, and its hot page is not freed. `reset_session(sess)` recovers that only when the evicted page belongs to
+    ///   `sess`. When it belongs to another live session, the pool is left inconsistent (that session's page can alias the
+    ///   hot page when it is reused). The rollback is pre-existing work, tracked as bead s0sn item (b).
     pub fn append_fp16_kv_from_engine_checked(
         &mut self,
         sess: &mut Kv256kSession,
@@ -6935,9 +6939,12 @@ mod checked_tests {
         assert!(ck.contains(&format!("self.append_fp16_impl{args}true)")), "{ck}");
     }
 
-    /// Pool bookkeeping that must come back to its baseline after any failed call (and after `reset_session`).
+    /// Pool bookkeeping that must come back to its baseline after any failed call (and after `reset_session`): pins, the CS,
+    /// summary and SWA free lists, the LRU's free hot pages and its hot and cold maps, and the cold store's free slots.
+    /// (The cold free slots are only a baseline while nothing spills: these tests stay well inside the hot cache.)
     fn books(p: &Kv256kPool<'_>) -> Books {
-        (p.lru.pin_count.iter().sum::<u32>(), p.free_cs.len(), p.free_sum.len(), p.swa_inner_free.len(), p.swa_outer_free.len(), p.swa_free.len())
+        (p.lru.pin_count.iter().sum::<u32>(), p.free_cs.len(), p.free_sum.len(), p.swa_inner_free.len(), p.swa_outer_free.len(), p.swa_free.len(),
+         p.lru.free_pids.len(), p.lru.logical_to_hot.len(), p.lru.logical_to_cold.len(), p.cold.free_slots.len())
     }
 
     fn pool_cfg() -> Kv256kConfig {
@@ -6958,7 +6965,7 @@ mod checked_tests {
         s
     }
 
-    type Books = (u32, usize, usize, usize, usize, usize);
+    type Books = (u32, usize, usize, usize, usize, usize, usize, usize, usize, usize);
     /// `append_fp16_kv_from_engine` arguments: src_pos0, n_toks, swa_src_first_pos, swa_nkeys, load_cs.
     type AppendCall = (usize, usize, usize, usize, bool);
 
@@ -7221,8 +7228,8 @@ mod checked_tests {
         eng.reserve(1024, false);
         assert_eq!(eng.swa_cap.get(), EXT);
         // tiered SWA. Waits per scenario: a) broadcast, SWA load, compress, summarize; b) zero_cs in place of the broadcast;
-        // c) compress, summarize (no SWA, CS slot kept, the page holding pos 70 is partial); d) broadcast, graduate, load,
-        // straddling load, graduate, load, compress, summarize (the second append moves pos 200 to 700).
+        // c) compress, summarize (no SWA, CS slot kept, the page holding pos 70 is partial); d) broadcast, graduate (blocks
+        // 0..6), straddling load, straddling graduate, load, compress, summarize: 7 (the second append moves pos 200 to 700).
         let sweeps: [(&str, &[AppendCall], AppendCall, usize); 4] = [
             ("fresh session, CS loaded", &[], (0, 70, 0, 70, true), 4),
             ("fresh session, CS zeroed", &[], (0, 70, 0, 70, false), 4),
