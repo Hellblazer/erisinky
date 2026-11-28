@@ -633,6 +633,7 @@ impl Engine {
             max_ctx, n_vocab,
         };
         let mut eng = eng;
+        eng.check_working_set();
         eng.ensure_batch(64);
         let ok = !eng.hgemm || eng.layout_ok();
         eng.release_batch();
@@ -642,6 +643,43 @@ impl Engine {
         }
         if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
         eng
+    }
+
+    /// Refuse to continue when the weights plus the K/V cache and prefill scratch planned for `max_ctx` do not fit in the
+    /// device's working set. Metal does not fail an over-committed buffer at creation: the command buffers fail later, and
+    /// before l6ql the engine never looked, so a 24 GB Mac at the default wired limit produced wrong output with no error.
+    /// The plan is the single-stream engine's: modes that keep their K/V in their own pool (batch, kv256k) overstate it by
+    /// the legacy cache, and `INK_ALLOW_OVERCOMMIT=1` lets them (or a deliberate overcommit) through with a warning.
+    /// `INK_WORKING_SET_GIB` simulates a device with that working set (a test hook).
+    fn check_working_set(&self) {
+        let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
+        let weights: usize = self.wchunks.iter().map(|c| c.1).sum();
+        let params = self.pb.length();
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let n_full = N_SLOT - n_swa;
+        let per_pos = |n: usize| n * 2 * NKV * HD * self.kvb;      // bytes per cached position across `n` slots
+        let kv = if self.tier.is_some() {
+            per_pos(n_swa) * self.max_ctx.min(EXT)      // --kv-disk keeps only the hot rings in memory
+        } else {
+            per_pos(n_swa) * self.max_ctx.min(EXT) + per_pos(n_full) * self.max_ctx
+        };
+        // the prefill arena for the largest chunk replaces the decode arena while a prefill runs
+        let scratch = BArena::new(self.ar.total, self.chunk.div_ceil(64) * 64, self.hgemm, self.kvb).end as usize * 4;
+        let misc = (self.max_ctx + 8) * 4 + N_SLOT * NCH * 3 * 4 + 4096 * 4;
+        let need = weights + params + kv + scratch + misc;
+        let budget = self.gpu.working_set_bytes();
+        if need <= budget { return; }
+        let msg = format!(
+            "planned GPU memory {:.2} GiB (weights {:.2} + params {:.2} + K/V at {} tokens {:.2} + prefill scratch {:.2}) exceeds the working set \
+             {:.2} GiB{}: Metal would fail the work and return wrong output. Raise iogpu.wired_limit_mb, reduce context (-c), or set INK_ALLOW_OVERCOMMIT=1 to run anyway",
+            gib(need), gib(weights), gib(params), self.max_ctx, gib(kv), gib(scratch), gib(budget),
+            if std::env::var("INK_WORKING_SET_GIB").is_ok() { " (INK_WORKING_SET_GIB)" } else { "" });
+        if std::env::var("INK_ALLOW_OVERCOMMIT").map_or(false, |v| v == "1") {
+            eprintln!("[inkling] WARNING: {msg}");
+        } else {
+            eprintln!("[inkling] error: {msg}");
+            std::process::exit(2);
+        }
     }
 
     /// (k_base, v_base, cap) of a slot's K/V inside its buffer (offsets in cache elements: fp16, or bytes with --kv8)
@@ -715,7 +753,7 @@ impl Engine {
         self.bind_kv(&e, true); e.dispatch((1, 1, 1), 32);
         e.barrier();
         self.bind_kv(&e, false); e.dispatch((1, 1, 1), 32);
-        e.end(); cb.commit(); cb.waitUntilCompleted();
+        e.end(); cb.commit(); cb.wait_ok();
     }
     /// Release the engine's own K/V buffers back to minimum size (e.g. after copying prefix KV into BatchEngine). GPU idle.
     pub fn shrink_kv(&self) {
@@ -852,7 +890,7 @@ impl Engine {
     }
     fn tier_wait(&self) {
         let t = self.tier.as_ref().unwrap();
-        for p in t.pending.borrow_mut().iter_mut() { if let Some(cb) = p.take() { cb.waitUntilCompleted(); } }
+        for p in t.pending.borrow_mut().iter_mut() { if let Some(cb) = p.take() { cb.wait_ok(); } }
     }
     /// Start keeping only the newest positions in memory: `n` positions are cached, in the normal layout. GPU idle.
     fn tier_enter(&self, n: usize) {
@@ -1061,7 +1099,7 @@ impl Engine {
         // whatever last used this half must be finished before it is overwritten
         let h = t.half.get();
         let prev = t.pending.borrow_mut()[h].take();
-        if let Some(cb) = prev { cb.waitUntilCompleted(); }
+        if let Some(cb) = prev { cb.wait_ok(); }
         let stg = t.stg.borrow();
         let base = unsafe { (stg.contents().as_ptr() as *mut u8).add(h * (stg.length() / 2)) };
         let mut jobs = Vec::new();
@@ -1301,7 +1339,7 @@ impl Engine {
             self.bind(&e);
             e.pso(&self.gpu.pso("k_layout_sg")); e.bytes(&out_off, 5);
             e.dispatch((1, 1, 1), 32);
-            e.end(); cb.commit(); cb.waitUntilCompleted();
+            e.end(); cb.commit(); cb.wait_ok();
             let o = unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const i32).add(out_off as usize), 32 * 64) };
             for t in 0..32 {
                 if o[t * 64 + 63] != 32 { return false; }
@@ -1322,7 +1360,7 @@ impl Engine {
             self.bind(&e);
             e.pso(&self.gpu.pso("k_layout_att")); e.bytes(&out_off, 5);
             e.dispatch((1, 1, 1), 256);
-            e.end(); cb.commit(); cb.waitUntilCompleted();
+            e.end(); cb.commit(); cb.wait_ok();
             let o = unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const i32).add(out_off as usize), 256 * 64) };
             for t in 0..256 {
                 if o[t * 64 + 63] != 16 { return false; }
@@ -1367,7 +1405,7 @@ impl Engine {
             }
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
             let t = cb.GPUEndTime() - cb.GPUStartTime();
             if rep > 0 { best = best.min(bytes as f64 / t / 1e9); }
         }
@@ -1413,7 +1451,7 @@ impl Engine {
             }
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
             let t = cb.GPUEndTime() - cb.GPUStartTime();
             if rep > 0 { best = best.min(bytes as f64 / t / 1e9); }
         }
@@ -1441,7 +1479,7 @@ impl Engine {
                 off += chunk;
             }
         }
-        e.end(); cb.commit(); cb.waitUntilCompleted();
+        e.end(); cb.commit(); cb.wait_ok();
         eprintln!("[inkling] warmed {:.1} GiB of weights in {:.0?}", self.g.file_len as f64 / (1u64 << 30) as f64, t0.elapsed());
     }
 
@@ -1457,7 +1495,7 @@ impl Engine {
                 let e = Enc::new(&cb); self.bind(&e);
                 let ta = TouchArgs { lo: off as u32, hi: (off >> 32) as u32, n16: ((gb << 30) / 16) as u32, pad: 0 };
                 e.pso(&self.gpu.pso("k_touch")); e.bytes(&ta, 5); e.dispatch((tgs, 1, 1), 256);
-                e.end(); cb.commit(); cb.waitUntilCompleted();
+                e.end(); cb.commit(); cb.wait_ok();
                 best = best.max((gb << 30) as f64 / (cb.GPUEndTime() - cb.GPUStartTime()) / 1e9);
             }
             println!("weights read {gb} GB: {best:.1} GB/s");
@@ -1495,7 +1533,7 @@ impl Engine {
             }
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
             if rep > 0 { best = best.max(bytes as f64 / (cb.GPUEndTime() - cb.GPUStartTime()) / 1e9); }
         }
         best
@@ -1540,7 +1578,7 @@ impl Engine {
                 flops += 2.0 * t as f64 * w.rows as f64 * w.k as f64;
                 }
             }
-            e.end(); cb.commit(); cb.waitUntilCompleted();
+            e.end(); cb.commit(); cb.wait_ok();
             best = best.max(flops / (cb.GPUEndTime() - cb.GPUStartTime()) / 1e12);
         }
         best
@@ -1573,7 +1611,7 @@ impl Engine {
                     }
                     e.barrier();
                 }
-                e.end(); cb.commit(); cb.waitUntilCompleted();
+                e.end(); cb.commit(); cb.wait_ok();
                 let flops = self.layers.len() as f64 * (t * TOPK) as f64 * 2.0 * (E * FF) as f64 * if which == 0 { 2.0 } else { 1.0 };
                 res[which] = res[which].max(flops / (cb.GPUEndTime() - cb.GPUStartTime()) / 1e12);
             }
@@ -1601,7 +1639,7 @@ impl Engine {
                 e.dispatch((t / (16 * nsg), rows / 64, 1), 32 * nsg);
                 e.barrier();
             }
-            e.end(); cb.commit(); cb.waitUntilCompleted();
+            e.end(); cb.commit(); cb.wait_ok();
             best = best.max(8.0 * 2.0 * (t * rows * E) as f64 / (cb.GPUEndTime() - cb.GPUStartTime()) / 1e12);
         }
         best
@@ -1634,7 +1672,7 @@ impl Engine {
                     e.dispatch((t / 128, w.rows as usize / 64, 1), 256);
                     e.barrier();
                 }
-                e.end(); cb.commit(); cb.waitUntilCompleted();
+                e.end(); cb.commit(); cb.wait_ok();
                 best = best.max(8.0 * 2.0 * t as f64 * w.rows as f64 * w.k as f64 / (cb.GPUEndTime() - cb.GPUStartTime()) / 1e12);
             }
             best
@@ -1668,7 +1706,7 @@ impl Engine {
                 e.barrier();
                 flops += 2.0 * (t * nact / nsg) as f64 * w.rows as f64 * w.k as f64;
             }
-            e.end(); cb.commit(); cb.waitUntilCompleted();
+            e.end(); cb.commit(); cb.wait_ok();
             best = best.max(flops / (cb.GPUEndTime() - cb.GPUStartTime()) / 1e12);
         }
         best
@@ -1702,7 +1740,7 @@ impl Engine {
                     e.dispatch((nexp, w.rows as usize / bm, 1), tg);
                     e.barrier();
                 }
-                e.end(); cb.commit(); cb.waitUntilCompleted();
+                e.end(); cb.commit(); cb.wait_ok();
                 if rep > 0 { best = best.min(cb.GPUEndTime() - cb.GPUStartTime()); }
             }
             let bytes = 6.0 * nexp as f64 * self.layers[0].gu.expert_bytes as f64;
@@ -1737,7 +1775,7 @@ impl Engine {
                     e.dispatch((nexp, w.rows as usize / bm, 1), tg);
                     e.barrier();
                 }
-                e.end(); cb.commit(); cb.waitUntilCompleted();
+                e.end(); cb.commit(); cb.wait_ok();
                 if rep > 0 { best = best.min(cb.GPUEndTime() - cb.GPUStartTime()); }
             }
             let bytes: f64 = (0..6).map(|l| nexp as f64 * self.layers[l].dn.expert_bytes as f64).sum();
@@ -1788,7 +1826,7 @@ impl Engine {
                 let tiles = w.rows.div_ceil(64) as usize;
                 if bt > 64 { e.pso(&self.gpu.pso("k_gemm_sg8")); e.bytes(&ga, 5); e.dispatch((bt.div_ceil(128), tiles, 1), 256); }
                 else { e.pso(&self.gpu.pso("k_gemm_sg4")); e.bytes(&ga, 5); e.dispatch((1, tiles, 1), 128); }
-                e.end(); cb.commit(); cb.waitUntilCompleted();
+                e.end(); cb.commit(); cb.wait_ok();
                 if rep > 0 { best = best.min(cb.GPUEndTime() - cb.GPUStartTime()); }
             }
             let gb = (w.rows as f64 * w.row_bytes as f64) / best / 1e9;

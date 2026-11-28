@@ -562,16 +562,16 @@ impl<'a> BatchEngine<'a> {
         self.eng.ensure_batch(p_len.min(self.eng.chunk));
         self.eng.set_tokens(0, prefix_toks);
         let mut p0 = 0;
-        let mut last = None;
+        let mut chain: Vec<CmdBuf> = Vec::new();
         while p0 < p_len {
             let t = (p_len - p0).min(self.eng.chunk);
             let cb = self.eng.gpu.cmd();
             self.eng.encode_prefill(&cb, p0, t, p0 + t == p_len, true);
             cb.commit();
-            last = Some(cb);
+            chain.push(cb);
             p0 += t;
         }
-        last.unwrap().waitUntilCompleted();
+        for cb in &chain { cb.wait_ok(); }   // in order: a failed chunk is not hidden behind a clean last one
         let first_tok = self.eng.token_at(p_len);
         let first_logits = self.eng.logits().to_vec();
 
@@ -599,7 +599,7 @@ impl<'a> BatchEngine<'a> {
         e.dispatch((pre_full_cap, NKV, N_FULL), 32);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
 
         // Free engine's temporary prefill arena and KV cache immediately
         self.eng.release_batch();
@@ -629,7 +629,7 @@ impl<'a> BatchEngine<'a> {
         e.dispatch((NCH.div_ceil(256), cs_slots.len(), N_SLOT), 256);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
     }
 
     /// Zero conv state for freshly allocated independent sequence slots in slot-major CS_POOL on the GPU.
@@ -648,7 +648,7 @@ impl<'a> BatchEngine<'a> {
         e.dispatch((NCH.div_ceil(256), cs_slots.len(), N_SLOT), 256);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
     }
 
     // ------------------------------------------------------------------------- Low-level encode helpers
@@ -1127,16 +1127,16 @@ impl<'a> BatchEngine<'a> {
         self.eng.ensure_batch(p_len.min(self.eng.chunk));
         self.eng.set_tokens(0, toks);
         let mut p0 = 0;
-        let mut last = None;
+        let mut chain: Vec<CmdBuf> = Vec::new();
         while p0 < p_len {
             let t = (p_len - p0).min(self.eng.chunk);
             let cb = self.eng.gpu.cmd();
             self.eng.encode_prefill(&cb, p0, t, p0 + t == p_len, true);
             cb.commit();
-            last = Some(cb);
+            chain.push(cb);
             p0 += t;
         }
-        last.unwrap().waitUntilCompleted();
+        for cb in &chain { cb.wait_ok(); }   // in order: a failed chunk is not hidden behind a clean last one
         let next_tok = match sample {
             Some(sc) if !sc.greedy() => {
                 let mut smp = crate::sampler::Sampler::new(sc.temp, sc.top_k, sc.top_p, self.eng.softcap, sc.seed.wrapping_add(slot.id as u64 * 0x9E37_79B9_7F4A_7C15));
@@ -1191,7 +1191,7 @@ impl<'a> BatchEngine<'a> {
         e.dispatch((NCH.div_ceil(256), 1, N_SLOT), 256);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
 
         self.eng.release_batch();
         self.eng.shrink_kv();
@@ -1396,7 +1396,7 @@ impl<'a> BatchEngine<'a> {
         }
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
 
         for &(si, p0, toks, _) in items {
             slots[si].pos = p0 + toks.len();
@@ -1728,7 +1728,7 @@ impl<'a> BatchEngine<'a> {
                     need_s += ns; need_f += nf;
                 }
                 if need_s > this.pool.free_swa_pages() || need_f > this.pool.free_full_pages() {
-                    for (_, _, cb) in inflight.iter() { cb.waitUntilCompleted(); }
+                    for (_, _, cb) in inflight.iter() { cb.wait_ok(); }
                     let kv_bud = this.kv_budget();
                     this.pool.ensure_free(&this.eng.gpu, need_s, need_f, kv_bud);
                 }
@@ -1772,7 +1772,7 @@ impl<'a> BatchEngine<'a> {
                     submit(self, active, &mut inflight, &mut next_slot, &mut lookahead);
                 }
                 let (_, tout, cb) = inflight.pop_front().unwrap();
-                cb.waitUntilCompleted();
+                cb.wait_ok();
                 lookahead -= 1;
                 steps += 1;
 
@@ -1793,7 +1793,7 @@ impl<'a> BatchEngine<'a> {
 
                 if any_done || inflight.is_empty() {
                     if let Some((_, tout2, cb2)) = inflight.pop_front() {
-                        cb2.waitUntilCompleted();
+                        cb2.wait_ok();
                         steps += 1;
                         let out_p2 = self.toks[tout2].contents().as_ptr() as *const i32;
                         for (b, s) in active.iter_mut().enumerate() {
@@ -1849,7 +1849,7 @@ impl<'a> BatchEngine<'a> {
         let cb = self.eng.gpu.cmd();
         self.encode_decode_step(&cb, b_len, max_pos, min_suf, 0, 0, 1, sample);
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         let out_p = self.toks[1].contents().as_ptr() as *const i32;
         let mut out = Vec::with_capacity(b_len);
         for (b, s) in seqs.iter_mut().enumerate() {
@@ -1911,7 +1911,7 @@ impl<'a> BatchEngine<'a> {
         self.mix_b(&e, C_OMIX, &[jo], b_len);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
 
         let mut out = vec![vec![0f32; eng.n_vocab]; b_len];
         let w = &eng.output;
@@ -1930,7 +1930,7 @@ impl<'a> BatchEngine<'a> {
             let tiles = vcount.div_ceil(64);
             if b_len > 64 { self.go(&e2, C_LMHEAD, "k_lmhead_slice_sg8", &la, (b_len.div_ceil(128), tiles, 1), 256); }
             else { self.go(&e2, C_LMHEAD, "k_lmhead_slice_sg4", &la, (1, tiles, 1), 128); }
-            e2.end(); cb2.commit(); cb2.waitUntilCompleted();
+            e2.end(); cb2.commit(); cb2.wait_ok();
             let sp = unsafe { (self.act.contents().as_ptr() as *const f32).add(d.slice_buf as usize) };
             for b in 0..b_len {
                 let sl = unsafe { std::slice::from_raw_parts(sp.add(b * vcount), vcount) };
@@ -2005,7 +2005,7 @@ impl<'a> BatchEngine<'a> {
             let cb = this.eng.gpu.cmd();
             this.encode_decode_step(&cb, b_len, max_pos, suf_pos, 0, 0, 1, sample);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
             (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3
         };
         let med = |mut v: Vec<f64>| { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] };

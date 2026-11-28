@@ -7,7 +7,7 @@ use crate::engine::{
     ToHalfArgs, TopkBArgs, VecAlloc, BLOCK, B_NVEC, E, EXT, FF, HD, LOOP_END, LOOP_START, NCH,
     NEXP, NH, NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
 };
-use crate::metal::{Buf, Enc};
+use crate::metal::{Buf, CmdBufWait, Enc};
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -1983,7 +1983,7 @@ impl<'a> MsEngine<'a> {
             e.end();
         }
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
 
         // CPU exact silence_adapter + tool_adapter logit patching + softcap + sampling (<0.3 ms!)
         let nv = self.eng.n_vocab;

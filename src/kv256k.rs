@@ -1027,7 +1027,7 @@ impl MoEOptBench {
         e.dispatch((NCH.div_ceil(256), b_len, N_SLOT), 256);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
     }
 }
 
@@ -1100,7 +1100,7 @@ pub fn run_bench_moe_opt(eng: &Engine, batches: &[usize], max_mem_gb: Option<f64
             enc_go(eng, &e, 0, C_COMB2, if cfg.use_hcs { "k_moe_comb_post_hcs" } else { "k_moe_comb_post_b" }, &cp, (b_chk, E.div_ceil(1024), 1), 256);
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
             let out = unsafe {
                 std::slice::from_raw_parts((act.contents().as_ptr() as *const f32).add(da.vec(1) as usize), b_chk * E).to_vec()
             };
@@ -1188,7 +1188,7 @@ pub fn run_bench_moe_opt(eng: &Engine, batches: &[usize], max_mem_gb: Option<f64
                     skip, cfg,
                 );
                 cb.commit();
-                cb.waitUntilCompleted();
+                cb.wait_ok();
                 (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3
             };
             // Warmup + full step median (5 reps)
@@ -2527,7 +2527,7 @@ impl<'a> Kv256kPool<'a> {
         e.dispatch((NKV, N_FULL, 1), 128);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         self.use_dc_mean = true;
     }
 
@@ -2576,7 +2576,7 @@ impl<'a> Kv256kPool<'a> {
         e.dispatch((NCH.div_ceil(256), cs_slots.len(), N_SLOT), 256);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
     }
 
     /// Pin local window pages for `sess` and ensure the active write page & SWA ring pages exist.
@@ -2648,7 +2648,7 @@ impl<'a> Kv256kPool<'a> {
         e.dispatch((1, NKV, N_FULL), 128);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
     }
 
     /// Load a live session's complete post-prefill state (`0..n_toks`) directly from `self.eng`'s
@@ -2681,7 +2681,7 @@ impl<'a> Kv256kPool<'a> {
             e.dispatch((NCH.div_ceil(256), 1, N_SLOT), 256);
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
         }
 
         // 2. Load SWA window (`[first_pos .. n_toks)`) from `eng.kv_swa` into Tiered SWA or legacy SWA
@@ -2732,7 +2732,7 @@ impl<'a> Kv256kPool<'a> {
             e.dispatch((nkeys_swa, NKV, N_SWA), 128);
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
         } else {
             while sess.swa_pages.len() < SWA_RING_BLKS {
                 let p = self.alloc_swa_page()?;
@@ -2756,7 +2756,7 @@ impl<'a> Kv256kPool<'a> {
             e.dispatch((nkeys_swa, NKV, N_SWA), 32);
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
         }
 
         // 3. Compress Engine's full KV [0..n_toks) into WHT pages across all 8 full slots (with K_DC_MEAN subtraction!)
@@ -2805,7 +2805,7 @@ impl<'a> Kv256kPool<'a> {
             }
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
         }
 
         // 4. Summarize all completed full pages (`0..n_toks / pt`) on GPU
@@ -2845,7 +2845,7 @@ impl<'a> Kv256kPool<'a> {
             e.dispatch((n_completed, NKV, N_FULL), 128);
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
         }
 
         for pid in hot_pids { self.lru.unpin(pid); }
@@ -2945,7 +2945,7 @@ impl<'a> Kv256kPool<'a> {
                 e.dispatch((NCH.div_ceil(256), 1, N_SLOT), 256);
                 e.end();
                 cb.commit();
-                cb.waitUntilCompleted();
+                cb.wait_ok();
             } else {
                 self.zero_cs_slots(&[cs_slot]);
             }
@@ -3000,7 +3000,7 @@ impl<'a> Kv256kPool<'a> {
                     e.dispatch((jobs.len() * KV_BLK, NKV, N_SWA), 128);
                     e.end();
                     cb.commit();
-                    cb.waitUntilCompleted();
+                    cb.wait_ok();
                 };
 
                 let run_load = |pool: &Kv256kPool, sess: &Kv256kSession, first_p: usize, count: usize, inner_p0: usize| {
@@ -3038,7 +3038,7 @@ impl<'a> Kv256kPool<'a> {
                     e.dispatch((count, NKV, N_SWA), 128);
                     e.end();
                     cb.commit();
-                    cb.waitUntilCompleted();
+                    cb.wait_ok();
                 };
 
                 let mut rem_first = swa_src_first_pos;
@@ -3099,7 +3099,7 @@ impl<'a> Kv256kPool<'a> {
                 e.dispatch((swa_nkeys, NKV, N_SWA), 32);
                 e.end();
                 cb.commit();
-                cb.waitUntilCompleted();
+                cb.wait_ok();
             }
         }
 
@@ -3159,7 +3159,7 @@ impl<'a> Kv256kPool<'a> {
             }
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
         }
 
         // 4. Summarize every newly completed full page in `first_lp .. (end_pos / pt)` on GPU
@@ -3206,7 +3206,7 @@ impl<'a> Kv256kPool<'a> {
             e.dispatch((n_sum, NKV, N_FULL), 128);
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
         }
 
         for pid in hot_pids { self.lru.unpin(pid); }
@@ -3514,7 +3514,7 @@ impl<'a> Kv256kPool<'a> {
             for ip in LOOP_END..N_PHYS { cur = run_chunk_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
 
             let new_pos = sess.pos + t;
             let completed_end = new_pos / pt;
@@ -3982,7 +3982,7 @@ impl<'a> Kv256kPool<'a> {
             for ip in LOOP_END..N_PHYS { cur = run_chunk_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
 
             // Summarize any full pages completed by this chunk
             let completed_end = new_pos / pt;
@@ -4700,7 +4700,7 @@ impl<'a> Kv256kPool<'a> {
         assert!(use_mv || self.da.cap == 1, "step_single_logits requires arena cap == 1");
         let (cb, pinned) = self.encode_decode_step_impl(std::slice::from_mut(sess), 0, 0, 1, 0, false)?;
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         self.unpin_pids(&pinned);
 
         let nv = self.eng.n_vocab;
@@ -4733,7 +4733,7 @@ impl<'a> Kv256kPool<'a> {
                 e2.dispatch((1, vc.div_ceil(64), 1), 128);
                 e2.end();
                 cb2.commit();
-                cb2.waitUntilCompleted();
+                cb2.wait_ok();
                 unsafe {
                     let src = (self.act.contents().as_ptr() as *const f32).add(slice_off as usize);
                     std::ptr::copy_nonoverlapping(src, out.as_mut_ptr().add(v0), vc);
@@ -4775,7 +4775,7 @@ impl<'a> Kv256kPool<'a> {
             compute_argmax,
         )?;
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         self.unpin_pids(&pinned);
         let pred = if compute_argmax {
             unsafe { *(self.toks[1].contents().as_ptr() as *const i32) as u32 }
@@ -4929,7 +4929,7 @@ pub fn run_bench_256k(
         let cb = eng.gpu.cmd();
         eng.encode_prefill(&cb, 0, n_tok, true, true);
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
 
         let mut mg = MemGuard::new(max_mem);
         let hot_cap = 4usize;
@@ -4951,7 +4951,7 @@ pub fn run_bench_256k(
             e_dc.dispatch((NKV, N_FULL, 1), 128);
             e_dc.end();
             cb_dc.commit();
-            cb_dc.waitUntilCompleted();
+            cb_dc.wait_ok();
         }
 
         let full_layer_slot = eng.slot_kind.iter().position(|&(is_swa, _)| !is_swa).unwrap_or(5);
@@ -5042,7 +5042,7 @@ pub fn run_bench_256k(
                 e2.dispatch((n_tok, NKV, 1), 128);
                 e2.end();
                 cb2.commit();
-                cb2.waitUntilCompleted();
+                cb2.wait_ok();
 
                 let c_ptr = cbuf.contents().as_ptr() as *const u32;
                 let s_ptr = sbuf.contents().as_ptr() as *const u16;
@@ -5209,7 +5209,7 @@ pub fn run_bench_256k(
                 e.dispatch((NKV, 1, 1), 256);
                 e.end();
                 cb.commit();
-                cb.waitUntilCompleted();
+                cb.wait_ok();
                 times.push((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3);
             }
             let ap = aux.contents().as_ptr() as *const u32;
@@ -5257,7 +5257,7 @@ pub fn run_bench_256k(
             let cb = eng.gpu.cmd();
             eng.encode_prefill(&cb, p0, t, p0 + t == n, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
             p0 += t;
         }
         let first_tok = argmax_256k(eng.logits()) as u32;
@@ -5272,7 +5272,7 @@ pub fn run_bench_256k(
             let cb = eng.gpu.cmd();
             eng.encode_step(&cb, n + i, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
             let lg: Vec<f32> = eng.logits().iter().map(|&x| softcap_256k(x, eng.softcap)).collect();
             ref_toks.push(cur_tok);
             cur_tok = argmax_256k(&lg) as u32;
@@ -5541,7 +5541,7 @@ pub fn run_bench_256k(
         let run_ms = |pool: &mut Kv256kPool, sessions: &mut [Kv256kSession], skip: u32| -> f64 {
             let (cb, pinned) = pool.upload_and_encode_decode_step(sessions, 0, 0, 1, skip).unwrap();
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
             pool.unpin_pids(&pinned);
             (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3
         };
@@ -5666,7 +5666,7 @@ fn ingest_chunk_into_pool(
         let cb = eng.gpu.cmd();
         eng.encode_prefill(&cb, p0, t, false, false);
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         p0 += t;
     }
 
@@ -5712,7 +5712,7 @@ fn ingest_chunk_into_pool(
         }
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
     }
 
     let spid_off = n_pages.div_ceil(16) * 16;
@@ -5749,7 +5749,7 @@ fn ingest_chunk_into_pool(
         e.dispatch((n_pages, NKV, N_FULL), 128);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
     }
     for &p in &pids { pool.lru.unpin(p); }
     Ok((lids, spids))
@@ -5949,7 +5949,7 @@ pub fn run_needle_1m_10m(eng: &Engine, tk: &Tokenizer, top_k_pages: usize, effor
                 let cb = eng.gpu.cmd();
                 eng.encode_prefill(&cb, p0, t, false, false);
                 cb.commit();
-                cb.waitUntilCompleted();
+                cb.wait_ok();
                 p0 += t;
             }
             pool.calibrate_dc_mean_from_engine(hay_chunks[0].len());
@@ -5979,7 +5979,7 @@ pub fn run_needle_1m_10m(eng: &Engine, tk: &Tokenizer, top_k_pages: usize, effor
             let cb = eng.gpu.cmd();
             eng.encode_prefill(&cb, 0, EXT, false, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
         }
         let tail_snap = eng.snapshot();
         let mut base_tail_sess = Kv256kSession::new(0);
@@ -6080,7 +6080,7 @@ pub fn run_needle_1m_10m(eng: &Engine, tk: &Tokenizer, top_k_pages: usize, effor
                 e.dispatch((NCH.div_ceil(256), 1, N_SLOT), 256);
                 e.end();
                 cb.commit();
-                cb.waitUntilCompleted();
+                cb.wait_ok();
 
                 let mp = pool.meta[1].contents().as_ptr() as *mut u32;
                 unsafe {
@@ -6115,7 +6115,7 @@ pub fn run_needle_1m_10m(eng: &Engine, tk: &Tokenizer, top_k_pages: usize, effor
                 e2.dispatch((EXT, NKV, N_SWA), 128);
                 e2.end();
                 cb2.commit();
-                cb2.waitUntilCompleted();
+                cb2.wait_ok();
             }
 
             qsess.logical_pages = sess_lids.clone();
@@ -6142,7 +6142,7 @@ pub fn run_needle_1m_10m(eng: &Engine, tk: &Tokenizer, top_k_pages: usize, effor
                 qsess.next_tok = qt;
                 let (cb, pinned) = pool.upload_and_encode_decode_step(std::slice::from_mut(&mut qsess), 0, 0, 1, 0).expect("q step");
                 cb.commit();
-                cb.waitUntilCompleted();
+                cb.wait_ok();
                 pool.unpin_pids(&pinned);
                 step_ms_samples.push(ts.elapsed().as_secs_f64() * 1e3);
                 pred = unsafe { *(pool.toks[1].contents().as_ptr() as *const i32) } as u32;
@@ -6193,7 +6193,7 @@ pub fn run_needle_1m_10m(eng: &Engine, tk: &Tokenizer, top_k_pages: usize, effor
                 qsess.next_tok = cur_tok;
                 let (cb, pinned) = pool.upload_and_encode_decode_step(std::slice::from_mut(&mut qsess), 0, 0, 1, 0).expect("g step");
                 cb.commit();
-                cb.waitUntilCompleted();
+                cb.wait_ok();
                 pool.unpin_pids(&pinned);
                 step_ms_samples.push(ts.elapsed().as_secs_f64() * 1e3);
                 cur_tok = unsafe { *(pool.toks[1].contents().as_ptr() as *const i32) } as u32;

@@ -20,7 +20,7 @@ use crate::engine::{
     C_COMB2, C_DOWN, C_EMBED, C_GATHER, C_GU, C_KVPREP, C_LMHEAD, C_MIXA, C_MIXF, C_OMIX, C_QKV, C_ROUTER, C_TOPK,
     C_WO, E, EXT, FF, HD, LOOP_END, LOOP_START, NCH, NEXP, NH, NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
 };
-use crate::metal::{Buf, CmdBuf, Enc, Gpu, Pso};
+use crate::metal::{Buf, CmdBuf, CmdBufWait, Enc, Gpu, Pso};
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCompileOptions, MTLDevice, MTLLanguageVersion, MTLLibrary, MTLMathMode,
@@ -1529,6 +1529,7 @@ fn read_active_experts(be: &BatchEngine, b_len: usize, mut hist: Option<&mut [u6
 fn sum_gpu_time(cbs: &[CmdBuf]) -> Duration {
     let mut secs = 0.0f64;
     for cb in cbs {
+        cb.wait_ok();   // also checks status/error: command buffers committed without their own wait are verified here
         let dt = cb.GPUEndTime() - cb.GPUStartTime();
         if dt.is_finite() && dt > 0.0 {
             secs += dt;
@@ -1773,7 +1774,7 @@ fn run_offloaded_body(
 
         if sparse_io {
             // Sparse active-expert path: wait for router/topk, read back active IDs, pread ONLY active experts!
-            cb.waitUntilCompleted();
+            cb.wait_ok();
             all_cbs.push(cb);
 
             let active = read_active_experts(be, b_len, expert_hist.as_deref_mut().map(|h| &mut h[ex.ip]));
@@ -1835,7 +1836,7 @@ fn run_offloaded_body(
             // Wait for any previous GPU use of stg[next_buf] BEFORE starting SSD prefetch into stg[next_buf]!
             let next_buf = cur_buf ^ 1;
             if let Some(prev_cb) = pending_gpu[next_buf].take() {
-                prev_cb.waitUntilCompleted();
+                prev_cb.wait_ok();
             }
             if let Some(next_ip) = next_off[k] {
                 loader.prefetch_layer(next_ip, next_buf);
@@ -1858,12 +1859,12 @@ fn run_offloaded_body(
     }
     enc.end();
     cb.commit();
-    cb.waitUntilCompleted();
+    cb.wait_ok();
     all_cbs.push(cb);
 
     for p in pending_gpu.iter_mut() {
         if let Some(pcb) = p.take() {
-            pcb.waitUntilCompleted();
+            pcb.wait_ok();
         }
     }
 
@@ -1941,7 +1942,7 @@ pub fn step_offloaded_logits(
         }
         e2.end();
         cb2.commit();
-        cb2.waitUntilCompleted();
+        cb2.wait_ok();
         let sp = unsafe { (be.act.contents().as_ptr() as *const f32).add(d.slice_buf as usize) };
         for b in 0..b_len {
             let sl = unsafe { std::slice::from_raw_parts(sp.add(b * vcount), vcount) };
@@ -2139,7 +2140,7 @@ pub fn step_hot_cold_tokens(
 
         enc.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         all_cbs.push(cb);
 
         let sp = loader.layer_spec(ex.ip);
@@ -2191,7 +2192,7 @@ pub fn step_hot_cold_tokens(
     encode_lmhead_sample(be, &enc, b_len, &be.toks[1], 0, 0, sample);
     enc.end();
     cb.commit();
-    cb.waitUntilCompleted();
+    cb.wait_ok();
     all_cbs.push(cb);
 
     hc.step.wall_time = t_wall.elapsed();
@@ -2605,7 +2606,7 @@ pub fn run_macro_batch_bench(
                 // Immediately start prefetching NEXT offloaded layer into stg[cur_buf ^ 1] while GPU runs all M micro-batches!
                 let next_buf = cur_buf ^ 1;
                 if let Some(prev_cb) = pending_gpu[next_buf].take() {
-                    prev_cb.waitUntilCompleted();
+                    prev_cb.wait_ok();
                 }
                 if let Some(next_ip) = next_off[k] {
                     loader.prefetch_layer(next_ip, next_buf);
@@ -2638,13 +2639,13 @@ pub fn run_macro_batch_bench(
             }
             e.end();
             cb_tail.commit();
-            cb_tail.waitUntilCompleted();
+            cb_tail.wait_ok();
             all_cbs.push(cb_tail);
         }
 
         for p in pending_gpu.iter_mut() {
             if let Some(pcb) = p.take() {
-                pcb.waitUntilCompleted();
+                pcb.wait_ok();
             }
         }
 
