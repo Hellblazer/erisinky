@@ -1632,12 +1632,14 @@ impl HotRamLruCache {
 
     /// Demand-fetch a set of cold logical pages into Hot RAM LRU (batched parallel `pread`). Returns `(hits, misses)`.
     ///
-    /// Every page mapped for the batch is pinned until the fetch is done, so a later allocation of the same batch cannot take
-    /// it for another page of the batch (its fetch would then land in a page that belongs to someone else): a batch larger than
-    /// the unpinned hot pages fails instead.
+    /// Every page of the batch, one already hot (a hit) or mapped here, is pinned until the fetch is done, so a later
+    /// allocation of the same batch cannot take it: not for another page of the batch (its fetch would then land in a page that
+    /// belongs to someone else), and not from under a hit (which the caller was told is hot). A batch larger than the unpinned
+    /// hot pages fails instead.
     ///
-    /// State after `Err` (an allocation failed, or the read failed): every page this call mapped is unmapped again, unpinned,
-    /// clean and back on the free list in its old order, so no logical page maps to a hot page that was never filled; the
+    /// State after `Err` (an allocation failed, or the read failed): every pin this call took is released, and every page it
+    /// mapped is unmapped again, clean and back on the free list in its old order, so no logical page maps to a hot page that
+    /// was never filled; the
     /// `hits` and `misses` counters are untouched. Pages evicted to make room stay evicted: each was spilled first or already
     /// had its cold copy, so its data is intact and a later fetch brings it back. `evictions`, the clock and recency are not
     /// rolled back, and the hot pages that were mapped hold whatever bytes the failed read left, which nothing refers to.
@@ -1646,47 +1648,56 @@ impl HotRamLruCache {
     ) -> Result<(usize, usize), String> {
         let mut jobs: Vec<(u64, u32)> = Vec::new();
         let mut mapped: Vec<(u64, u32)> = Vec::new();
-        let hit = match self.map_cold_pages_for_fetch(logical_ids, cold, kv_comp, kv_scales, &mut jobs, &mut mapped) {
+        let mut pinned: Vec<u32> = Vec::new();
+        let hit = match self.map_cold_pages_for_fetch(logical_ids, cold, kv_comp, kv_scales, &mut jobs, &mut mapped, &mut pinned) {
             Ok(hit) => hit,
-            Err(m) => { self.unmap_fetch_batch(&mapped); return Err(m); }
+            Err(m) => { self.unmap_fetch_batch(&mapped, &pinned); return Err(m); }
         };
         if !jobs.is_empty() {
             if let Err(m) = cold.fetch_pages_to_gpu(&jobs, kv_comp, kv_scales, self.hot_cap) {
-                self.unmap_fetch_batch(&mapped);
+                self.unmap_fetch_batch(&mapped, &pinned);
                 return Err(m);
             }
         }
-        for &(_, pid) in &mapped { self.unpin(pid); }
+        for &pid in &pinned { self.unpin(pid); }
         let miss = jobs.len();
         self.hits += hit as u64;
         self.misses += miss as u64;
         Ok((hit, miss))
     }
 
-    /// Map (pinned, clean) a hot page for each cold page of `logical_ids` that is not hot; `jobs` gets `(cold slot, hot pid)`
-    /// and `mapped` `(logical id, hot pid)` for each, in order. Returns the number of ids that were already hot.
+    /// Map (pinned, clean) a hot page for each cold page of `logical_ids` that is not hot, and pin each page that is; `jobs`
+    /// gets `(cold slot, hot pid)` and `mapped` `(logical id, hot pid)` for each page mapped, in order, and `pinned` every pid
+    /// pinned (one entry per pin, hits and mapped pages alike). Returns the number of ids that were already hot. A hit's pin
+    /// leaves its recency alone (`lookup_hot` has just refreshed it).
+    #[allow(clippy::too_many_arguments)]
     fn map_cold_pages_for_fetch(
         &mut self, logical_ids: &[u64], cold: &mut NvmeColdStore, kv_comp: &Buf, kv_scales: &Buf,
-        jobs: &mut Vec<(u64, u32)>, mapped: &mut Vec<(u64, u32)>,
+        jobs: &mut Vec<(u64, u32)>, mapped: &mut Vec<(u64, u32)>, pinned: &mut Vec<u32>,
     ) -> Result<usize, String> {
         let mut hit = 0usize;
         for &lid in logical_ids {
-            if self.lookup_hot(lid).is_some() {
+            if let Some(pid) = self.lookup_hot(lid) {
                 hit += 1;
+                self.pin_count[pid as usize] = self.pin_count[pid as usize].saturating_add(1);
+                pinned.push(pid);
             } else if let Some(&cslot) = self.logical_to_cold.get(&lid) {
                 let pid = self.alloc_for_logical(lid, true, false, cold, kv_comp, kv_scales)?;
                 jobs.push((cslot, pid));
                 mapped.push((lid, pid));
+                pinned.push(pid);
             }
         }
         Ok(hit)
     }
 
-    /// Undo the mappings `map_cold_pages_for_fetch` made, newest first so the free list comes back in its old order.
-    fn unmap_fetch_batch(&mut self, mapped: &[(u64, u32)]) {
+    /// Undo `map_cold_pages_for_fetch`: release every pin it took, then unmap the pages it mapped, newest first so the free
+    /// list comes back in its old order. A pinned page cannot have been taken, so a mapping that is not the batch's own is a
+    /// bug that would clobber another page, and stops here (in release builds too).
+    fn unmap_fetch_batch(&mut self, mapped: &[(u64, u32)], pinned: &[u32]) {
+        for &pid in pinned { self.unpin(pid); }
         for &(lid, pid) in mapped.iter().rev() {
-            debug_assert_eq!(self.hot_to_logical[pid as usize], Some(lid), "a pinned page of the batch was taken");
-            self.unpin(pid);
+            assert_eq!(self.hot_to_logical[pid as usize], Some(lid), "a pinned page of the batch was taken");
             self.hot_to_logical[pid as usize] = None;
             self.logical_to_hot.remove(&lid);
             self.dirty[pid as usize] = false;
@@ -7286,7 +7297,7 @@ mod checked_tests {
     }
 
     #[test]
-    fn a_failed_read_after_an_eviction_keeps_the_evicted_pages_data() {
+    fn a_failed_read_after_an_eviction_leaves_the_evicted_page_a_cold_copy_that_fetches_back() {
         let (_g, comp, sc, mut cold, mut lru) = cache_with_two_cold_pages();
         // fill the cache with two dirty pages of "another session", then fetch a cold page that cannot be read
         lru.alloc_for_logical(31, false, true, &mut cold, &comp, &sc).unwrap();
@@ -7318,6 +7329,25 @@ mod checked_tests {
         assert_lru_consistent(&lru, "after the oversized batch");
     }
 
+    #[test]
+    fn a_batch_that_includes_hot_pages_pins_them_so_it_cannot_evict_them() {
+        let (_g, comp, sc, mut cold, mut lru) = cache_with_two_cold_pages();
+        // 8 is hot and clean; 11 and 12 are cold: [8, 11, 12] needs three pages of a two-page cache
+        lru.alloc_for_logical(8, false, false, &mut cold, &comp, &sc).unwrap();
+        let hot8 = lru.peek_hot(8).unwrap();
+        let before = fetch_visible(&lru);
+        let e = lru.demand_fetch_batch(&[8, 11, 12], &mut cold, &comp, &sc).unwrap_err();
+        assert!(e.contains("all hot pages are pinned"), "{e}");
+        assert_eq!(lru.peek_hot(8), Some(hot8), "the batch evicted a page it had reported as a hit");
+        assert_eq!(fetch_visible(&lru), before, "the failed batch left pins, mappings or counters behind");
+        assert_lru_consistent(&lru, "after the oversized batch with a hit");
+        // the hit's pin is released on success too
+        assert_eq!(lru.demand_fetch_batch(&[8, 11], &mut cold, &comp, &sc).unwrap(), (1, 1));
+        assert_eq!(lru.pin_count.iter().sum::<u32>(), 0, "a hit's pin was not released");
+        assert_eq!(lru.peek_hot(8), Some(hot8));
+        assert_lru_consistent(&lru, "after the batch with a hit");
+    }
+
     /// The load has one body for both forms; what a failure after the CS broadcast does to the session is a property of the
     /// source's shape (the behavioural check needs a model, see the ignored `failed_allocations_...` test): everything after the
     /// broadcast runs inside one call whose `Err` is passed through `poison_if_checked`, and the summary pages are claimed all
@@ -7337,6 +7367,8 @@ mod checked_tests {
         // nothing between the call and the poisoning may return early (a `?` there would skip it), and no `?` follows the call
         let after_call = &steps[at(&steps, "let r = self.load_session_after_cs(")..];
         assert!(!after_call.contains('?'), "a `?` after load_session_after_cs can return before the poison is set: {after_call}");
+        assert!(!after_call.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "return"),
+                "a `return` after load_session_after_cs can leave before the poison is set: {after_call}");
         assert!(tail.contains("claim_summary_pages(&mut self.free_sum, sess, n_completed)?"), "{tail}");
         assert!(!tail.contains("alloc_sum_page"), "the load takes summary pages one at a time again");
     }
@@ -7465,12 +7497,20 @@ mod checked_tests {
         let at = |n: &str| imp.find(n).unwrap_or_else(|| panic!("`{n}` is missing from {imp}"));
         assert!(at("sess.refuse_if_poisoned(") < at("sess.refuse_if_radix_attached(\"load_session_from_engine\")?;"));
         assert!(at("sess.refuse_if_radix_attached(") < at("self.load_session_steps("), "{imp}");
+        // both guards are adjacent statements at the top level of the body: not inside `if !checked { .. }` or any other block
+        let adjacent = "sess.refuse_if_poisoned(\"load_session_from_engine\")?; sess.refuse_if_radix_attached(\"load_session_from_engine\")?;";
+        let guards = at(adjacent);
+        let before = &imp[..guards];
+        let body_open = before.find('{').expect("the body opens");
+        assert_eq!(before[body_open + 1..].matches('{').count(), 0, "a guard sits inside a block: {before}");
+        assert_eq!(before[body_open + 1..].matches('}').count(), 0, "{before}");
     }
 
     /// Every caller of `upload_and_encode_decode_step` commits the buffer it returns and then waits it through `wait_ok` or a
     /// checked wait (`wait_check`, `wait_mode`, `wait_for`), never the raw Metal wait (metal.rs's census keeps that out of every file): the call only encodes, so a
-    /// caller whose wait does not check the buffer carries on with a half-applied step. Scans every source file of this crate
-    /// (inkling-ikv's one call, task_bench.rs `kv256k_step_one`, is checked by its own build). A wait must appear within 600 bytes
+    /// caller whose wait does not check the buffer carries on with a half-applied step. Scans every source file of this crate;
+    /// inkling-ikv's one call (task_bench.rs `kv256k_step_one`, `wait_ok`) is outside it and was read by hand, because that
+    /// repository's build does not check waits. A wait must appear within 600 bytes
     /// of a call and before the next call to it.
     #[test]
     fn every_caller_of_upload_and_encode_decode_step_waits_through_wait_ok_or_a_checked_wait() {
@@ -7492,9 +7532,10 @@ mod checked_tests {
 
     /// The scan of `every_caller_of_upload_and_encode_decode_step_...`, on one file's comment-free code.
     fn check_decode_step_callers(code: &str, what: &str, calls: &mut usize) {
-        let call = ".upload_and_encode_decode_step(";
+        let call = "upload_and_encode_decode_step(";   // method or UFCS (`Kv256kPool::upload_...(&mut pool, ..)`) alike
         let waits = [".wait_ok()", ".wait_check()", "wait_mode(", "wait_for("];
-        let starts: Vec<usize> = code.match_indices(call).map(|(i, _)| i).collect();
+        let starts: Vec<usize> = code.match_indices(call).map(|(i, _)| i)
+            .filter(|&i| !code[..i].trim_end().ends_with("fn")).collect();   // not the definition
         for (k, &at) in starts.iter().enumerate() {
             *calls += 1;
             let end = starts.get(k + 1).copied().unwrap_or(code.len()).min(at + 600);   // the wait is a few lines after the call
@@ -7521,6 +7562,13 @@ mod checked_tests {
             check_decode_step_callers("let (cb, p) = pool.upload_and_encode_decode_step(a, 0, 0, 1, 0)?;\ncb.commit();\nlet (cb2, p2) = pool.upload_and_encode_decode_step(b, 0, 0, 1, 0)?;\ncb2.wait_ok();", "none", &mut 0)
         });
         assert!(none.is_err(), "a caller with no wait before the next call passed the census");
+        let ufcs = std::panic::catch_unwind(|| {
+            check_decode_step_callers("let (cb, p) = Kv256kPool::upload_and_encode_decode_step(&mut pool, s, 0, 0, 1, 0)?;\ncb.commit();", "ufcs", &mut 0)
+        });
+        assert!(ufcs.is_err(), "a path-style caller with no wait passed the census");
+        let mut n = 0;
+        check_decode_step_callers("    pub fn upload_and_encode_decode_step(&mut self) {}", "definition", &mut n);
+        assert_eq!(n, 0, "the definition was counted as a caller");
     }
 
     fn pool_cfg() -> Kv256kConfig {
