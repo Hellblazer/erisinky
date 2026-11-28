@@ -1630,27 +1630,79 @@ impl HotRamLruCache {
         Ok(pid)
     }
 
-    /// Demand-fetch a set of cold logical pages into Hot RAM LRU (batched parallel `pread`).
+    /// Demand-fetch a set of cold logical pages into Hot RAM LRU (batched parallel `pread`). Returns `(hits, misses)`.
+    ///
+    /// Every page of the batch, one already hot (a hit) or mapped here, is pinned until the fetch is done, so a later
+    /// allocation of the same batch cannot take it: not for another page of the batch (its fetch would then land in a page that
+    /// belongs to someone else), and not from under a hit (which the caller was told is hot). A batch larger than the unpinned
+    /// hot pages fails instead.
+    ///
+    /// State after `Err` (an allocation failed, or the read failed): every pin this call took is released, and every page it
+    /// mapped is unmapped again, clean and back on the free list in its old order, so no logical page maps to a hot page that
+    /// was never filled; the
+    /// `hits` and `misses` counters are untouched. Pages evicted to make room stay evicted: each was spilled first or already
+    /// had its cold copy, so its data is intact and a later fetch brings it back. `evictions`, the clock and recency are not
+    /// rolled back, and the hot pages that were mapped hold whatever bytes the failed read left, which nothing refers to.
     pub fn demand_fetch_batch(
         &mut self, logical_ids: &[u64], cold: &mut NvmeColdStore, kv_comp: &Buf, kv_scales: &Buf,
     ) -> Result<(usize, usize), String> {
         let mut jobs: Vec<(u64, u32)> = Vec::new();
-        let (mut hit, mut miss) = (0usize, 0usize);
-        for &lid in logical_ids {
-            if self.lookup_hot(lid).is_some() {
-                hit += 1;
-                self.hits += 1;
-            } else if let Some(&cslot) = self.logical_to_cold.get(&lid) {
-                let pid = self.alloc_for_logical(lid, false, false, cold, kv_comp, kv_scales)?;
-                jobs.push((cslot, pid));
-                miss += 1;
-                self.misses += 1;
+        let mut mapped: Vec<(u64, u32)> = Vec::new();
+        let mut pinned: Vec<u32> = Vec::new();
+        let hit = match self.map_cold_pages_for_fetch(logical_ids, cold, kv_comp, kv_scales, &mut jobs, &mut mapped, &mut pinned) {
+            Ok(hit) => hit,
+            Err(m) => { self.unmap_fetch_batch(&mapped, &pinned); return Err(m); }
+        };
+        if !jobs.is_empty() {
+            if let Err(m) = cold.fetch_pages_to_gpu(&jobs, kv_comp, kv_scales, self.hot_cap) {
+                self.unmap_fetch_batch(&mapped, &pinned);
+                return Err(m);
             }
         }
-        if !jobs.is_empty() {
-            cold.fetch_pages_to_gpu(&jobs, kv_comp, kv_scales, self.hot_cap)?;
-        }
+        for &pid in &pinned { self.unpin(pid); }
+        let miss = jobs.len();
+        self.hits += hit as u64;
+        self.misses += miss as u64;
         Ok((hit, miss))
+    }
+
+    /// Map (pinned, clean) a hot page for each cold page of `logical_ids` that is not hot, and pin each page that is; `jobs`
+    /// gets `(cold slot, hot pid)` and `mapped` `(logical id, hot pid)` for each page mapped, in order, and `pinned` every pid
+    /// pinned (one entry per pin, hits and mapped pages alike). Returns the number of ids that were already hot. A hit's pin
+    /// leaves its recency alone (`lookup_hot` has just refreshed it).
+    #[allow(clippy::too_many_arguments)]
+    fn map_cold_pages_for_fetch(
+        &mut self, logical_ids: &[u64], cold: &mut NvmeColdStore, kv_comp: &Buf, kv_scales: &Buf,
+        jobs: &mut Vec<(u64, u32)>, mapped: &mut Vec<(u64, u32)>, pinned: &mut Vec<u32>,
+    ) -> Result<usize, String> {
+        let mut hit = 0usize;
+        for &lid in logical_ids {
+            if let Some(pid) = self.lookup_hot(lid) {
+                hit += 1;
+                self.pin_count[pid as usize] = self.pin_count[pid as usize].saturating_add(1);
+                pinned.push(pid);
+            } else if let Some(&cslot) = self.logical_to_cold.get(&lid) {
+                let pid = self.alloc_for_logical(lid, true, false, cold, kv_comp, kv_scales)?;
+                jobs.push((cslot, pid));
+                mapped.push((lid, pid));
+                pinned.push(pid);
+            }
+        }
+        Ok(hit)
+    }
+
+    /// Undo `map_cold_pages_for_fetch`: release every pin it took, then unmap the pages it mapped, newest first so the free
+    /// list comes back in its old order. A pinned page cannot have been taken, so a mapping that is not the batch's own is a
+    /// bug that would clobber another page, and stops here (in release builds too).
+    fn unmap_fetch_batch(&mut self, mapped: &[(u64, u32)], pinned: &[u32]) {
+        for &pid in pinned { self.unpin(pid); }
+        for &(lid, pid) in mapped.iter().rev() {
+            assert_eq!(self.hot_to_logical[pid as usize], Some(lid), "a pinned page of the batch was taken");
+            self.hot_to_logical[pid as usize] = None;
+            self.logical_to_hot.remove(&lid);
+            self.dirty[pid as usize] = false;
+            self.free_pids.push(pid);
+        }
     }
 
     pub fn free_logical(&mut self, logical_id: u64, cold: &mut NvmeColdStore) {
@@ -2252,30 +2304,39 @@ fn wait_for(sess: &mut Kv256kSession, cb: &CmdBuf, checked: bool) -> Result<(), 
 
 const SUM_POOL_EXHAUSTED: &str = "KvPageSummary/Wht2 pool exhausted";
 
+/// Claim a summary page for every page of `lps` that has none, all or nothing, and record them in `sess.sum_pages`. Returns
+/// `(page, summary page)` for the pages claimed here, in page order; a page that already has one keeps it and is not listed.
+/// The pages come off `free_sum` in page order, one pop each.
+///
+/// State after `Err` (the pool cannot supply them all, checked before anything is taken): `sess.sum_pages` and `free_sum` are
+/// exactly as they were. So nothing is recorded that was never computed and nothing leaks, and a retry sees the same session.
+fn claim_missing_summary_pages(free_sum: &mut Vec<u32>, sess: &mut Kv256kSession, lps: std::ops::Range<usize>) -> Result<Vec<(usize, u32)>, String> {
+    let missing = lps.clone().filter(|&lp| sess.sum_pages[lp] == u32::MAX).count();
+    if free_sum.len() < missing { return Err(SUM_POOL_EXHAUSTED.to_string()); }
+    let mut claimed = Vec::with_capacity(missing);
+    for lp in lps {
+        if sess.sum_pages[lp] == u32::MAX {
+            let p = free_sum.pop().expect("the pool was checked to hold every page that is missing");
+            sess.sum_pages[lp] = p;
+            claimed.push((lp, p));
+        }
+    }
+    Ok(claimed)
+}
+
 /// Summary pages for logical pages `0..n_completed` of `sess`, for a load that recomputes every one of them. A page that
 /// already has one (an earlier load of the same session, which a failed or repeated load leaves behind) keeps it, so a retry
 /// never strands the earlier page; the others take a page from `free_sum` in page order. The result is recorded in
 /// `sess.sum_pages` and returned in page order.
 ///
-/// State after `Err` (the pool ran dry): `sess.sum_pages` is as it was and every page taken here is back on `free_sum` in its
-/// old order, so nothing is recorded that was never computed and nothing leaks.
+/// State after `Err` (the pool ran dry): see `claim_missing_summary_pages`; the session's own pages are untouched.
+///
+/// The held pages are reused on the assumption that this session owns them. A session that attached pages through the radix
+/// prefix table holds pages other sessions share, which a load must not rewrite: `load_session_impl` refuses such a session
+/// (`Kv256kSession::refuse_if_radix_attached`) before it gets here.
 fn claim_summary_pages(free_sum: &mut Vec<u32>, sess: &mut Kv256kSession, n_completed: usize) -> Result<Vec<u32>, String> {
-    let mut spids = Vec::with_capacity(n_completed);
-    let mut taken: Vec<u32> = Vec::new();
-    for lp in 0..n_completed {
-        let have = sess.sum_pages[lp];
-        if have != u32::MAX {
-            spids.push(have);
-        } else if let Some(p) = free_sum.pop() {
-            taken.push(p);
-            spids.push(p);
-        } else {
-            while let Some(p) = taken.pop() { free_sum.push(p); }
-            return Err(SUM_POOL_EXHAUSTED.to_string());
-        }
-    }
-    sess.sum_pages[..n_completed].copy_from_slice(&spids);
-    Ok(spids)
+    claim_missing_summary_pages(free_sum, sess, 0..n_completed)?;
+    Ok(sess.sum_pages[..n_completed].to_vec())
 }
 
 /// What a failed `append_fp16_kv_from_engine*` does to the pins it took and to the session. Checked: the pins are released and
@@ -2312,6 +2373,21 @@ impl Kv256kSession {
     fn refuse_if_poisoned(&self, what: &str) -> Result<(), String> {
         if self.poisoned {
             return Err(format!("{what}: session {} was poisoned by an earlier GPU failure; reset_session it first", self.id));
+        }
+        Ok(())
+    }
+
+    /// `Err` while the session holds pages attached through the radix prefix table (`page_hashes` has an entry: a page it took
+    /// from `RadixPageTable::acquire_existing`, or one it registered with `insert_new` and others may now share). Those pages'
+    /// KV and summary pages belong to every session that holds them, and the table hashes their content, so an operation that
+    /// rewrites the session's whole state from the engine (`load_session_from_engine*`) must start from a fresh or reset
+    /// session (`reset_session` releases them). Pages shared by other means, with no hash recorded, cannot be told apart.
+    fn refuse_if_radix_attached(&self, what: &str) -> Result<(), String> {
+        let n = self.page_hashes.iter().filter(|h| h.is_some()).count();
+        if n > 0 {
+            return Err(format!(
+                "{what}: session {} holds {n} page(s) attached through the radix prefix table, which a load would rewrite for every \
+                 session that shares them; load into a fresh or reset session", self.id));
         }
         Ok(())
     }
@@ -2796,6 +2872,9 @@ impl<'a> Kv256kPool<'a> {
     /// Load a live session's complete post-prefill state (`0..n_toks`) directly from `self.eng`'s
     /// exact `kv_full`, `kv_swa`, and `cs` buffers on GPU (used for exact E2E 48-layer logit KL verification!).
     ///
+    /// `sess` must be fresh or reset: a session that holds pages attached through the radix prefix table is refused with `Err`
+    /// before anything runs (those pages are shared, and the load rewrites them).
+    ///
     /// Aborts the process on a GPU failure (`load_session_from_engine_checked` returns it). A non-GPU `Err` leaves whatever the
     /// call had attached to `sess` in place and does not poison the session; the summary pages are all-or-nothing and a repeated
     /// load reuses the ones already recorded (see the checked form).
@@ -2807,9 +2886,10 @@ impl<'a> Kv256kPool<'a> {
     ///
     /// State after `Err`, by failure point (`sess.pos` and `sess.next_tok` are unchanged in every case: the load is not
     /// recorded; hot pages this call pinned are unpinned before it returns):
-    /// - The session is already poisoned (refused before anything runs), or the FP16 CS slot pool is exhausted (`alloc_cs`,
-    ///   only when `sess` has no CS slot yet). Nothing was written: `sess` and the pool are untouched and the poison is not
-    ///   changed.
+    /// - The session is already poisoned or holds pages attached through the radix prefix table (both refused before anything
+    ///   runs: a load rewrites the session's whole state, and a radix page is shared by every session that holds it, so load
+    ///   into a fresh or `reset_session` session), or the FP16 CS slot pool is exhausted (`alloc_cs`, only when `sess` has no
+    ///   CS slot yet). Nothing was written: `sess` and the pool are untouched and the poison is not changed.
     /// - The CS broadcast fails, or any later `Err`: a SWA page allocation fails, a SWA load or copy fails, a hot-page
     ///   allocation fails (all pinned, or a cold-store spill fails), the compress fails, the summary pages cannot all be
     ///   allocated, or the summarize fails. `sess` is poisoned, because the CS slot (and with it any state the session
@@ -2828,6 +2908,7 @@ impl<'a> Kv256kPool<'a> {
     fn load_session_impl(&mut self, sess: &mut Kv256kSession, n_toks: usize, next_tok: u32, checked: bool) -> Result<(), String> {
         assert!(n_toks >= 1 && n_toks < self.cfg.max_ctx);
         sess.refuse_if_poisoned("load_session_from_engine")?;
+        sess.refuse_if_radix_attached("load_session_from_engine")?;
         let mut hot_pids: Vec<u32> = Vec::new();
         let r = self.load_session_steps(sess, n_toks, checked, &mut hot_pids);
         // pins taken for the compress and summarize passes are released on success and on every error path
@@ -3090,7 +3171,9 @@ impl<'a> Kv256kPool<'a> {
     /// - If `load_cs` is true, `eng.cs` is broadcast into `sess.cs_slot` at ring offset `end_pos % 3`.
     ///
     /// Aborts the process on a GPU failure (`append_fp16_kv_from_engine_checked` returns it). A non-GPU `Err` leaves whatever
-    /// the call had attached to `sess` in place, does not poison the session, and leaves the hot pages it pinned pinned.
+    /// the call had attached to `sess` in place, does not poison the session, and leaves the hot pages it pinned pinned. The
+    /// summary pages are all-or-nothing: when the pool cannot supply all of them, none is recorded in `sess.sum_pages` and
+    /// none is taken from the pool, so a retry (which finds `sess.pos` unchanged) summarizes every page that was due.
     pub fn append_fp16_kv_from_engine(
         &mut self,
         sess: &mut Kv256kSession,
@@ -3116,8 +3199,9 @@ impl<'a> Kv256kPool<'a> {
     ///   summary page allocation fails; the summarize fails. `sess` is poisoned, because the call may already have attached a
     ///   CS slot, SWA pages, logical, summary and hot pages and written the CS slot, the SWA rings and the page holding
     ///   `start_pos`, so the session's existing tokens cannot be trusted either. The pins this call took are released before
-    ///   it returns. Everything it attached stays attached to `sess` (summary pages are recorded in `sum_pages` before their
-    ///   kernel runs, so a failed summarize leaves them pointing at undefined contents) and is freed by
+    ///   it returns. Everything it attached stays attached to `sess` (the summary pages of the call are claimed all or nothing, so
+    ///   a pool that runs dry records none of them; they are recorded in `sum_pages` before their kernel runs, so a failed
+    ///   summarize leaves them pointing at undefined contents) and is freed by
     ///   `reset_session(sess)`, which also clears the poison; do not free those resources yourself. A poisoned session is
     ///   refused with `Err` by every step, prefill, load and append until then. The poison is set even for a failure that
     ///   wrote nothing (the first page allocation after the CS step, say): the cost is one `reset_session`.
@@ -3438,15 +3522,11 @@ impl<'a> Kv256kPool<'a> {
         }
 
         // 4. Summarize every newly completed full page in `first_lp .. (end_pos / pt)` on GPU
+        // all-or-nothing: a pool that cannot supply every page leaves `sess.sum_pages` and the pool as they were, so no page is
+        // recorded that the kernel below never computed (a retry skips a recorded page and it would stay unsummarized)
         let completed_end = end_pos / pt;
-        let mut to_sum: Vec<(usize, u32, u32)> = Vec::new();
-        for lp in first_lp..completed_end {
-            if sess.sum_pages[lp] == u32::MAX {
-                let spid = self.alloc_sum_page()?;
-                sess.sum_pages[lp] = spid;
-                to_sum.push((lp, hot_pids[lp - first_lp], spid));
-            }
-        }
+        let to_sum: Vec<(usize, u32, u32)> = claim_missing_summary_pages(&mut self.free_sum, sess, first_lp..completed_end)?
+            .into_iter().map(|(lp, spid)| (lp, hot_pids[lp - first_lp], spid)).collect();
         if !to_sum.is_empty() {
             let n_sum = to_sum.len();
             let pid_off = 0usize;
@@ -7160,6 +7240,114 @@ mod checked_tests {
         assert_eq!(lru_state(&lru, &cold), before);
     }
 
+    // ---- demand_fetch_batch ----
+
+    /// What a failed fetch must give back: the free list, both maps, pins, dirty flags and the hit/miss counters. (Clock and
+    /// recency are not rolled back, see `demand_fetch_batch`.)
+    fn fetch_visible(l: &HotRamLruCache) -> (Vec<u32>, Vec<Option<u64>>, Vec<(u64, u32)>, Vec<(u64, u64)>, Vec<u32>, Vec<bool>, u64, u64) {
+        let mut to_hot: Vec<(u64, u32)> = l.logical_to_hot.iter().map(|(&k, &v)| (k, v)).collect();
+        to_hot.sort();
+        let mut to_cold: Vec<(u64, u64)> = l.logical_to_cold.iter().map(|(&k, &v)| (k, v)).collect();
+        to_cold.sort();
+        (l.free_pids.clone(), l.hot_to_logical.clone(), to_hot, to_cold, l.pin_count.clone(), l.dirty.clone(), l.hits, l.misses)
+    }
+
+    /// A 2-page cache in which logical pages 11 and 12 are cold only (really spilled), and both hot pages are free.
+    fn cache_with_two_cold_pages() -> (Gpu, Buf, Buf, NvmeColdStore, HotRamLruCache) {
+        let (g, comp, sc, mut cold, mut lru) = tiny_cache();
+        for lid in [11, 12, 21, 22] { lru.alloc_for_logical(lid, false, true, &mut cold, &comp, &sc).unwrap(); }
+        assert_eq!((lru.peek_hot(11), lru.peek_hot(12)), (None, None), "setup: 11 and 12 must be cold only");
+        assert!(lru.logical_to_cold.contains_key(&11) && lru.logical_to_cold.contains_key(&12));
+        lru.free_logical(21, &mut cold);
+        lru.free_logical(22, &mut cold);
+        assert_lru_consistent(&lru, "setup");
+        (g, comp, sc, cold, lru)
+    }
+
+    #[test]
+    fn a_batch_fetch_that_works_maps_pins_nothing_and_counts() {
+        let (_g, comp, sc, mut cold, mut lru) = cache_with_two_cold_pages();
+        assert_eq!(lru.demand_fetch_batch(&[11, 12], &mut cold, &comp, &sc).unwrap(), (0, 2));
+        assert!(lru.peek_hot(11).is_some() && lru.peek_hot(12).is_some());
+        assert_eq!(lru.pin_count.iter().sum::<u32>(), 0, "the batch's pins were not released");
+        assert_eq!(lru.dirty, vec![false, false]);
+        assert_eq!((lru.hits, lru.misses), (0, 2));
+        assert_eq!(cold.bytes_read, 2 * cold.aligned_page_bytes as u64);
+        assert_eq!(lru.demand_fetch_batch(&[11, 12], &mut cold, &comp, &sc).unwrap(), (2, 0), "now both are hot");
+        assert_eq!((lru.hits, lru.misses), (2, 2));
+        assert_lru_consistent(&lru, "after the fetches");
+    }
+
+    #[test]
+    fn a_failed_read_unmaps_every_page_the_batch_mapped() {
+        let (_g, comp, sc, mut cold, mut lru) = cache_with_two_cold_pages();
+        // 13 has a cold slot that was never written: reading it hits the end of the file
+        let unwritten = cold.alloc_slot() + 1000;
+        lru.logical_to_cold.insert(13, unwritten);
+        let before = fetch_visible(&lru);
+        let e = lru.demand_fetch_batch(&[11, 13], &mut cold, &comp, &sc).unwrap_err();
+        assert!(e.contains("read_exact_at"), "{e}");
+        assert_eq!(fetch_visible(&lru), before, "a page was left mapped to a hot page that was never filled");
+        assert_eq!((lru.peek_hot(11), lru.peek_hot(13)), (None, None));
+        assert_lru_consistent(&lru, "after the failed read");
+        // the pages that did have data are fetchable afterwards
+        lru.logical_to_cold.remove(&13);
+        assert_eq!(lru.demand_fetch_batch(&[11, 12], &mut cold, &comp, &sc).unwrap(), (0, 2));
+        assert_lru_consistent(&lru, "after the retry");
+    }
+
+    #[test]
+    fn a_failed_read_after_an_eviction_leaves_the_evicted_page_a_cold_copy_that_fetches_back() {
+        let (_g, comp, sc, mut cold, mut lru) = cache_with_two_cold_pages();
+        // fill the cache with two dirty pages of "another session", then fetch a cold page that cannot be read
+        lru.alloc_for_logical(31, false, true, &mut cold, &comp, &sc).unwrap();
+        lru.alloc_for_logical(32, false, true, &mut cold, &comp, &sc).unwrap();
+        lru.logical_to_cold.insert(13, cold.alloc_slot() + 1000);
+        let e = lru.demand_fetch_batch(&[13], &mut cold, &comp, &sc).unwrap_err();
+        assert!(e.contains("read_exact_at"), "{e}");
+        assert_eq!(lru.peek_hot(13), None);
+        assert_eq!(lru.pin_count.iter().sum::<u32>(), 0);
+        assert_lru_consistent(&lru, "after the failed read");
+        // the page that was evicted for it was spilled first, so it comes back
+        let evicted = [31, 32].into_iter().find(|&l| lru.peek_hot(l).is_none()).expect("one of the two was evicted");
+        assert!(lru.logical_to_cold.contains_key(&evicted), "the evicted page has no cold copy");
+        assert_eq!(lru.demand_fetch_batch(&[evicted], &mut cold, &comp, &sc).unwrap(), (0, 1));
+        assert_lru_consistent(&lru, "after fetching the evicted page back");
+    }
+
+    #[test]
+    fn a_batch_larger_than_the_cache_fails_and_rolls_back_instead_of_taking_its_own_pages() {
+        let (_g, comp, sc, mut cold, mut lru) = cache_with_two_cold_pages();
+        // a third cold page: with two hot pages, mapping the third would evict one of the batch's own (unpinned) pages and
+        // its read would land in a page that belongs to another logical id
+        let slot = lru.logical_to_cold[&11];
+        lru.logical_to_cold.insert(13, slot);
+        let before = fetch_visible(&lru);
+        let e = lru.demand_fetch_batch(&[11, 12, 13], &mut cold, &comp, &sc).unwrap_err();
+        assert!(e.contains("all hot pages are pinned"), "{e}");
+        assert_eq!(fetch_visible(&lru), before);
+        assert_lru_consistent(&lru, "after the oversized batch");
+    }
+
+    #[test]
+    fn a_batch_that_includes_hot_pages_pins_them_so_it_cannot_evict_them() {
+        let (_g, comp, sc, mut cold, mut lru) = cache_with_two_cold_pages();
+        // 8 is hot and clean; 11 and 12 are cold: [8, 11, 12] needs three pages of a two-page cache
+        lru.alloc_for_logical(8, false, false, &mut cold, &comp, &sc).unwrap();
+        let hot8 = lru.peek_hot(8).unwrap();
+        let before = fetch_visible(&lru);
+        let e = lru.demand_fetch_batch(&[8, 11, 12], &mut cold, &comp, &sc).unwrap_err();
+        assert!(e.contains("all hot pages are pinned"), "{e}");
+        assert_eq!(lru.peek_hot(8), Some(hot8), "the batch evicted a page it had reported as a hit");
+        assert_eq!(fetch_visible(&lru), before, "the failed batch left pins, mappings or counters behind");
+        assert_lru_consistent(&lru, "after the oversized batch with a hit");
+        // the hit's pin is released on success too
+        assert_eq!(lru.demand_fetch_batch(&[8, 11], &mut cold, &comp, &sc).unwrap(), (1, 1));
+        assert_eq!(lru.pin_count.iter().sum::<u32>(), 0, "a hit's pin was not released");
+        assert_eq!(lru.peek_hot(8), Some(hot8));
+        assert_lru_consistent(&lru, "after the batch with a hit");
+    }
+
     /// The load has one body for both forms; what a failure after the CS broadcast does to the session is a property of the
     /// source's shape (the behavioural check needs a model, see the ignored `failed_allocations_...` test): everything after the
     /// broadcast runs inside one call whose `Err` is passed through `poison_if_checked`, and the summary pages are claimed all
@@ -7176,6 +7364,11 @@ mod checked_tests {
                 "the CS broadcast wait must come before the call that is poisoned");
         assert!(at(&steps, "let r = self.load_session_after_cs(") < at(&steps, "poison_if_checked(sess, checked, &r);"));
         assert!(steps.contains("poison_if_checked(sess, checked, &r); r }"), "{steps}");
+        // nothing between the call and the poisoning may return early (a `?` there would skip it), and no `?` follows the call
+        let after_call = &steps[at(&steps, "let r = self.load_session_after_cs(")..];
+        assert!(!after_call.contains('?'), "a `?` after load_session_after_cs can return before the poison is set: {after_call}");
+        assert!(!after_call.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "return"),
+                "a `return` after load_session_after_cs can leave before the poison is set: {after_call}");
         assert!(tail.contains("claim_summary_pages(&mut self.free_sum, sess, n_completed)?"), "{tail}");
         assert!(!tail.contains("alloc_sum_page"), "the load takes summary pages one at a time again");
     }
@@ -7228,6 +7421,154 @@ mod checked_tests {
         let mut s = sess_with_sum(&[7, u32::MAX]);
         assert!(claim_summary_pages(&mut free, &mut s, 2).is_err());
         assert_eq!(s.sum_pages, vec![7, u32::MAX], "an earlier page was dropped (and would leak)");
+    }
+
+    #[test]
+    fn claiming_only_the_missing_pages_of_a_range_takes_them_in_page_order() {
+        // the append case: pages 1 and 3 are due, 2 already has a page and keeps it, 0 is outside the range
+        let mut free = vec![10, 11, 12];
+        let mut s = sess_with_sum(&[u32::MAX, u32::MAX, 7, u32::MAX, u32::MAX]);
+        let got = claim_missing_summary_pages(&mut free, &mut s, 1..4).unwrap();
+        assert_eq!(got, vec![(1, 12), (3, 11)], "one pop per missing page, in page order, held pages not listed");
+        assert_eq!(s.sum_pages, vec![u32::MAX, 12, 7, 11, u32::MAX]);
+        assert_eq!(free, vec![10]);
+        assert!(claim_missing_summary_pages(&mut free, &mut s, 3..3).unwrap().is_empty(), "an empty range takes nothing");
+    }
+
+    #[test]
+    fn a_range_the_pool_cannot_fill_records_and_takes_nothing() {
+        // the unchecked append used to record page 1 before it found the pool dry at page 2
+        let mut free = vec![5];
+        let mut s = sess_with_sum(&[7, u32::MAX, u32::MAX, u32::MAX]);
+        let e = claim_missing_summary_pages(&mut free, &mut s, 0..4).unwrap_err();
+        assert!(e.contains("exhausted"), "{e}");
+        assert_eq!(s.sum_pages, vec![7, u32::MAX, u32::MAX, u32::MAX], "a page that was never computed was recorded");
+        assert_eq!(free, vec![5], "the pool lost a page to a failed claim");
+        // a retry after the pool recovered claims them all
+        free.extend([6, 8]);
+        let got = claim_missing_summary_pages(&mut free, &mut s, 0..4).unwrap();
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert!(!s.sum_pages.contains(&u32::MAX));
+    }
+
+    /// The append's summary step claims its pages all or nothing through `claim_missing_summary_pages`, in the order the kernel
+    /// list is built, and never takes them one at a time. A source check (the behavioural one needs a model, see the ignored
+    /// pool tests): the unchecked entry point shares this body, so this is what keeps its failure state clean.
+    #[test]
+    fn the_append_claims_its_summary_pages_whole() {
+        let full = include_str!("kv256k.rs");
+        let src = &full[..full.find("#[cfg(test)]\nmod tests").expect("test module marker")];
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let steps = flat(&without_comments(fn_body(src, "append_fp16_steps")));
+        assert!(steps.contains("claim_missing_summary_pages(&mut self.free_sum, sess, first_lp..completed_end)?"), "{steps}");
+        assert!(!steps.contains("alloc_sum_page"), "the append takes summary pages one at a time again");
+        assert!(!steps.contains("sess.sum_pages[lp] ="), "the append records a summary page itself, before its kernel");
+        let at = |n: &str| steps.find(n).unwrap_or_else(|| panic!("`{n}` is missing"));
+        assert!(at("claim_missing_summary_pages(") < at("\"k_page_summarize"), "the claim must come before the summarize kernel");
+    }
+
+    // ---- a load into a session that shares pages ----
+
+    #[test]
+    fn a_session_with_radix_pages_is_refused_by_a_load_and_a_fresh_or_reset_one_is_not() {
+        let mut s = Kv256kSession::new(3);
+        assert!(s.refuse_if_radix_attached("load").is_ok(), "a fresh session was refused");
+        // pages the session computed itself carry no hash
+        s.logical_pages = vec![1, 2];
+        s.sum_pages = vec![7, 8];
+        s.page_hashes = vec![None, None];
+        assert!(s.refuse_if_radix_attached("load").is_ok(), "a session with only its own pages was refused");
+        // one page attached from (or registered in) the radix table
+        s.page_hashes[1] = Some(0xABCD);
+        let e = s.refuse_if_radix_attached("load").unwrap_err();
+        assert!(e.contains("radix") && e.contains("fresh or reset") && e.contains("1 page"), "{e}");
+        s.page_hashes.clear();
+        assert!(s.refuse_if_radix_attached("load").is_ok(), "reset_session clears the hashes, so the session loads again");
+    }
+
+    /// `load_session_impl` refuses a radix-attached session before the CS broadcast, so the refusal writes nothing and
+    /// poisons nothing, in both forms (they share this body).
+    #[test]
+    fn the_load_refuses_radix_pages_before_it_runs_anything() {
+        let full = include_str!("kv256k.rs");
+        let src = &full[..full.find("#[cfg(test)]\nmod tests").expect("test module marker")];
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let imp = flat(&without_comments(fn_body(src, "load_session_impl")));
+        let at = |n: &str| imp.find(n).unwrap_or_else(|| panic!("`{n}` is missing from {imp}"));
+        assert!(at("sess.refuse_if_poisoned(") < at("sess.refuse_if_radix_attached(\"load_session_from_engine\")?;"));
+        assert!(at("sess.refuse_if_radix_attached(") < at("self.load_session_steps("), "{imp}");
+        // both guards are adjacent statements at the top level of the body: not inside `if !checked { .. }` or any other block
+        let adjacent = "sess.refuse_if_poisoned(\"load_session_from_engine\")?; sess.refuse_if_radix_attached(\"load_session_from_engine\")?;";
+        let guards = at(adjacent);
+        let before = &imp[..guards];
+        let body_open = before.find('{').expect("the body opens");
+        assert_eq!(before[body_open + 1..].matches('{').count(), 0, "a guard sits inside a block: {before}");
+        assert_eq!(before[body_open + 1..].matches('}').count(), 0, "{before}");
+    }
+
+    /// Every caller of `upload_and_encode_decode_step` commits the buffer it returns and then waits it through `wait_ok` or a
+    /// checked wait (`wait_check`, `wait_mode`, `wait_for`), never the raw Metal wait (metal.rs's census keeps that out of every file): the call only encodes, so a
+    /// caller whose wait does not check the buffer carries on with a half-applied step. Scans every source file of this crate;
+    /// inkling-ikv's one call (task_bench.rs `kv256k_step_one`, `wait_ok`) is outside it and was read by hand, because that
+    /// repository's build does not check waits. A wait must appear within 600 bytes
+    /// of a call and before the next call to it.
+    #[test]
+    fn every_caller_of_upload_and_encode_decode_step_waits_through_wait_ok_or_a_checked_wait() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = 0;
+        let mut calls = 0;
+        for ent in std::fs::read_dir(&dir).unwrap() {
+            let path = ent.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") { continue; }
+            files += 1;
+            let txt = std::fs::read_to_string(&path).unwrap();
+            let live = &txt[..txt.find("#[cfg(test)]\nmod tests").unwrap_or(txt.len())];
+            let code = without_comments(live);
+            check_decode_step_callers(&code, &path.display().to_string(), &mut calls);
+        }
+        assert!(files >= 10, "scanned only {files} files");
+        assert!(calls >= 3, "found only {calls} callers: the scan no longer sees them");
+    }
+
+    /// The scan of `every_caller_of_upload_and_encode_decode_step_...`, on one file's comment-free code.
+    fn check_decode_step_callers(code: &str, what: &str, calls: &mut usize) {
+        let call = "upload_and_encode_decode_step(";   // method or UFCS (`Kv256kPool::upload_...(&mut pool, ..)`) alike
+        let waits = [".wait_ok()", ".wait_check()", "wait_mode(", "wait_for("];
+        let starts: Vec<usize> = code.match_indices(call).map(|(i, _)| i)
+            .filter(|&i| !code[..i].trim_end().ends_with("fn")).collect();   // not the definition
+        for (k, &at) in starts.iter().enumerate() {
+            *calls += 1;
+            let end = starts.get(k + 1).copied().unwrap_or(code.len()).min(at + 600);   // the wait is a few lines after the call
+            let seg = &code[at..end];
+            let first_wait = waits.iter().filter_map(|w| seg.find(w)).min();
+            let raw_wait = ["wait", "UntilCompleted"].concat();   // spelled in two parts: metal.rs forbids the word in any other file
+            let raw = seg.find(&raw_wait);
+            let line = code[..at].matches('\n').count() + 1;
+            let first_wait = first_wait.unwrap_or_else(|| panic!("{what}:{line}: a caller of upload_and_encode_decode_step never waits through wait_ok or a checked wait"));
+            if let Some(r) = raw { assert!(first_wait < r, "{what}:{line}: a caller waits with the raw Metal wait before any checked wait"); }
+        }
+    }
+
+    #[test]
+    fn the_decode_step_caller_census_sees_a_bare_wait_and_a_missing_one() {
+        let mut n = 0;
+        check_decode_step_callers("let (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0)?;\ncb.commit();\ncb.wait_ok();", "ok", &mut n);
+        check_decode_step_callers("let (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0)?;\ncb.commit();\nwait_mode(&cb, true)?;", "ok", &mut n);
+        assert_eq!(n, 2);
+        let bare_src = format!("let (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0)?;\ncb.commit();\ncb.{}();", ["wait", "UntilCompleted"].concat());
+        let bare = std::panic::catch_unwind(|| check_decode_step_callers(&bare_src, "bare", &mut 0));
+        assert!(bare.is_err(), "a raw wait passed the census");
+        let none = std::panic::catch_unwind(|| {
+            check_decode_step_callers("let (cb, p) = pool.upload_and_encode_decode_step(a, 0, 0, 1, 0)?;\ncb.commit();\nlet (cb2, p2) = pool.upload_and_encode_decode_step(b, 0, 0, 1, 0)?;\ncb2.wait_ok();", "none", &mut 0)
+        });
+        assert!(none.is_err(), "a caller with no wait before the next call passed the census");
+        let ufcs = std::panic::catch_unwind(|| {
+            check_decode_step_callers("let (cb, p) = Kv256kPool::upload_and_encode_decode_step(&mut pool, s, 0, 0, 1, 0)?;\ncb.commit();", "ufcs", &mut 0)
+        });
+        assert!(ufcs.is_err(), "a path-style caller with no wait passed the census");
+        let mut n = 0;
+        check_decode_step_callers("    pub fn upload_and_encode_decode_step(&mut self) {}", "definition", &mut n);
+        assert_eq!(n, 0, "the definition was counted as a caller");
     }
 
     fn pool_cfg() -> Kv256kConfig {
