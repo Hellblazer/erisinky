@@ -116,3 +116,83 @@ Computed from the files by the generator. `synthetic` counts the `syn-*` files a
 | `no_tools` | tools absent or empty | 2 | 2 |
 
 Notes: `cjk_*`/`emoji_*` are computed on decoded strings, so a `\uXXXX` escape counts like the literal. `emoji_*` means a code point above U+FFFF (a surrogate pair in UTF-16). `syn-06-emoji-args-escaped` is written with `ensure_ascii`, so the file itself holds `\ud83d\ude80` escapes, and its arguments string carries them a second time. `tool_error` matches a tool result that starts with `Error` or has an `Error:` line other than the shell tool's `Error: (none)`. `cjk_content`/`emoji_content` skip the system message, which quotes a CJK example. `repeated_id` means two calls in one conversation share a `tool_call_id`.
+
+## Reference render and token compare
+
+The G1a harness (bead gj36.2.6) is three files: `tools/g1a_reference_render.py` (T through transformers), `examples/g1a_tokens.rs` (the Rust render, both texts tokenized, ids compared) and `tools/g1a_compare.sh` (runs both, exits non-zero on any FAIL). The 76-fixture gate run is a separate bead (gj36.2.9); the gate also re-runs on any GGUF change.
+
+```
+G1A_PYTHON=/Volumes/SanHell/tmp/g1a-venv/bin/python \
+  tools/g1a_compare.sh -m <GGUF> --out <scratch dir> [FIXTURE...]
+```
+
+Model: `inkling-2-mini-gguf@23c938b0`, `/Volumes/SanHell/hf-cache/provenance/lmstudio-community__Inkling-2-Mini-GGUF/23c938b028945d4b0fa9f71fb603b5cd1a683e71/Inkling-2-Mini-Q4_K_M.gguf`, passed with `-m` to the Python and the Rust side. Both read only the GGUF header (T from the kv section; the vocab and merges for the tokenizer); neither loads an engine. T for this file is 6868 characters, sha256 `53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc`.
+
+**Non-vacuity.** Before the full run the script renders `syn-19-no-tools-empty-array`, requires it to PASS against its own reference, changes one character of the last `<|content_text|>` body in a copy of that reference, and requires the compare to report `FAIL first_diff=<idx>`. Otherwise it exits 3 with "non-vacuity check failed".
+
+**Reference render API** (transformers 5.24.1):
+
+```python
+from transformers.utils.chat_template_utils import render_jinja_template
+rendered, generation_indices = render_jinja_template(
+    conversations=[messages], tools=tools_or_None, chat_template=T,
+    add_generation_prompt=False, reasoning_effort=...,   # reasoning_effort only when the fixture has it
+)
+text = rendered[0]
+```
+
+This is the Jinja environment `apply_chat_template` uses (`ImmutableSandboxedEnvironment`, `trim_blocks`, `lstrip_blocks`, the `AssistantTracker` extension that parses `{% generation %}`, and a `tojson` filter with `ensure_ascii=False`, `sort_keys` and `separators` honoured). No HF tokenizer is built.
+
+Inputs differ from the raw fixture in two ways, both mirrored by the Rust request parser:
+
+1. `tool_calls[].function.arguments` is a JSON string in an OpenAI body and T raises on a string, so every non-empty one is `json.loads`-ed into a dict before rendering.
+2. A message key whose value is JSON `null` is dropped (what `apply_chat_template` does, and what the request parser does: null is absent).
+
+**Rust side.** `examples/g1a_tokens.rs` renders through the path the server uses: `parse_chat_request` then `convert::render_prompt` (`render_input` + `render_chat`), not the test-only mapper in `tests/common`. A request needs `model`; the fixtures have none, so `"model":"inkling"` is spliced in as the first member (as `tests/openai_request_path.rs` does). Texts are encoded with `Tokenizer::encode(text, true)`. Output is one line per fixture, `<fixture> PASS` or `<fixture> FAIL first_diff=<idx>` with both id windows, and a `SUMMARY` line.
+
+**Venv.** Throwaway, never committed:
+
+```
+python3 -m venv /Volumes/SanHell/tmp/g1a-venv
+/Volumes/SanHell/tmp/g1a-venv/bin/pip install transformers jinja2     # no torch
+```
+
+Python 3.13.13 (Homebrew), `pip freeze`:
+
+```
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+click==8.5.1
+filelock==4.3.2
+fsspec==2026.9.0
+h11==0.16.0
+hf-xet==1.8.0
+httpcore2==2.16.2
+httpx2==2.16.2
+huggingface_hub==2.5.0
+idna==3.20
+Jinja2==3.1.6
+markdown-it-py==4.3.0
+MarkupSafe==3.0.4
+mdurl==0.1.2
+numpy==2.5.5
+packaging==26.4
+pydantic==2.14.4
+pydantic_core==2.50.5
+Pygments==2.21.0
+PyYAML==6.0.4
+regex==2026.11.25
+rich==15.0.0
+safetensors==0.8.0
+shellingham==1.5.4
+tokenizers==0.23.3
+tqdm==4.70.1
+transformers==5.24.1
+truststore==0.10.5
+typer==0.29.3
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+```
+
+Run the Python with `python -I`. transformers prints a "PyTorch was not found" notice; it is expected.

@@ -543,7 +543,11 @@ def main():
         "`tool_error` matches a tool result that starts with `Error` or has an `Error:` line other than the shell tool's `Error: (none)`. `cjk_content`/`emoji_content` skip the system message, which quotes a CJK example. "
         "`repeated_id` means two calls in one conversation share a `tool_call_id`.\n"
     )
-    (OUT / "README.md").write_text("\n".join(L), encoding="utf-8")
+    # Hand-written tail (the reference-render harness record) survives regeneration.
+    old = OUT / "README.md"
+    tail_at = old.read_text(encoding="utf-8").find("\n## Reference render and token compare") if old.exists() else -1
+    tail = old.read_text(encoding="utf-8")[tail_at:] if tail_at >= 0 else ""
+    (OUT / "README.md").write_text("\n".join(L) + tail, encoding="utf-8")
 
     print(f"{len(rows)} fixtures ({n_real} real, {n_syn} synthetic) -> {OUT}")
     print(f"{'category':<18}{'all':>5}{'syn':>5}")
