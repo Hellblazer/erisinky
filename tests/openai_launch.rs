@@ -37,6 +37,7 @@ fn the_effort_flag_reaches_the_tokenized_prompt_and_the_token_log_gets_a_line_pe
         port: 0,
         token_log: Some(log.to_str().unwrap().to_string()),
         seed: 3,
+        park_bytes: 0,
     })
     .unwrap();
     let eng = Engine::load_with(&path, 4096, false);

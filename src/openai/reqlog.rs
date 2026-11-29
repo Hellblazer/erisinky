@@ -9,7 +9,10 @@
 //! ts=<epoch ms at completion> req=<id|-> outcome=<ok|cancelled|error|refused|skipped> status=<http status|->
 //! prompt_tokens=N prefilled_tokens=N committed=N lcp=N rollback=<depth|none> restore=<exact|none>
 //! full_reprefill=<yes|no> prompt_s=F decode_tokens=N decode_s=F decode_tok_s=F peak_ctx=N finish_reason=<...>
+//! swapped=<yes|no>
 //! ```
+//!
+//! The first 17 keys are what P3 read from the start (gj36.2.17); `swapped` was appended after them (gj36.3.1).
 //!
 //! - `ts`: wall clock, milliseconds since the Unix epoch, taken when the request ended. P3 attributes a line to the
 //!   dispatch whose `[started_at, ended_at]` window holds it.
@@ -33,6 +36,8 @@
 //!   holds the same sampled ids without the end-of-sampling token, in `run` and in `serve-openai`.
 //! - `finish_reason`: `stop`, `length`, `tool_calls`, or `error`, `refused`, `skipped` for the outcomes without a
 //!   generation.
+//! - `swapped=yes`: a parked context was swapped in for this request, so `committed` and `lcp` are that context's, not
+//!   the one that was live before (`prefix.rs`, "Parked contexts"). `no` otherwise, `-` where there is no prefix step.
 //!
 //! A field a line cannot know is `-` (a refused request has no `lcp`; an error before generation has no
 //! `decode_s`). The keys are never left out, so a parser reads one shape.
@@ -42,9 +47,9 @@ use super::prefix::PrefixReport;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The keys of every line, in order.
-pub const KEYS: [&str; 17] = [
+pub const KEYS: [&str; 18] = [
     "ts", "req", "outcome", "status", "prompt_tokens", "prefilled_tokens", "committed", "lcp", "rollback", "restore", "full_reprefill", "prompt_s",
-    "decode_tokens", "decode_s", "decode_tok_s", "peak_ctx", "finish_reason",
+    "decode_tokens", "decode_s", "decode_tok_s", "peak_ctx", "finish_reason", "swapped",
 ];
 
 /// Milliseconds since the Unix epoch.
@@ -92,7 +97,7 @@ fn or_dash<T: ToString>(v: Option<T>) -> String {
 
 impl RequestLine<'_> {
     pub fn render(&self) -> String {
-        let (prefilled, committed, lcp, rollback, restore, full) = match self.prefix {
+        let (prefilled, committed, lcp, rollback, restore, full, swapped) = match self.prefix {
             Some(p) => (
                 p.prefilled_tokens.to_string(),
                 p.committed.to_string(),
@@ -100,10 +105,11 @@ impl RequestLine<'_> {
                 p.rollback.map_or("none".to_string(), |d| d.to_string()),
                 if p.restore_exact { "exact" } else { "none" }.to_string(),
                 if p.full_reprefill { "yes" } else { "no" }.to_string(),
+                if p.swapped { "yes" } else { "no" }.to_string(),
             ),
             None => {
                 let d = || "-".to_string();
-                (d(), d(), d(), d(), d(), d())
+                (d(), d(), d(), d(), d(), d(), d())
             }
         };
         let prompt_tokens = or_dash(self.prefix.map(|p| p.prompt_tokens).or(self.prompt_tokens));
@@ -128,7 +134,7 @@ impl RequestLine<'_> {
         format!(
             "ts={} req={} outcome={} status={} prompt_tokens={prompt_tokens} prefilled_tokens={prefilled} committed={committed} lcp={lcp} \
              rollback={rollback} restore={restore} full_reprefill={full} prompt_s={prompt_s} decode_tokens={decode_tokens} decode_s={decode_s} \
-             decode_tok_s={tok_s} peak_ctx={peak} finish_reason={finish}",
+             decode_tok_s={tok_s} peak_ctx={peak} finish_reason={finish} swapped={swapped}",
             self.ts_ms,
             self.id.unwrap_or("-"),
             self.outcome.as_str(),
@@ -149,7 +155,7 @@ mod tests {
     use crate::openai::prefix::LogitsSource;
 
     fn pr(prompt: usize, prefilled: usize, committed: usize, lcp: usize, rollback: Option<usize>, exact: bool, full: bool) -> PrefixReport {
-        PrefixReport { prompt_tokens: prompt, prefilled_tokens: prefilled, committed, lcp, rollback, restore_exact: exact, full_reprefill: full, logits: LogitsSource::Live }
+        PrefixReport { prompt_tokens: prompt, prefilled_tokens: prefilled, committed, lcp, rollback, restore_exact: exact, full_reprefill: full, swapped: false, logits: LogitsSource::Live }
     }
 
     fn dr(p: f64, n: usize, d: f64, peak: usize, f: FinishReason) -> DecodeReport {
@@ -167,9 +173,23 @@ mod tests {
         assert_eq!(
             l,
             "ts=1764400000123 req=7 outcome=ok status=200 prompt_tokens=900 prefilled_tokens=40 committed=1500 lcp=860 rollback=640 restore=none \
-             full_reprefill=no prompt_s=1.500 decode_tokens=120 decode_s=3.000 decode_tok_s=40.00 peak_ctx=4321 finish_reason=tool_calls"
+             full_reprefill=no prompt_s=1.500 decode_tokens=120 decode_s=3.000 decode_tok_s=40.00 peak_ctx=4321 finish_reason=tool_calls swapped=no"
         );
         assert_eq!(keys(&l), KEYS);
+    }
+
+    #[test]
+    fn a_request_that_swapped_a_parked_context_in_says_so_in_the_last_field_and_the_first_seventeen_keep_their_place() {
+        let (mut p, d) = (pr(900, 40, 1500, 860, Some(32), false, false), dr(1.5, 120, 3.0, 4321, FinishReason::Stop));
+        let line = |p: &PrefixReport| RequestLine { ts_ms: 1, id: Some("7"), outcome: Outcome::Ok, status: Some(200), prompt_tokens: None, prefix: Some(p), gen: Some(&d) }.render();
+        let no = line(&p);
+        p.swapped = true;
+        let yes = line(&p);
+        assert!(yes.ends_with(" swapped=yes") && no.ends_with(" swapped=no"), "{yes}\n{no}");
+        assert_eq!(yes.strip_suffix("swapped=yes"), no.strip_suffix("swapped=no"), "nothing else differs");
+        assert_eq!(KEYS.len(), 18);
+        assert_eq!(&KEYS[..17], ["ts", "req", "outcome", "status", "prompt_tokens", "prefilled_tokens", "committed", "lcp", "rollback", "restore", "full_reprefill", "prompt_s", "decode_tokens", "decode_s", "decode_tok_s", "peak_ctx", "finish_reason"]);
+        assert_eq!(KEYS[17], "swapped");
     }
 
     #[test]
@@ -200,13 +220,13 @@ mod tests {
         assert_eq!(
             l,
             "ts=42 req=- outcome=refused status=400 prompt_tokens=500 prefilled_tokens=- committed=- lcp=- rollback=- restore=- full_reprefill=- \
-             prompt_s=- decode_tokens=- decode_s=- decode_tok_s=- peak_ctx=- finish_reason=refused"
+             prompt_s=- decode_tokens=- decode_s=- decode_tok_s=- peak_ctx=- finish_reason=refused swapped=-"
         );
         assert_eq!(keys(&l), KEYS);
         let l = RequestLine { ts_ms: 43, id: None, outcome: Outcome::Skipped, status: None, prompt_tokens: Some(7), prefix: None, gen: None }.render();
-        assert!(l.contains("outcome=skipped status=- prompt_tokens=7") && l.ends_with("finish_reason=skipped"), "{l}");
+        assert!(l.contains("outcome=skipped status=- prompt_tokens=7") && l.ends_with("finish_reason=skipped swapped=-"), "{l}");
         let l = RequestLine { ts_ms: 44, id: Some("3"), outcome: Outcome::Error, status: Some(500), prompt_tokens: Some(9), prefix: None, gen: None }.render();
-        assert!(l.contains("req=3 outcome=error status=500 prompt_tokens=9") && l.ends_with("finish_reason=error"), "{l}");
+        assert!(l.contains("req=3 outcome=error status=500 prompt_tokens=9") && l.ends_with("finish_reason=error swapped=-"), "{l}");
         assert_eq!(keys(&l), KEYS);
         let l = RequestLine { ts_ms: 1, id: None, outcome: Outcome::Refused, status: Some(503), prompt_tokens: None, prefix: None, gen: None }.render();
         assert!(l.contains("prompt_tokens=- "), "{l}");
