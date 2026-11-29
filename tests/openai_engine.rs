@@ -86,6 +86,8 @@ fn the_real_engine_generates_reuses_prefixes_and_matches_a_cold_prefill() {
     assert_eq!(num(&l1, "prefilled_tokens"), num(&l1, "prompt_tokens"), "{l1}");
     assert_eq!(field(&l1, "rollback"), "none");
     assert_eq!((num(&l1, "committed"), num(&l1, "lcp")), (0, 0), "a cold start: {l1}");
+    // after a generation the live logits are those of the context's position (the next request may sample from them)
+    assert_eq!(e.ctx().logits_at(), Some(e.ctx().n_past()), "logits_at after generate");
     assert!(!a1.content.is_empty() || !a1.reasoning.is_empty(), "no output: {l1}");
 
     // 2. the same request again: a restore of the checkpoint at the prompt's end, nothing prefilled, same greedy reply
@@ -125,14 +127,29 @@ fn the_real_engine_generates_reuses_prefixes_and_matches_a_cold_prefill() {
     let (a3, _, _) = run(&mut e, &p1, "");
     assert_eq!((&a3.reasoning, &a3.content), (&a1.reasoning, &a1.content), "after a cancel the next greedy reply is unchanged");
 
-    // 7. one line per request, every one with the same keys and a clock
+    // 7. a request that is exactly what the context holds (the last prompt and its reply) is served from the live
+    // logits: nothing prefilled, no restore. That is only possible when `logits_at` was set after the generation.
+    assert_eq!(e.ctx().logits_at(), Some(e.ctx().n_past()));
+    let committed = e.cache().committed().to_vec();
+    let req = parse_chat_request(format!(r#"{{"model":"m","messages":{p1},"temperature":0,"max_tokens":8}}"#).as_bytes()).unwrap();
+    let same = Prompt { ids: committed.clone(), max_tokens: 8, clamp: false };
+    let mut c = Collect::default();
+    let sum = e.generate(&req, &same, &mut c).expect("a request equal to the context is served");
+    assert!(sum.completion_tokens >= 1, "{sum:?}");
+    let l7 = lines.borrow().last().cloned().unwrap();
+    eprintln!("{l7}");
+    assert_eq!(num(&l7, "prefilled_tokens"), 0, "{l7}");
+    assert_eq!((field(&l7, "rollback"), field(&l7, "restore"), field(&l7, "full_reprefill")), ("none".into(), "none".into(), "no".into()), "{l7}");
+    assert_eq!((num(&l7, "committed"), num(&l7, "lcp")), (committed.len(), committed.len()), "{l7}");
+
+    // 8. one line per request, every one with the same keys and a clock
     let all = lines.borrow().clone();
-    assert_eq!(all.len(), 8, "run() x7 (cold, retry, reuse, cold again, two sampled, one after the cancel) + the cancelled one: {all:?}");
+    assert_eq!(all.len(), 9, "run() x7 (cold, retry, reuse, cold again, two sampled, one after the cancel) + the cancelled one + the same-request: {all:?}");
     for l in &all {
         let keys: Vec<&str> = l.split(' ').map(|kv| kv.split_once('=').unwrap().0).collect();
         assert_eq!(keys, inkling::openai::reqlog::KEYS, "{l}");
         assert!(field(l, "ts").parse::<u64>().unwrap() > 1_700_000_000_000, "{l}");
     }
     let outcomes: Vec<String> = all.iter().map(|l| field(l, "outcome")).collect();
-    assert_eq!(outcomes, ["ok", "ok", "ok", "ok", "ok", "ok", "cancelled", "ok"], "the request the client left is the one marked cancelled");
+    assert_eq!(outcomes, ["ok", "ok", "ok", "ok", "ok", "ok", "cancelled", "ok", "ok"], "the request the client left is the one marked cancelled");
 }
