@@ -5,7 +5,16 @@
 //! queue or any lock the engine holds: `GET /health`, `GET /v1/models`, `GET /props`. The supervisor's health probe
 //! (2 s timeout) and the keepalive's (`curl --max-time 5`, reap after repeated failures) therefore keep answering
 //! while the engine thread is deep in a prefill. `POST /v1/chat/completions` is the one route that reaches the
-//! engine; this bead gives it a minimal non-streaming answer, and the queue and SSE arrive with gj36.2.11.
+//! engine, through a FIFO queue:
+//! - after a request parses, its connection thread admits a `Job` to the queue (503 with `Retry-After` when the
+//!   queue is full) and then waits on the job's event channel;
+//! - one engine thread, started by `spawn_with`, owns the engine and runs the jobs one at a time in arrival
+//!   order (`EngineApi` explains the contract); a job whose client has already gone is skipped;
+//! - a streaming request gets `200` and `text/event-stream` as soon as it is admitted, before the job reaches the
+//!   head of the queue (qwen-code's 120 s timeout covers only the wait for headers), then `: ping` comments while
+//!   nothing else is written, then the chunks of `sse.rs`; a plain request gets one JSON body when the job ends;
+//! - a client that goes away cancels its job: a failed write sets the job's cancel flag, and so does a closed
+//!   socket noticed by the periodic peek; the engine checks the flag before every token.
 //!
 //! Limits, all in `ServerConfig` (defaults in parentheses, reasons on each field):
 //! - a request body is decided from `Content-Length` before any of it is read (413 above `MAX_BODY_BYTES`), read
@@ -18,12 +27,15 @@
 //! - the number of connection threads is capped (`max_connections`); the accept thread answers 503 beyond it;
 //! - parsing a body to `JVal` expands it many times over, so at most `max_parses` run at once.
 
-use super::engine_api::EngineApi;
-use super::parse::json_string;
-use super::request::{parse_chat_request, ApiError, MAX_BODY_BYTES};
+use super::engine_api::{EngineApi, GenSummary, JobSink};
+use super::parse::{json_string, Delta};
+use super::request::{parse_chat_request, ApiError, ChatRequest, MAX_BODY_BYTES};
+use super::sse::{self, Accum, ChunkMeta, Usage};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -63,6 +75,20 @@ pub struct ServerConfig {
     pub body_timeout: Duration,
     /// Longest a single socket write may block (10 s), so a client that never reads cannot pin a thread.
     pub write_timeout: Duration,
+    /// Quiet time on a stream before a `: ping` comment is written (10 s). It keeps the connection and any proxy
+    /// timer alive while the job waits in the queue or prefills, and it makes a client that left show up as a failed
+    /// write even when the periodic peek (`disconnect_poll`) cannot see it. Well under qwen-code's 120 s.
+    pub ping_interval: Duration,
+    /// How often a connection thread that is waiting for its job checks whether the client's socket has closed
+    /// (250 ms). A peek, not a read: it costs a syscall per tick per waiting connection. A client that half-closes
+    /// its send side after the request (no real HTTP client does) is treated as gone.
+    pub disconnect_poll: Duration,
+    /// Most jobs admitted at once, the running one included (16). A job beyond it is answered 503 with
+    /// `Retry-After: 5` before any header is written. A queued stream holds its connection thread, so this must stay
+    /// well under `max_connections` (64) or queued streams would crowd out `/health`: at the default, a full queue
+    /// leaves 48 connections for probes and new requests. qwen-code keeps one request in flight per session, so 16 is
+    /// several sessions deep.
+    pub max_queue: usize,
 }
 
 impl Default for ServerConfig {
@@ -76,6 +102,9 @@ impl Default for ServerConfig {
             head_timeout: Duration::from_secs(10),
             body_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(10),
+            ping_interval: Duration::from_secs(10),
+            disconnect_poll: Duration::from_millis(250),
+            max_queue: 16,
         }
     }
 }
@@ -187,8 +216,141 @@ impl Gate {
 struct Ctx {
     cfg: ServerConfig,
     state: Arc<StaticState>,
-    engine: Arc<dyn EngineApi>,
+    queue: Arc<JobQueue>,
     parse_gate: Arc<Gate>,
+}
+
+// ------------------------------------------------------------------------------------------ job queue
+
+/// What the engine thread tells a job's connection thread.
+enum Event {
+    Delta(Delta),
+    Done(GenSummary),
+    Failed(ApiError),
+}
+
+struct Job {
+    req: ChatRequest,
+    /// Set by the connection thread when the client is gone; read by the engine through `JobSink::cancelled`.
+    cancel: Arc<AtomicBool>,
+    tx: Sender<Event>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Refused {
+    Full,
+    Closed,
+}
+
+struct QueueState {
+    waiting: VecDeque<Job>,
+    /// Jobs admitted and not yet finished: the waiting ones plus the one running.
+    active: usize,
+    closed: bool,
+}
+
+/// The FIFO of jobs between the connection threads and the engine thread. `active` is counted under the same lock
+/// as the deque, so the bound holds exactly even while the engine thread is between jobs.
+struct JobQueue {
+    state: Mutex<QueueState>,
+    wake: Condvar,
+    cap: usize,
+}
+
+impl JobQueue {
+    fn new(cap: usize) -> Arc<JobQueue> {
+        Arc::new(JobQueue { state: Mutex::new(QueueState { waiting: VecDeque::new(), active: 0, closed: false }), wake: Condvar::new(), cap: cap.max(1) })
+    }
+
+    fn admit(&self, job: Job) -> Result<(), Refused> {
+        let mut st = self.state.lock().unwrap();
+        if st.closed {
+            return Err(Refused::Closed);
+        }
+        if st.active >= self.cap {
+            return Err(Refused::Full);
+        }
+        st.active += 1;
+        st.waiting.push_back(job);
+        drop(st);
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// The oldest waiting job, blocking until there is one. `None` once the queue is closed.
+    fn next(&self) -> Option<Job> {
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if st.closed {
+                return None;
+            }
+            if let Some(job) = st.waiting.pop_front() {
+                return Some(job);
+            }
+            st = self.wake.wait(st).unwrap();
+        }
+    }
+
+    /// The job `next` returned is over (finished, failed or skipped): its slot comes back.
+    fn finished(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.active = st.active.saturating_sub(1);
+    }
+
+    /// Refuse new jobs and drop the waiting ones; their connection threads see the channel close and end their
+    /// replies. The running job is left to finish.
+    fn close(&self) {
+        let dropped = {
+            let mut st = self.state.lock().unwrap();
+            st.closed = true;
+            st.active = st.active.saturating_sub(st.waiting.len());
+            std::mem::take(&mut st.waiting)
+        };
+        self.wake.notify_all();
+        drop(dropped);
+    }
+
+    fn waiting(&self) -> usize {
+        self.state.lock().unwrap().waiting.len()
+    }
+}
+
+/// The engine's view of one job: deltas go down the job's channel; `cancelled` reads the flag.
+struct ChannelSink<'a> {
+    cancel: &'a AtomicBool,
+    tx: &'a Sender<Event>,
+}
+
+impl JobSink for ChannelSink<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    fn delta(&mut self, d: Delta) {
+        // A closed channel means the connection thread is gone, whatever the flag says.
+        if self.tx.send(Event::Delta(d)).is_err() {
+            self.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The engine thread: build the engine here (it may not be `Send`), then run jobs in arrival order until the queue
+/// closes. A job whose client left while it waited is skipped without touching the engine.
+fn engine_main(queue: Arc<JobQueue>, make_engine: impl FnOnce() -> Box<dyn EngineApi>) {
+    let mut engine = make_engine();
+    while let Some(job) = queue.next() {
+        let Job { req, cancel, tx } = job;
+        if !cancel.load(Ordering::SeqCst) {
+            let result = engine.generate(&req, &mut ChannelSink { cancel: &cancel, tx: &tx });
+            drop(req);
+            let _ = tx.send(match result {
+                Ok(summary) => Event::Done(summary),
+                Err(e) => Event::Failed(e),
+            });
+        }
+        drop(tx); // the connection thread sees the channel close, and never holds a finished job's resources
+        queue.finished();
+    }
 }
 
 /// A running server. Dropping it stops the accept thread; `shutdown` also waits for it. Connections already
@@ -198,6 +360,7 @@ pub struct Server {
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
     parse_gate: Arc<Gate>,
+    queue: Arc<JobQueue>,
 }
 
 impl Server {
@@ -211,11 +374,17 @@ impl Server {
         self.parse_gate.clone()
     }
 
+    /// Jobs waiting behind the running one.
+    pub fn queued(&self) -> usize {
+        self.queue.waiting()
+    }
+
     fn signal_stop(&self) {
         if !self.stop.swap(true, Ordering::SeqCst) {
             // The accept thread is blocked in accept(); a connection to ourselves wakes it to see the flag.
             let wake = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.addr.port());
             let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(1));
+            self.queue.close();
         }
     }
 
@@ -233,14 +402,29 @@ impl Drop for Server {
     }
 }
 
-/// Bind and start serving. Returns once the listener is bound, so `local_addr()` is connectable at once.
-pub fn spawn(cfg: ServerConfig, state: Arc<StaticState>, engine: Arc<dyn EngineApi>) -> std::io::Result<Server> {
+/// Bind and start serving with an engine that is `Send`. See `spawn_with` for one that is not.
+pub fn spawn<E: EngineApi + Send + 'static>(cfg: ServerConfig, state: Arc<StaticState>, engine: E) -> std::io::Result<Server> {
+    spawn_with(cfg, state, move || Box::new(engine))
+}
+
+/// Bind and start serving. `make_engine` runs on the engine thread, which then owns what it returned for good:
+/// `Engine`, `Tokenizer` and `Session` hold Metal objects, so they are built there and never cross threads. The
+/// closure is the place to load the model and then call `StaticState::set_loaded(true)`; until it does, `/health`
+/// answers 503 and the chat route says the model is not loaded. Returns once the listener is bound, so
+/// `local_addr()` is connectable at once.
+pub fn spawn_with<F>(cfg: ServerConfig, state: Arc<StaticState>, make_engine: F) -> std::io::Result<Server>
+where
+    F: FnOnce() -> Box<dyn EngineApi> + Send + 'static,
+{
     let listener = TcpListener::bind(cfg.bind)?;
     let addr = listener.local_addr()?;
     let stop = Arc::new(AtomicBool::new(false));
     let conns = Gate::new(cfg.max_connections.max(1));
     let parse_gate = Gate::new(cfg.max_parses.max(1));
-    let ctx = Arc::new(Ctx { cfg, state, engine, parse_gate: parse_gate.clone() });
+    let queue = JobQueue::new(cfg.max_queue);
+    let engine_queue = queue.clone();
+    std::thread::Builder::new().name("openai-engine".into()).spawn(move || engine_main(engine_queue, make_engine))?;
+    let ctx = Arc::new(Ctx { cfg, state, queue: queue.clone(), parse_gate: parse_gate.clone() });
     let stop_flag = stop.clone();
     let join = std::thread::Builder::new().name("openai-accept".into()).spawn(move || {
         for conn in listener.incoming() {
@@ -268,7 +452,7 @@ pub fn spawn(cfg: ServerConfig, state: Arc<StaticState>, engine: Arc<dyn EngineA
             let _ = spawned;
         }
     })?;
-    Ok(Server { addr, stop, join: Some(join), parse_gate })
+    Ok(Server { addr, stop, join: Some(join), parse_gate, queue })
 }
 
 // ------------------------------------------------------------------------------------------ responses
@@ -568,26 +752,156 @@ fn chat(stream: &mut TcpStream, head: &mut Head, ctx: &Ctx) {
         Ok(r) => r,
         Err(e) => return write_api_error(stream, &e),
     };
-    if req.stream {
-        return write_error(stream, 501, "server_error", "streaming is not implemented yet", &[]);
-    }
-    match ctx.engine.generate(&req) {
-        Ok(reply) => {
-            let body = format!(
-                r#"{{"object":"chat.completion","model":{},"choices":[{{"index":0,"message":{{"role":"assistant","content":{}}},"finish_reason":"stop"}}]}}"#,
-                json_string(&ctx.state.model),
-                json_string(&reply.text)
-            );
-            write_response(stream, 200, &[], &body)
+    let streaming = req.stream;
+    let include_usage = req.stream_options.include_usage;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    match ctx.queue.admit(Job { req, cancel: cancel.clone(), tx }) {
+        Ok(()) => {}
+        Err(Refused::Full) => {
+            return write_error(stream, 503, "server_error", "too many requests are queued; retry later", &[("Retry-After", "5")]);
         }
-        Err(e) => write_api_error(stream, &e),
+        Err(Refused::Closed) => return write_error(stream, 503, "server_error", "the server is shutting down", &[]),
+    }
+    // However this thread leaves, the job is told: a finished job ignores the flag, an unfinished one stops.
+    let _cancel = CancelOnDrop(cancel);
+    if streaming {
+        stream_reply(stream, ctx, &rx, include_usage)
+    } else {
+        plain_reply(stream, ctx, &rx)
+    }
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn gone_error() -> ApiError {
+    ApiError { status: 503, error_type: "server_error", message: "the engine stopped before this request finished".into() }
+}
+
+/// Write and flush. False when the client is gone (a reset, a closed pipe, or a write that timed out).
+fn put(stream: &mut TcpStream, text: &str) -> bool {
+    stream.write_all(text.as_bytes()).and_then(|_| stream.flush()).is_ok()
+}
+
+/// True when the peer has closed its end (FIN seen) or the connection is dead. Peeks one byte without blocking, so
+/// it consumes nothing; a pipelined byte that is still unread counts as alive.
+fn peer_closed(stream: &TcpStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut byte = 0u8;
+    // SAFETY: `byte` is a valid one-byte buffer for the whole call and the fd belongs to `stream`.
+    let n = unsafe { libc::recv(stream.as_raw_fd(), (&mut byte as *mut u8).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+    match n {
+        0 => true,
+        n if n > 0 => false,
+        _ => !matches!(std::io::Error::last_os_error().kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
+    }
+}
+
+/// How long to wait for the next event: the poll tick, but never past the next ping.
+fn wait_for_event(rx: &Receiver<Event>, wait: Duration) -> Result<Event, RecvTimeoutError> {
+    rx.recv_timeout(wait.max(Duration::from_millis(1)))
+}
+
+/// A streaming reply: headers now, then whatever the job produces. Every way out of this function (a failed write,
+/// a closed socket, the end of the job) returns to `chat`, whose guard sets the cancel flag.
+fn stream_reply(stream: &mut TcpStream, ctx: &Ctx, rx: &Receiver<Event>, include_usage: bool) {
+    if !put(stream, sse::STREAM_HEAD) {
+        return;
+    }
+    let meta = ChunkMeta::new(&ctx.state.model);
+    let mut role_sent = false;
+    let mut last_write = Instant::now();
+    loop {
+        let until_ping = ctx.cfg.ping_interval.saturating_sub(last_write.elapsed());
+        let ev = wait_for_event(rx, ctx.cfg.disconnect_poll.min(until_ping));
+        let mut out = String::new();
+        let mut finished = false;
+        match ev {
+            Ok(Event::Delta(d)) => {
+                if !role_sent {
+                    out.push_str(&sse::role_chunk(&meta));
+                    role_sent = true;
+                }
+                out.push_str(&sse::delta_chunk(&meta, &d));
+            }
+            Ok(Event::Done(sum)) => {
+                if !role_sent {
+                    out.push_str(&sse::role_chunk(&meta));
+                }
+                out.push_str(&sse::finish_chunk(&meta, sum.finish));
+                if include_usage {
+                    out.push_str(&sse::usage_chunk(&meta, Usage { prompt_tokens: sum.prompt_tokens, completion_tokens: sum.completion_tokens }));
+                }
+                out.push_str(sse::DONE);
+                finished = true;
+            }
+            Ok(Event::Failed(e)) => {
+                out.push_str(&sse::error_frame(&e));
+                out.push_str(sse::DONE);
+                finished = true;
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                out.push_str(&sse::error_frame(&gone_error()));
+                out.push_str(sse::DONE);
+                finished = true;
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if peer_closed(stream) {
+                    return;
+                }
+                if last_write.elapsed() >= ctx.cfg.ping_interval {
+                    out.push_str(sse::PING);
+                }
+            }
+        }
+        if !out.is_empty() {
+            if !put(stream, &out) {
+                return;
+            }
+            last_write = Instant::now();
+        }
+        if finished {
+            return;
+        }
+    }
+}
+
+/// A plain reply: wait for the job to end, then answer once. Nothing is written before that, so the only way to
+/// learn the client left is the peek.
+fn plain_reply(stream: &mut TcpStream, ctx: &Ctx, rx: &Receiver<Event>) {
+    let mut acc = Accum::default();
+    loop {
+        match wait_for_event(rx, ctx.cfg.disconnect_poll) {
+            Ok(Event::Delta(d)) => acc.push(d),
+            Ok(Event::Done(sum)) => {
+                let meta = ChunkMeta::new(&ctx.state.model);
+                let usage = Usage { prompt_tokens: sum.prompt_tokens, completion_tokens: sum.completion_tokens };
+                return write_response(stream, 200, &[], &sse::completion_json(&meta, &acc, sum.finish, usage));
+            }
+            Ok(Event::Failed(e)) => return write_api_error(stream, &e),
+            Err(RecvTimeoutError::Disconnected) => return write_api_error(stream, &gone_error()),
+            Err(RecvTimeoutError::Timeout) => {
+                if peer_closed(stream) {
+                    return;
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::openai::engine_api::FakeEngine;
+    use crate::multistream::{parse_json, JVal};
+    use crate::openai::engine_api::{EngineApi, FakeEngine, FakeScript, GenSummary, JobSink};
+    use crate::openai::parse::{Delta, FinishReason, ToolCall};
+    use crate::openai::request::{ApiError, ChatRequest};
     use crate::openai::request::MAX_BODY_BYTES;
     use std::io::{Read, Write};
     use std::net::TcpStream;
@@ -1031,9 +1345,13 @@ mod tests {
         let addr = srv.local_addr();
         let a = thread::spawn(move || exchange(addr, &post_chat_raw(VALID_BODY), Duration::from_secs(10)));
         wait_for("first generate", || engine.entered() == 1);
-        // The only permit is free again, so a second request parses and reaches the engine too.
+        // The only permit is free again while the engine is busy (one engine thread: a second generation cannot
+        // run, but a second request still parses and queues).
+        let permit = srv.parse_gate().try_acquire();
+        assert!(permit.is_some(), "the parse permit must not be held across generate");
+        drop(permit);
         let b = thread::spawn(move || exchange(addr, &post_chat_raw(VALID_BODY), Duration::from_secs(10)));
-        wait_for("second generate", || engine.entered() == 2);
+        wait_for("second request to queue", || srv.queued() == 1);
         engine.release();
         assert_eq!(a.join().unwrap().status, 200);
         assert_eq!(b.join().unwrap().status, 200);
@@ -1043,7 +1361,7 @@ mod tests {
     // ---- the chat route's own answers ----
 
     #[test]
-    fn chat_route_answers_for_unloaded_bad_json_and_streaming() {
+    fn chat_route_answers_for_unloaded_bad_json_and_both_reply_kinds() {
         let st = state(false);
         let srv = spawn(test_cfg(), st.clone(), quick_engine()).unwrap();
         let addr = srv.local_addr();
@@ -1053,14 +1371,520 @@ mod tests {
         let r = exchange(addr, &post_chat_raw("{not json"), Duration::from_secs(1));
         assert_eq!(r.status, 400);
         assert!(r.body.contains("invalid_request_error"), "{}", r.body);
-        let r = exchange(addr, &post_chat_raw(r#"{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}"#), Duration::from_secs(1));
-        assert_eq!(r.status, 501, "streaming arrives with gj36.2.11: {}", r.head);
+        let r = exchange(addr, &post_chat_raw(r#"{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}"#), Duration::from_secs(2));
+        assert_eq!(r.status, 200, "{}", r.head);
+        assert!(r.head.contains("Content-Type: text/event-stream"), "{}", r.head);
+        assert!(r.body.ends_with("data: [DONE]\n\n"), "{}", r.body);
         let r = exchange(addr, &post_chat_raw(VALID_BODY), Duration::from_secs(1));
         assert_eq!(r.status, 200);
-        assert_eq!(
-            r.body,
-            r#"{"object":"chat.completion","model":"inkling-test","choices":[{"index":0,"message":{"role":"assistant","content":"fake reply"},"finish_reason":"stop"}]}"#
+        assert!(r.head.contains("Content-Type: application/json"), "{}", r.head);
+        let v = parse_json(&r.body).unwrap();
+        assert_eq!(v.get("object").unwrap().as_str(), Some("chat.completion"));
+        assert_eq!(v.get("model").unwrap().as_str(), Some("inkling-test"));
+        srv.shutdown();
+    }
+
+    // ---- SSE, queue and cancel (bead gj36.2.11) ----
+
+    #[derive(Debug, PartialEq)]
+    enum Frame {
+        Ping,
+        Data(String),
+        Done,
+    }
+
+    /// A streaming client: sends the request, reads the head, then yields frames as they arrive.
+    struct Sse {
+        s: TcpStream,
+        buf: Vec<u8>,
+        status: u16,
+        head: String,
+        headers_after: Duration,
+    }
+
+    fn open_stream(addr: SocketAddr, body: &str, max_wait: Duration) -> Sse {
+        let start = Instant::now();
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(&post_chat_raw(body)).unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let end = loop {
+            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p;
+            }
+            let left = max_wait.checked_sub(start.elapsed()).unwrap_or(Duration::ZERO);
+            assert!(!left.is_zero(), "no response head within {max_wait:?}; got {:?}", String::from_utf8_lossy(&buf));
+            let _ = s.set_read_timeout(Some(left));
+            match s.read(&mut chunk) {
+                Ok(0) => panic!("closed before the head: {:?}", String::from_utf8_lossy(&buf)),
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) => panic!("no response head within {max_wait:?}: {e}; got {:?}", String::from_utf8_lossy(&buf)),
+            }
+        };
+        let headers_after = start.elapsed();
+        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+        let status = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|x| x.parse().ok()).unwrap();
+        let rest = buf[end + 4..].to_vec();
+        Sse { s, buf: rest, status, head, headers_after }
+    }
+
+    impl Sse {
+        /// The next frame, `None` at EOF. Panics when nothing arrives within `max_wait`.
+        fn next(&mut self, max_wait: Duration) -> Option<Frame> {
+            let start = Instant::now();
+            loop {
+                if let Some(p) = self.buf.windows(2).position(|w| w == b"\n\n") {
+                    let raw: Vec<u8> = self.buf.drain(..p + 2).collect();
+                    let text = String::from_utf8(raw).unwrap();
+                    let text = text.trim_end_matches('\n');
+                    return Some(if text == ": ping" {
+                        Frame::Ping
+                    } else if text == "data: [DONE]" {
+                        Frame::Done
+                    } else if let Some(j) = text.strip_prefix("data: ") {
+                        Frame::Data(j.to_string())
+                    } else {
+                        panic!("unknown frame {text:?}")
+                    });
+                }
+                let left = max_wait.checked_sub(start.elapsed()).unwrap_or(Duration::ZERO);
+                assert!(!left.is_zero(), "no frame within {max_wait:?}; buffered {:?}", String::from_utf8_lossy(&self.buf));
+                let _ = self.s.set_read_timeout(Some(left));
+                let mut chunk = [0u8; 4096];
+                match self.s.read(&mut chunk) {
+                    Ok(0) => return None,
+                    Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                        panic!("no frame within {max_wait:?}; buffered {:?}", String::from_utf8_lossy(&self.buf))
+                    }
+                    Err(_) => return None,
+                }
+            }
+        }
+
+        /// Every frame to EOF.
+        fn all(&mut self, max_wait: Duration) -> Vec<Frame> {
+            let mut v = Vec::new();
+            while let Some(f) = self.next(max_wait) {
+                v.push(f);
+            }
+            v
+        }
+    }
+
+    fn stream_body(label: &str, include_usage: bool) -> String {
+        let opts = if include_usage { r#","stream_options":{"include_usage":true}"# } else { "" };
+        format!(r#"{{"model":"m","stream":true{opts},"messages":[{{"role":"user","content":"{label}"}}]}}"#)
+    }
+
+    fn plain_body(label: &str) -> String {
+        format!(r#"{{"model":"m","messages":[{{"role":"user","content":"{label}"}}]}}"#)
+    }
+
+    fn data_json(f: &Frame) -> JVal {
+        match f {
+            Frame::Data(j) => parse_json(j).unwrap_or_else(|e| panic!("{e}: {j}")),
+            other => panic!("not a data frame: {other:?}"),
+        }
+    }
+
+    fn delta_of(v: &JVal) -> &JVal {
+        v.get("choices").unwrap().as_arr().unwrap()[0].get("delta").unwrap()
+    }
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn jobs_run_one_at_a_time_in_arrival_order() {
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO));
+        engine.push_script(FakeScript::tokens(2, Duration::ZERO).with_prefill(secs(1))); // A holds the engine
+        let srv = start(test_cfg(), true, engine.clone());
+        let addr = srv.local_addr();
+        let go = move |label: &'static str| thread::spawn(move || exchange(addr, &post_chat_raw(&plain_body(label)), secs(20)));
+        let a = go("A");
+        wait_for("A to run", || engine.entered() == 1);
+        let b = go("B");
+        wait_for("B to queue", || srv.queued() == 1);
+        let c = go("C");
+        wait_for("C to queue", || srv.queued() == 2);
+        for h in [a, b, c] {
+            assert_eq!(h.join().unwrap().status, 200);
+        }
+        assert_eq!(engine.started_order(), ["A", "B", "C"]);
+        assert_eq!(engine.ended_order(), ["A", "B", "C"]);
+        assert_eq!(engine.max_concurrent(), 1, "two generations ran at once");
+        srv.shutdown();
+    }
+
+    #[test]
+    fn a_queued_stream_gets_headers_within_1s_and_two_pings_while_a_25s_generation_runs() {
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO));
+        // 50 tokens, 500 ms apart: the first at once, the last at 24.5 s.
+        engine.push_script(FakeScript::tokens(50, ms(500)));
+        let srv = start(test_cfg(), true, engine.clone());
+        assert_eq!(ServerConfig::default().ping_interval, secs(10), "this test runs with the default interval");
+        let addr = srv.local_addr();
+        let mut a = open_stream(addr, &stream_body("A", false), secs(2));
+        wait_for("A to run", || engine.entered() == 1);
+
+        let mut b = open_stream(addr, &stream_body("B", false), secs(5));
+        assert_eq!(b.status, 200, "{}", b.head);
+        assert!(b.head.contains("Content-Type: text/event-stream"), "{}", b.head);
+        assert!(b.headers_after < secs(1), "headers after {:?}", b.headers_after);
+        assert_eq!(engine.entered(), 1, "B must still be queued");
+
+        let mut pings = 0;
+        let first_data = loop {
+            match b.next(secs(40)) {
+                Some(Frame::Ping) => pings += 1,
+                Some(f @ Frame::Data(_)) => break f,
+                other => panic!("unexpected {other:?} after {pings} pings"),
+            }
+        };
+        assert!(pings >= 2, "only {pings} pings before B's first data frame");
+        assert_eq!(data_json(&first_data).get("object").unwrap().as_str(), Some("chat.completion.chunk"));
+        assert_eq!(engine.started_order(), ["A", "B"]);
+        assert_eq!(a.all(secs(10)).last(), Some(&Frame::Done));
+        srv.shutdown();
+    }
+
+    #[test]
+    fn pings_flow_while_the_engine_prefills() {
+        let mut cfg = test_cfg();
+        cfg.ping_interval = ms(100);
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO));
+        engine.push_script(FakeScript::tokens(1, Duration::ZERO).with_prefill(ms(1500)));
+        let srv = start(cfg, true, engine.clone());
+        let mut c = open_stream(srv.local_addr(), &stream_body("A", false), secs(2));
+        assert!(c.headers_after < secs(1), "headers after {:?}", c.headers_after);
+        let mut pings = 0;
+        loop {
+            match c.next(secs(10)) {
+                Some(Frame::Ping) => pings += 1,
+                Some(Frame::Data(_)) => break,
+                other => panic!("unexpected {other:?} after {pings} pings"),
+            }
+        }
+        assert!(pings >= 3, "only {pings} pings during a 1.5 s prefill at 100 ms");
+        srv.shutdown();
+    }
+
+    #[test]
+    fn stream_chunks_are_chat_completion_chunks_ending_in_done() {
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO));
+        let tool = ToolCall { index: 0, id: "call_1_0".into(), name: "get_weather".into(), arguments: r#"{"city":"Paris"}"#.into() };
+        engine.push_script(
+            FakeScript::tokens(0, Duration::ZERO)
+                .with_deltas(vec![Delta::Reasoning("think".into()), Delta::Content("Hel".into()), Delta::Content("lo".into()), Delta::ToolCall(tool)])
+                .with_finish(FinishReason::ToolCalls),
         );
+        let srv = start(test_cfg(), true, engine.clone());
+        let mut c = open_stream(srv.local_addr(), &stream_body("A", false), secs(2));
+        assert_eq!(c.status, 200);
+        let frames = c.all(secs(5));
+        assert_eq!(frames.last(), Some(&Frame::Done), "{frames:?}");
+        let data: Vec<JVal> = frames[..frames.len() - 1].iter().filter(|f| **f != Frame::Ping).map(data_json).collect();
+        assert_eq!(data.len(), 6, "role, 4 deltas, finish: {frames:?}");
+        let id = data[0].get("id").unwrap().as_str().unwrap().to_string();
+        assert!(id.starts_with("chatcmpl-"));
+        for v in &data {
+            assert_eq!(v.get("object").unwrap().as_str(), Some("chat.completion.chunk"));
+            assert_eq!(v.get("id").unwrap().as_str(), Some(id.as_str()));
+            assert_eq!(v.get("model").unwrap().as_str(), Some("inkling-test"));
+            assert!(v.get("created").unwrap().as_u64().unwrap() > 1_600_000_000);
+            assert!(v.get("usage").is_none(), "usage only when asked for");
+            assert_eq!(v.get("choices").unwrap().as_arr().unwrap()[0].get("index").unwrap().as_u64(), Some(0));
+        }
+        assert_eq!(delta_of(&data[0]).get("role").unwrap().as_str(), Some("assistant"));
+        assert_eq!(delta_of(&data[1]).get("reasoning_content").unwrap().as_str(), Some("think"));
+        assert_eq!(delta_of(&data[2]).get("content").unwrap().as_str(), Some("Hel"));
+        assert_eq!(delta_of(&data[3]).get("content").unwrap().as_str(), Some("lo"));
+        let call = &delta_of(&data[4]).get("tool_calls").unwrap().as_arr().unwrap()[0];
+        assert_eq!(call.get("index").unwrap().as_u64(), Some(0));
+        assert_eq!(call.get("id").unwrap().as_str(), Some("call_1_0"));
+        assert_eq!(call.get("type").unwrap().as_str(), Some("function"));
+        assert_eq!(call.get("function").unwrap().get("name").unwrap().as_str(), Some("get_weather"));
+        assert_eq!(call.get("function").unwrap().get("arguments").unwrap().as_str(), Some(r#"{"city":"Paris"}"#));
+        let fin = data[5].get("choices").unwrap().as_arr().unwrap()[0].clone();
+        assert_eq!(fin.get("finish_reason").unwrap().as_str(), Some("tool_calls"));
+        for v in &data[..5] {
+            assert!(matches!(v.get("choices").unwrap().as_arr().unwrap()[0].get("finish_reason"), Some(JVal::Null)));
+        }
+        srv.shutdown();
+    }
+
+    #[test]
+    fn usage_chunk_comes_last_before_done_only_when_asked_for() {
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO));
+        engine.push_script(FakeScript::tokens(3, Duration::ZERO));
+        engine.push_script(FakeScript::tokens(3, Duration::ZERO));
+        let srv = start(test_cfg(), true, engine.clone());
+        let addr = srv.local_addr();
+
+        let frames = open_stream(addr, &stream_body("A", true), secs(2)).all(secs(5));
+        assert_eq!(frames.last(), Some(&Frame::Done));
+        let usage = data_json(&frames[frames.len() - 2]);
+        assert_eq!(usage.get("choices").unwrap().as_arr().unwrap().len(), 0, "{frames:?}");
+        let u = usage.get("usage").unwrap();
+        assert_eq!(u.get("prompt_tokens").unwrap().as_u64(), Some(7));
+        assert_eq!(u.get("completion_tokens").unwrap().as_u64(), Some(3));
+        assert_eq!(u.get("total_tokens").unwrap().as_u64(), Some(10));
+        let finish = data_json(&frames[frames.len() - 3]);
+        assert_eq!(finish.get("choices").unwrap().as_arr().unwrap()[0].get("finish_reason").unwrap().as_str(), Some("stop"));
+
+        let frames = open_stream(addr, &stream_body("B", false), secs(2)).all(secs(5));
+        assert_eq!(frames.last(), Some(&Frame::Done));
+        let last = data_json(&frames[frames.len() - 2]);
+        assert!(last.get("usage").is_none(), "{frames:?}");
+        assert_eq!(last.get("choices").unwrap().as_arr().unwrap()[0].get("finish_reason").unwrap().as_str(), Some("stop"));
+        srv.shutdown();
+    }
+
+    #[test]
+    fn a_stream_that_is_cut_by_the_token_limit_says_length() {
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO));
+        engine.push_script(FakeScript::tokens(2, Duration::ZERO).with_finish(FinishReason::Length));
+        let srv = start(test_cfg(), true, engine);
+        let frames = open_stream(srv.local_addr(), &stream_body("A", false), secs(2)).all(secs(5));
+        let finish = data_json(&frames[frames.len() - 2]);
+        assert_eq!(finish.get("choices").unwrap().as_arr().unwrap()[0].get("finish_reason").unwrap().as_str(), Some("length"));
+        srv.shutdown();
+    }
+
+    #[test]
+    fn closing_the_client_stops_the_engine_within_a_few_tokens_and_the_next_job_runs() {
+        let mut cfg = test_cfg();
+        cfg.disconnect_poll = secs(3600); // only the write error may notice this one
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO));
+        engine.push_script(FakeScript::tokens(400, ms(20))); // 8 s if nobody stops it
+        let srv = start(cfg, true, engine.clone());
+        let addr = srv.local_addr();
+        let mut c = open_stream(addr, &stream_body("A", false), secs(2));
+        for _ in 0..4 {
+            assert!(matches!(c.next(secs(5)), Some(Frame::Data(_))));
+        }
+        let at_close = engine.emitted();
+        drop(c);
+        wait_for("the engine to stop", || engine.completed() == 1);
+        let after = engine.emitted();
+        assert_eq!(engine.cancelled_jobs(), 1);
+        assert!(after < 400, "the engine ran to the end ({after} tokens)");
+        assert!(after - at_close <= 50, "{} tokens after the client closed", after - at_close);
+
+        let r = exchange(addr, &post_chat_raw(&plain_body("B")), secs(3));
+        assert_eq!(r.status, 200, "the next job must run: {}", r.head);
+        assert_eq!(engine.started_order(), ["A", "B"]);
+        srv.shutdown();
+    }
+
+    #[test]
+    fn a_client_that_leaves_during_prefill_cancels_the_job_without_any_write() {
+        let mut cfg = test_cfg();
+        cfg.disconnect_poll = ms(50);
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO));
+        engine.push_script(FakeScript::tokens(5, Duration::ZERO).with_prefill(secs(60)));
+        let srv = start(cfg, true, engine.clone());
+        let c = open_stream(srv.local_addr(), &stream_body("A", false), secs(2));
+        wait_for("prefill to start", || engine.entered() == 1);
+        drop(c);
+        wait_for("the job to be cancelled", || engine.completed() == 1);
+        assert_eq!(engine.cancelled_jobs(), 1);
+        assert_eq!(engine.emitted(), 0);
+        srv.shutdown();
+    }
+
+    #[test]
+    fn a_non_streaming_client_that_leaves_cancels_the_job() {
+        let mut cfg = test_cfg();
+        cfg.disconnect_poll = ms(50);
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO));
+        engine.push_script(FakeScript::tokens(5, Duration::ZERO).with_prefill(secs(60)));
+        let srv = start(cfg, true, engine.clone());
+        let mut s = TcpStream::connect(srv.local_addr()).unwrap();
+        s.write_all(&post_chat_raw(&plain_body("A"))).unwrap();
+        wait_for("prefill to start", || engine.entered() == 1);
+        drop(s);
+        wait_for("the job to be cancelled", || engine.completed() == 1);
+        assert_eq!(engine.cancelled_jobs(), 1);
+        srv.shutdown();
+    }
+
+    #[test]
+    fn a_queued_job_whose_client_left_never_reaches_the_engine() {
+        let mut cfg = test_cfg();
+        cfg.disconnect_poll = ms(50);
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO));
+        engine.push_script(FakeScript::tokens(1, Duration::ZERO).with_prefill(secs(1))); // A
+        let srv = start(cfg, true, engine.clone());
+        let addr = srv.local_addr();
+        let mut a = open_stream(addr, &stream_body("A", false), secs(2));
+        wait_for("A to run", || engine.entered() == 1);
+        let b = open_stream(addr, &stream_body("B", false), secs(2));
+        wait_for("B to queue", || srv.queued() == 1);
+        let mut c = open_stream(addr, &stream_body("C", false), secs(2));
+        wait_for("C to queue", || srv.queued() == 2);
+        drop(b);
+        assert_eq!(a.all(secs(10)).last(), Some(&Frame::Done));
+        assert_eq!(c.all(secs(10)).last(), Some(&Frame::Done));
+        assert_eq!(engine.started_order(), ["A", "C"], "B left the queue and must not have run");
+        srv.shutdown();
+    }
+
+    #[test]
+    fn a_full_queue_is_503_with_retry_after_and_the_slot_comes_back() {
+        let mut cfg = test_cfg();
+        cfg.max_queue = 2; // the running job and one waiting
+        let engine = Arc::new(FakeEngine::new(secs(60)));
+        let srv = start(cfg, true, engine.clone());
+        let addr = srv.local_addr();
+        let a = thread::spawn(move || exchange(addr, &post_chat_raw(&plain_body("A")), secs(20)));
+        wait_for("A to run", || engine.entered() == 1);
+        let mut b = open_stream(addr, &stream_body("B", false), secs(2));
+        assert_eq!(b.status, 200);
+        wait_for("B to queue", || srv.queued() == 1);
+
+        let t = Instant::now();
+        let r = exchange(addr, &post_chat_raw(&stream_body("C", false)), secs(2));
+        assert_eq!(r.status, 503, "{}", r.head);
+        assert!(r.head.contains("Retry-After"), "{}", r.head);
+        assert!(r.body.contains("server_error"), "{}", r.body);
+        assert!(t.elapsed() < secs(1));
+        let r = exchange(addr, &post_chat_raw(&plain_body("C")), secs(2));
+        assert_eq!(r.status, 503, "a plain request is bounded too: {}", r.head);
+        assert_eq!(get(addr, "/health").status, 200, "the static routes do not queue");
+
+        engine.release();
+        assert_eq!(a.join().unwrap().status, 200);
+        assert_eq!(b.all(secs(10)).last(), Some(&Frame::Done));
+        let r = exchange(addr, &post_chat_raw(&plain_body("D")), secs(5));
+        assert_eq!(r.status, 200, "the slot must come back: {}", r.head);
+        srv.shutdown();
+    }
+
+    #[test]
+    fn default_limits_leave_room_for_the_static_routes() {
+        let d = ServerConfig::default();
+        assert_eq!(d.ping_interval, secs(10));
+        assert_eq!(d.max_queue, 16);
+        assert!(d.max_queue * 2 <= d.max_connections, "queued streams hold a connection each");
+    }
+
+    #[test]
+    fn a_plain_reply_is_one_chat_completion_with_reasoning_and_usage() {
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO));
+        engine.push_script(
+            FakeScript::tokens(0, Duration::ZERO).with_deltas(vec![Delta::Reasoning("why".into()), Delta::Content("Hel".into()), Delta::Content("lo".into())]),
+        );
+        let srv = start(test_cfg(), true, engine);
+        let r = exchange(srv.local_addr(), &post_chat_raw(&plain_body("A")), secs(3));
+        assert_eq!(r.status, 200);
+        assert!(r.head.contains("Content-Type: application/json"), "{}", r.head);
+        assert!(r.head.contains("Content-Length"), "{}", r.head);
+        let v = parse_json(&r.body).unwrap();
+        assert_eq!(v.get("object").unwrap().as_str(), Some("chat.completion"));
+        assert!(v.get("id").unwrap().as_str().unwrap().starts_with("chatcmpl-"));
+        let ch = &v.get("choices").unwrap().as_arr().unwrap()[0];
+        assert_eq!(ch.get("finish_reason").unwrap().as_str(), Some("stop"));
+        let m = ch.get("message").unwrap();
+        assert_eq!(m.get("role").unwrap().as_str(), Some("assistant"));
+        assert_eq!(m.get("content").unwrap().as_str(), Some("Hello"));
+        assert_eq!(m.get("reasoning_content").unwrap().as_str(), Some("why"));
+        let u = v.get("usage").unwrap();
+        assert_eq!(u.get("prompt_tokens").unwrap().as_u64(), Some(7));
+        assert_eq!(u.get("completion_tokens").unwrap().as_u64(), Some(3));
+        assert_eq!(u.get("total_tokens").unwrap().as_u64(), Some(10));
+        srv.shutdown();
+    }
+
+    #[test]
+    fn an_engine_error_is_an_http_status_when_plain_and_an_error_frame_when_streaming() {
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO));
+        let boom = ApiError { status: 500, error_type: "server_error", message: "engine exploded".into() };
+        engine.push_script(FakeScript::tokens(3, Duration::ZERO).failing_after(0, boom.clone()));
+        engine.push_script(FakeScript::tokens(3, Duration::ZERO).failing_after(1, boom));
+        let srv = start(test_cfg(), true, engine);
+        let addr = srv.local_addr();
+        let r = exchange(addr, &post_chat_raw(&plain_body("A")), secs(3));
+        assert_eq!(r.status, 500, "{}", r.head);
+        assert!(r.body.contains("engine exploded") && r.body.contains("server_error"), "{}", r.body);
+
+        let mut c = open_stream(addr, &stream_body("B", false), secs(2));
+        assert_eq!(c.status, 200);
+        let frames = c.all(secs(5));
+        assert_eq!(frames.last(), Some(&Frame::Done), "{frames:?}");
+        let err = data_json(&frames[frames.len() - 2]);
+        assert_eq!(err.get("error").unwrap().get("message").unwrap().as_str(), Some("engine exploded"), "{frames:?}");
+        assert!(frames.iter().any(|f| matches!(f, Frame::Data(j) if j.contains("t0 "))), "the token before the failure is delivered");
+        srv.shutdown();
+    }
+
+    #[test]
+    fn shutdown_closes_the_queue_so_a_waiting_stream_ends_and_the_running_job_finishes() {
+        let engine = Arc::new(FakeEngine::new(secs(60)));
+        let srv = start(test_cfg(), true, engine.clone());
+        let addr = srv.local_addr();
+        let mut a = open_stream(addr, &stream_body("A", false), secs(2));
+        wait_for("A to run", || engine.entered() == 1);
+        let mut b = open_stream(addr, &stream_body("B", false), secs(2));
+        wait_for("B to queue", || srv.queued() == 1);
+        srv.shutdown();
+        let frames = b.all(secs(5));
+        assert_eq!(frames.last(), Some(&Frame::Done), "{frames:?}");
+        assert!(frames.iter().any(|f| matches!(f, Frame::Data(j) if j.contains("\"error\""))), "{frames:?}");
+        engine.release();
+        let frames = a.all(secs(5));
+        assert_eq!(frames.last(), Some(&Frame::Done));
+        assert!(frames.iter().any(|f| matches!(f, Frame::Data(j) if j.contains("fake reply"))), "{frames:?}");
+        assert_eq!(engine.started_order(), ["A"], "B must never run after shutdown");
+    }
+
+    /// An engine that is not `Send`: it holds an `Rc`. It can only exist if it is built on the engine thread.
+    struct LocalEngine {
+        calls: std::rc::Rc<std::cell::Cell<usize>>,
+        seen: Arc<Mutex<Vec<(thread::ThreadId, Option<String>)>>>,
+    }
+
+    impl EngineApi for LocalEngine {
+        fn generate(&mut self, _req: &ChatRequest, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
+            self.calls.set(self.calls.get() + 1);
+            let t = thread::current();
+            self.seen.lock().unwrap().push((t.id(), t.name().map(str::to_string)));
+            sink.delta(Delta::Content(format!("call {}", self.calls.get())));
+            Ok(GenSummary { finish: FinishReason::Stop, prompt_tokens: 1, completion_tokens: 1 })
+        }
+    }
+
+    #[test]
+    fn the_engine_is_built_and_run_on_its_own_thread_and_need_not_be_send() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let st = state(false);
+        let st2 = st.clone();
+        let seen2 = seen.clone();
+        let srv = spawn_with(test_cfg(), st.clone(), move || {
+            let e = LocalEngine { calls: std::rc::Rc::new(std::cell::Cell::new(0)), seen: seen2 };
+            st2.set_loaded(true); // the factory marks the model loaded once it is built
+            Box::new(e)
+        })
+        .unwrap();
+        let addr = srv.local_addr();
+        wait_for("the factory to run", || get(addr, "/health").status == 200);
+        for want in ["call 1", "call 2"] {
+            let r = exchange(addr, &post_chat_raw(&plain_body("A")), secs(3));
+            assert_eq!(r.status, 200, "{}", r.head);
+            assert!(r.body.contains(want), "{}", r.body);
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, seen[1].0, "every job runs on one thread");
+        assert_ne!(seen[0].0, thread::current().id());
+        assert_eq!(seen[0].1.as_deref(), Some("openai-engine"));
+        drop(seen);
         srv.shutdown();
     }
 

@@ -4,3 +4,4 @@ pub mod parse;
 pub mod render;
 pub mod request;
 pub mod server;
+pub mod sse;
