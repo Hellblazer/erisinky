@@ -18,9 +18,10 @@
 //! reference mapper does: `{type, function: {name, description, parameters}}`, or the bare form with those
 //! keys at the top level.
 
-use super::render::{self, Content, Effort, Message, Part, Role, ToolCall, ToolSpec};
+use super::render::{self, Content, Effort, Message, Part, Role, Segment, ToolCall, ToolSpec};
 use super::request::{self, ApiError, ChatRequest};
 use crate::multistream::JVal;
+use crate::tokenizer::Tokenizer;
 
 /// What `render::render_chat` takes: the messages, the tool declarations and the effort.
 pub type RenderInput = (Vec<Message>, Vec<ToolSpec>, Option<Effort>);
@@ -37,10 +38,22 @@ pub fn render_input(req: &ChatRequest) -> Result<RenderInput, ApiError> {
     Ok((messages, tools, effort))
 }
 
-/// The prompt text for a request: `render_input` then `render_chat`, a refusal from T mapped to a 400.
-pub fn render_prompt(req: &ChatRequest) -> Result<String, ApiError> {
+/// The prompt of a request as segments: text T emits (control literals are control tokens) and text from the
+/// messages (never parsed for control literals). A refusal from T is a 400.
+pub fn render_prompt_segments(req: &ChatRequest) -> Result<Vec<Segment>, ApiError> {
     let (messages, tools, effort) = render_input(req)?;
-    render::render_chat(&messages, &tools, effort.as_ref()).map_err(|e| ApiError::invalid_request(e.0))
+    render::render_segments(&messages, &tools, effort.as_ref()).map_err(|e| ApiError::invalid_request(e.0))
+}
+
+/// The prompt text for a request as one string, for text comparison; `render_prompt_segments` joined.
+pub fn render_prompt(req: &ChatRequest) -> Result<String, ApiError> {
+    render_prompt_segments(req).map(|s| render::segments_text(&s))
+}
+
+/// The token ids the server feeds the engine for a request: template segments with control tokens parsed,
+/// message bodies as plain text (`render::tokenize_segments`).
+pub fn prompt_tokens(tk: &Tokenizer, req: &ChatRequest) -> Result<Vec<u32>, ApiError> {
+    render_prompt_segments(req).map(|s| render::tokenize_segments(tk, &s))
 }
 
 fn role(r: request::Role) -> Role {

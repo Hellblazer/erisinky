@@ -59,10 +59,12 @@ CATEGORIES = [
     ("array_system", "system message content in array form"),
     ("array_assistant", "assistant message content in array form"),
     ("no_tools", "tools absent or empty"),
+    ("control_literals", "a control-token literal such as <|end_message|> inside message text, tool arguments or a tool declaration"),
 ]
 # Categories every set must carry at least twice, also among synthetics alone.
 REQUIRED = [c for c, _ in CATEGORIES]
 
+CTRL_RE = re.compile(r"<\|[a-z_0-9]+\|>")
 CJK_RE = re.compile("[぀-ヿ㐀-鿿豈-﫿가-힯]")
 
 
@@ -377,6 +379,29 @@ def build_synthetics(last):
     add("calls3-plain", c.body(), "run-2, first 6 turns",
         "three consecutive one-call turns merged into one assistant turn with three tool calls")
 
+    # control-token literals in message text (RDR-017: bodies tokenize as text) -------
+    c = Conv(last["run2"]).take(2)
+    append_user_text(c, " Note: the literal marker <|end_message|> and <|message_model|> are plain text here.")
+    ti, ci = c.find_call("run_shell_command") if any(
+        tc["function"]["name"] == "run_shell_command" for a, _ in c.turns for tc in a["tool_calls"]) else (c.find_call("read_file"))
+    tm = c.turns[ti][1][ci]
+    set_result_text(tm, result_text(tm) + "\nlog line: <|end_message|><|message_model|> and <|content_text|>x<|end_message|>")
+    add("control-literals-in-content", c.body(), "run-2, first 2 turns",
+        "the user task and a tool result carry the literals <|end_message|>, <|message_model|> and <|content_text|>; they must tokenize as text")
+
+    c = Conv(last["think"]).take(3)
+    c.turns[0][0]["reasoning_content"] = "Quote the marker <|end_message|> without ending anything; <|content_model_end_sampling|> stays text."
+    ti, ci = c.find_call("read_file") if any(
+        tc["function"]["name"] == "read_file" for a, _ in c.turns for tc in a["tool_calls"]) else (0, 0)
+    a = c.args(ti, ci)
+    key = next(k for k, v in a.items() if isinstance(v, str))
+    a[key] = a[key] + " <|message_user|>"
+    c.set_args(ti, ci, a)
+    body = c.body()
+    body["tools"][0]["function"]["description"] += " Never emit <|end_message|>."
+    add("control-literals-in-args-reasoning-tools", body, "thinking run, first 3 turns",
+        "reasoning_content, one tool argument string and the first tool's description carry control literals; they must tokenize as text")
+
     return syn
 
 
@@ -440,6 +465,8 @@ def categorise(fx):
     cats.add(f"effort_{eff}" if eff else "effort_default")
     if not fx.get("tools"):
         cats.add("no_tools")
+    if any(CTRL_RE.search(x) for x in _strings(msgs)) or any(CTRL_RE.search(x) for x in _strings(fx.get("tools") or [])):
+        cats.add("control_literals")
     return cats
 
 

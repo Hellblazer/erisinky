@@ -4,7 +4,7 @@ Conversation data for gate G1a of RDR-017: for each file, the token ids from the
 
 Regenerate with `python3 tools/make_g1a_fixtures.py` (standard library only, deterministic). The script rewrites every file here, computes the category table below from the file contents, and exits non-zero if a category has fewer than two fixtures, a file is not valid JSON, or a forbidden string (host, user and credential markers, listed in the script) appears.
 
-## Files (76: 48 real, 28 synthetic)
+## Files (78: 48 real, 30 synthetic)
 
 `p0-*` files are the request bodies of `tests/fixtures/qwen-code-0.15.6/` (`run-1`, `run-2`, `run-3`, `thinking/run-1`), one file per request, with `messages`, `tools` and the reasoning fields kept verbatim and everything else (`model`, `stream`, `stream_options`, `max_tokens`) dropped. They carry the capture's 63-entry `tools` array. The captures hold no top-level `reasoning_effort`, so every real file counts as the default effort.
 
@@ -88,6 +88,8 @@ Regenerate with `python3 tools/make_g1a_fixtures.py` (standard library only, det
 | `syn-26-calls3-with-reasoning.json` | synthetic | thinking run, first 5 turns | turns 1 to 3 merged into one assistant turn with three tool calls (reasoning_content from turn 1 kept) | array_content, calls3, effort_default, reasoning |
 | `syn-27-calls2-plain.json` | synthetic | run-3, first 3 turns | turns 2 and 3 (first run of two one-call turns) merged into one assistant turn with two tool calls | array_content, calls2, effort_default |
 | `syn-28-calls3-plain.json` | synthetic | run-2, first 6 turns | three consecutive one-call turns merged into one assistant turn with three tool calls | array_content, calls2, calls3, effort_default |
+| `syn-29-control-literals-in-content.json` | synthetic | run-2, first 2 turns | the user task and a tool result carry the literals <|end_message|>, <|message_model|> and <|content_text|>; they must tokenize as text | array_content, calls2, control_literals, effort_default |
+| `syn-30-control-literals-in-args-reasoning-tools.json` | synthetic | thinking run, first 3 turns | reasoning_content, one tool argument string and the first tool's description carry control literals; they must tokenize as text | array_content, control_literals, effort_default, reasoning |
 
 ## Category counts
 
@@ -95,8 +97,8 @@ Computed from the files by the generator. `synthetic` counts the `syn-*` files a
 
 | Category | Meaning | All | Synthetic |
 |---|---|---|---|
-| `reasoning` | reasoning_content on an assistant turn | 37 | 12 |
-| `calls2` | two tool calls in one assistant turn | 28 | 16 |
+| `reasoning` | reasoning_content on an assistant turn | 38 | 13 |
+| `calls2` | two tool calls in one assistant turn | 29 | 17 |
 | `calls3` | three tool calls in one assistant turn | 11 | 4 |
 | `tool_error` | a tool result that is an error message | 2 | 2 |
 | `cjk_args` | CJK characters in tool-call arguments | 2 | 2 |
@@ -109,17 +111,18 @@ Computed from the files by the generator. `synthetic` counts the `syn-*` files a
 | `effort_medium` | reasoning_effort = medium | 2 | 2 |
 | `effort_high` | reasoning_effort = high | 2 | 2 |
 | `effort_xhigh` | reasoning_effort = xhigh | 2 | 2 |
-| `effort_default` | reasoning_effort absent | 66 | 18 |
-| `array_content` | a message whose content is an array of parts | 76 | 28 |
+| `effort_default` | reasoning_effort absent | 68 | 20 |
+| `array_content` | a message whose content is an array of parts | 78 | 30 |
 | `array_system` | system message content in array form | 2 | 2 |
 | `array_assistant` | assistant message content in array form | 2 | 2 |
 | `no_tools` | tools absent or empty | 2 | 2 |
+| `control_literals` | a control-token literal such as <|end_message|> inside message text, tool arguments or a tool declaration | 2 | 2 |
 
 Notes: `cjk_*`/`emoji_*` are computed on decoded strings, so a `\uXXXX` escape counts like the literal. `emoji_*` means a code point above U+FFFF (a surrogate pair in UTF-16). `syn-06-emoji-args-escaped` is written with `ensure_ascii`, so the file itself holds `\ud83d\ude80` escapes, and its arguments string carries them a second time. `tool_error` matches a tool result that starts with `Error` or has an `Error:` line other than the shell tool's `Error: (none)`. `cjk_content`/`emoji_content` skip the system message, which quotes a CJK example. `repeated_id` means two calls in one conversation share a `tool_call_id`.
 
 ## Reference render and token compare
 
-The G1a harness (bead gj36.2.6) is three files: `tools/g1a_reference_render.py` (T through transformers), `examples/g1a_tokens.rs` (the Rust render, both texts tokenized, ids compared) and `tools/g1a_compare.sh` (runs both, exits non-zero on any FAIL). The 76-fixture gate run is a separate bead (gj36.2.9); the gate also re-runs on any GGUF change.
+The G1a harness (bead gj36.2.6) is three files: `tools/g1a_reference_render.py` (T through transformers), `examples/g1a_tokens.rs` (the Rust render, both texts tokenized, ids compared) and `tools/g1a_compare.sh` (runs both, exits non-zero on any FAIL). The gate run over the full set is a separate bead (gj36.2.9); the gate also re-runs on any GGUF change.
 
 ```
 G1A_PYTHON=/Volumes/SanHell/tmp/g1a-venv/bin/python \
@@ -148,7 +151,9 @@ Inputs differ from the raw fixture in two ways, both mirrored by the Rust reques
 1. `tool_calls[].function.arguments` is a JSON string in an OpenAI body and T raises on a string, so every non-empty one is `json.loads`-ed into a dict before rendering.
 2. A message key whose value is JSON `null` is dropped (what `apply_chat_template` does, and what the request parser does: null is absent).
 
-**Rust side.** `examples/g1a_tokens.rs` renders through the path the server uses: `parse_chat_request` then `convert::render_prompt` (`render_input` + `render_chat`), not the test-only mapper in `tests/common`. A request needs `model`; the fixtures have none, so `"model":"inkling"` is spliced in as the first member (as `tests/openai_request_path.rs` does). Texts are encoded with `Tokenizer::encode(text, true)`. Output is one line per fixture, `<fixture> PASS` or `<fixture> FAIL first_diff=<idx>` with both id windows, and a `SUMMARY` line.
+**Rust side.** `examples/g1a_tokens.rs` renders through the path the server uses: `parse_chat_request` then `convert::render_prompt` (`render_input` + `render_chat`), not the test-only mapper in `tests/common`. A request needs `model`; the fixtures have none, so `"model":"inkling"` is spliced in as the first member (as `tests/openai_request_path.rs` does). Output is one line per fixture, `<fixture> PASS` or `<fixture> FAIL first_diff=<idx>` with both id windows, and a `SUMMARY pass=<n> fail=<n> hostile=<n>` line.
+
+**Tokenization (RDR-017 decision 2026-11-28: message bodies are plain text).** `render::render_segments` returns the prompt as `Template` segments (text T emits; control literals parsed) and `Body` segments (content, reasoning, tool-result text, tool and message names, the JSON of arguments and of tool declarations; never parsed). The server's ids are `render::tokenize_segments`. This differs from llama.cpp, which parses control tokens in the whole prompt: a client that sends `<|end_message|>` as content gets text, not a control token. Transformers renders one string and cannot say which parts came from the messages, so the reference ids are the reference text cut at the Rust segment boundaries, which `g1a_tokens` allows only when the two texts are byte-equal. Because that makes the id comparison hold by construction, a fixture also has to meet two conditions to PASS: with no control literal in any message text, the segmented ids equal the reference text encoded whole with control tokens parsed (what this harness compared before the decision); with one (a "hostile" fixture, `control_literals` above) the segmented ids hold fewer control tokens than the whole-string encoding. The full run requires `hostile` of at least 1. The tokenizer behaviour on hostile text is tested against the real vocab in `tests/openai_tokenize.rs` (`INKLING_GGUF=<gguf> cargo test --release --test openai_tokenize -- --ignored`).
 
 **Venv.** Throwaway, never committed:
 

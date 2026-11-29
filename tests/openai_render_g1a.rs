@@ -13,7 +13,7 @@ mod common;
 
 use common::{g1a_fixtures, reference_effort as effort, reference_message as message, reference_tool as tool};
 use inkling::multistream::JVal;
-use inkling::openai::render::{render_chat, Message, Role, ToolSpec};
+use inkling::openai::render::{render_chat, render_segments, segments_text, Message, Role, Segment, ToolSpec};
 use std::fs;
 use std::path::PathBuf;
 
@@ -37,7 +37,10 @@ fn every_g1a_fixture_renders_with_the_shape_of_t() {
         let msgs: Vec<Message> = d.get("messages").and_then(JVal::as_arr).unwrap().iter().map(message).collect();
         let tools: Vec<ToolSpec> = d.get("tools").and_then(JVal::as_arr).unwrap_or(&[]).iter().map(tool).collect();
         let eff = effort(d);
-        let text = render_chat(&msgs, &tools, eff.as_ref()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let segs = render_segments(&msgs, &tools, eff.as_ref()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let text = segments_text(&segs);
+        // what T itself emitted: message text (which may quote a control literal) is left out of the counts
+        let skel: String = segs.iter().filter_map(|s| if let Segment::Template(t) = s { Some(t.as_str()) } else { None }).collect();
         if let Some(dir) = &dump {
             fs::create_dir_all(dir).unwrap();
             fs::write(dir.join(format!("{name}.txt")), &text).unwrap();
@@ -49,10 +52,10 @@ fn every_g1a_fixture_renders_with_the_shape_of_t() {
         } else {
             with_tools += 1;
             assert!(text.starts_with("<|message_system|>tool_declare<|content_xml|>["), "{name}");
-            assert_eq!(count(&text, "<|content_xml|>"), 1, "{name}");
+            assert_eq!(count(&skel, "<|content_xml|>"), 1, "{name}");
         }
         // exactly one effort message, before the first non-system message
-        assert_eq!(count(&text, "Thinking effort level: "), 1, "{name}");
+        assert_eq!(count(&skel, "Thinking effort level: "), 1, "{name}");
         let first_non_system = msgs.iter().position(|m| m.role != Role::System).unwrap();
         let eff_at = text.find("Thinking effort level: ").unwrap();
         let before = &text[..eff_at];
@@ -63,7 +66,7 @@ fn every_g1a_fixture_renders_with_the_shape_of_t() {
         );
         // one end_sampling per assistant message, and the last message decides the tail
         let n_assistant = msgs.iter().filter(|m| m.role == Role::Assistant).count();
-        assert_eq!(count(&text, "<|content_model_end_sampling|>"), n_assistant, "{name}");
+        assert_eq!(count(&skel, "<|content_model_end_sampling|>"), n_assistant, "{name}");
         assert_eq!(
             text.ends_with("<|content_model_end_sampling|>"),
             msgs.last().unwrap().role == Role::Assistant,
@@ -71,9 +74,9 @@ fn every_g1a_fixture_renders_with_the_shape_of_t() {
         );
         // one invocation block per call, one tool message per tool result
         let n_calls: usize = msgs.iter().map(|m| m.tool_calls.len()).sum();
-        assert_eq!(count(&text, "<|content_invoke_tool_json|>"), n_calls, "{name}");
+        assert_eq!(count(&skel, "<|content_invoke_tool_json|>"), n_calls, "{name}");
         let n_tool = msgs.iter().filter(|m| m.role == Role::Tool).count();
-        assert_eq!(count(&text, "<|message_tool|>"), n_tool, "{name}");
+        assert_eq!(count(&skel, "<|message_tool|>"), n_tool, "{name}");
         // no generation prompt: the text never ends with a bare model header
         assert!(!text.ends_with("<|message_model|>"), "{name}");
     }

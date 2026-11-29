@@ -1,27 +1,39 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! G1a token compare: the Rust renderer's prompt vs the reference render of T, both tokenized by
-//! `Tokenizer::encode`.
+//! G1a token compare: the Rust renderer's prompt vs the reference render of T, as token ids.
 //!
 //! ```text
 //! g1a_tokens -m MODEL.gguf --fixtures tests/fixtures/g1a --ref DIR [FIXTURE...]
 //! ```
 //!
 //! `DIR/<fixture>.txt` is the reference text from `tools/g1a_reference_render.py`. The Rust side renders
-//! through the path the server uses: `parse_chat_request` -> `convert::render_prompt` (`render_input` +
-//! `render_chat`), not the test-only mapper. The G1a fixtures keep only `messages`, `tools` and
-//! `reasoning_effort` (no `model`), so `"model":"inkling"` is spliced in as the first member, as
+//! through the path the server uses: `parse_chat_request` -> `convert::render_prompt_segments`
+//! (`render_input` + `render_segments`), not the test-only mapper. The G1a fixtures keep only `messages`,
+//! `tools` and `reasoning_effort` (no `model`), so `"model":"inkling"` is spliced in as the first member, as
 //! `tests/openai_request_path.rs` does.
+//!
+//! How both sides are tokenized (RDR-017: message bodies are plain text). The Rust ids are
+//! `render::tokenize_segments`: template text with control tokens parsed, message text without. Transformers
+//! renders one string and cannot say which parts came from the messages, so the reference ids are made from the
+//! reference text with the segment boundaries of the Rust render, which is valid only when the two texts are
+//! byte-equal; a fixture whose texts differ is `FAIL` and its ids come from the whole strings with control
+//! tokens parsed, for the diagnostic window. Because equal text plus shared boundaries makes the id comparison
+//! hold by construction, a fixture passes only if two more things hold: with no control literal in any message
+//! text, the segmented ids equal the reference text encoded whole with control tokens parsed (what the earlier
+//! harness compared); with one (a "hostile" fixture) the segmented ids must contain fewer control tokens than
+//! the whole-string encoding, so the policy is exercised and visible.
 //!
 //! One line per fixture: `<fixture> PASS`, or `<fixture> FAIL first_diff=<idx>` followed by indented lines with
 //! both id windows. A length mismatch with equal prefix is a diff at `min(len)`. A fixture the Rust renderer
 //! refuses, or with no reference text, is `FAIL` with the reason. The last line is
-//! `SUMMARY pass=<n> fail=<n>`; the exit status is 1 if any fixture failed.
+//! `SUMMARY pass=<n> fail=<n> hostile=<n>`, `hostile` counting the fixtures with a control literal in message
+//! text; the exit status is 1 if any fixture failed.
 //!
 //! Only the GGUF header is read (`Gguf::open` maps the file and parses the kv and tensor tables; no tensor is
 //! paged in). `Engine::load` is never called.
 
 use inkling::gguf::Gguf;
-use inkling::openai::convert::render_prompt;
+use inkling::openai::convert::render_prompt_segments;
+use inkling::openai::render::{segments_text, tokenize_segments, Segment};
 use inkling::openai::request::parse_chat_request;
 use inkling::tokenizer::Tokenizer;
 use std::fs;
@@ -46,9 +58,34 @@ fn window(tk: &Tokenizer, ids: &[u32], at: usize) -> String {
     format!("[{lo}..{hi}) of {} {:?} {:?}", ids.len(), &ids[lo..hi], text_of(tk, &ids[lo..hi]))
 }
 
-fn rust_prompt(body: &str) -> Result<String, String> {
+fn rust_prompt(body: &str) -> Result<Vec<Segment>, String> {
     let req = parse_chat_request(with_model(body).as_bytes()).map_err(|e| format!("parse: {e}"))?;
-    render_prompt(&req).map_err(|e| format!("render: {e}"))
+    render_prompt_segments(&req).map_err(|e| format!("render: {e}"))
+}
+
+/// Number of control tokens among `ids`.
+fn n_special(tk: &Tokenizer, ids: &[u32]) -> usize {
+    ids.iter().filter(|&&i| tk.is_special(i)).count()
+}
+
+/// True if a message-text segment holds a literal that would be a control token if parsed.
+fn is_hostile(tk: &Tokenizer, segs: &[Segment]) -> bool {
+    segs.iter().any(|s| matches!(s, Segment::Body(b) if n_special(tk, &tk.encode(b, true)) > 0))
+}
+
+/// `reference` cut at the segment boundaries of `segs` (whose text equals `reference`) and tokenized per kind.
+fn tokenize_like(tk: &Tokenizer, segs: &[Segment], reference: &str) -> Vec<u32> {
+    let mut at = 0;
+    let mut ids = Vec::new();
+    for s in segs {
+        let piece = &reference[at..at + s.text().len()];
+        at += piece.len();
+        match s {
+            Segment::Template(_) => ids.extend(tk.encode(piece, true)),
+            Segment::Body(_) => ids.extend(tk.encode(piece, false)),
+        }
+    }
+    ids
 }
 
 fn usage() -> ExitCode {
@@ -90,11 +127,11 @@ fn main() -> ExitCode {
     }
     assert!(!names.is_empty(), "{}: no fixtures", fixtures.display());
 
-    let (mut pass, mut fail) = (0usize, 0usize);
+    let (mut pass, mut fail, mut hostile) = (0usize, 0usize, 0usize);
     for n in &names {
         let body = fs::read_to_string(fixtures.join(format!("{n}.json"))).expect("read fixture");
         let reference = fs::read_to_string(Path::new(&refs).join(format!("{n}.txt")));
-        let (rust, reference) = match (rust_prompt(&body), reference) {
+        let (segs, reference) = match (rust_prompt(&body), reference) {
             (Ok(r), Ok(t)) => (r, t),
             (Err(e), _) => {
                 println!("{n} FAIL rust_{e}");
@@ -107,20 +144,37 @@ fn main() -> ExitCode {
                 continue;
             }
         };
-        let (a, b) = (tk.encode(&rust, true), tk.encode(&reference, true));
+        let rust_text = segments_text(&segs);
+        let a = tokenize_segments(&tk, &segs);
+        let whole_ref = tk.encode(&reference, true);
+        let host = is_hostile(&tk, &segs);
+        hostile += host as usize;
+        // the reference ids: its own text cut at the Rust segment boundaries when the texts agree
+        let (b, why) = if rust_text == reference {
+            let b = tokenize_like(&tk, &segs, &reference);
+            let why = if host {
+                (n_special(&tk, &a) >= n_special(&tk, &whole_ref)).then_some("hostile_not_defused")
+            } else {
+                (a != whole_ref).then_some("segmented_ids_differ_from_whole_text")
+            };
+            (b, why)
+        } else {
+            (whole_ref, Some("text_differs"))
+        };
         match a.iter().zip(&b).position(|(x, y)| x != y).or((a.len() != b.len()).then(|| a.len().min(b.len()))) {
-            None => {
+            None if why.is_none() => {
                 println!("{n} PASS");
                 pass += 1;
             }
-            Some(i) => {
-                println!("{n} FAIL first_diff={i}");
+            at => {
+                let i = at.unwrap_or_else(|| rust_text.bytes().zip(reference.bytes()).position(|(x, y)| x != y).unwrap_or(0));
+                println!("{n} FAIL first_diff={i} {}", why.unwrap_or(""));
                 println!("  rust: {}", window(&tk, &a, i));
                 println!("  ref:  {}", window(&tk, &b, i));
                 fail += 1;
             }
         }
     }
-    println!("SUMMARY pass={pass} fail={fail}");
+    println!("SUMMARY pass={pass} fail={fail} hostile={hostile}");
     if fail == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

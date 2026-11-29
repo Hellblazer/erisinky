@@ -36,7 +36,7 @@ fn check_body(name: &str, body: &str) -> String {
 #[test]
 fn every_g1a_fixture_renders_identically_through_the_request_path() {
     let all = g1a_fixtures();
-    assert_eq!(all.len(), 76, "the G1a set is 76 fixtures (tests/fixtures/g1a/README.md)");
+    assert_eq!(all.len(), 78, "the G1a set is 78 fixtures (tests/fixtures/g1a/README.md)");
     let (mut with_tools, mut with_calls, mut with_reasoning, mut with_effort) = (0, 0, 0, 0);
     let mut distinct = std::collections::HashSet::new();
     for (name, text, d) in &all {
@@ -51,7 +51,7 @@ fn every_g1a_fixture_renders_identically_through_the_request_path() {
         }
     }
     // non-vacuity: the set really exercises every part of the mapping, and no two fixtures collapse together
-    assert_eq!((with_tools, with_effort, with_calls, with_reasoning), (74, 10, 472, 212), "census of tools / effort / assistant tool-call turns / reasoning turns");
+    assert_eq!((with_tools, with_effort, with_calls, with_reasoning), (76, 10, 477, 213), "census of tools / effort / assistant tool-call turns / reasoning turns");
     assert!(distinct.len() >= 70, "only {} distinct prompts", distinct.len());
 }
 

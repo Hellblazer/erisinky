@@ -10,6 +10,13 @@
 # G1A_PYTHON   python of the throwaway venv with transformers + jinja2 (tests/fixtures/g1a/README.md).
 # G1A_CARGO    cargo command, default `cargo +1.95.0`.
 #
+# Tokenization (RDR-017: message bodies are plain text). The Rust side tokenizes its render by segment:
+# template text with control tokens parsed, message text without (render::tokenize_segments). Transformers
+# renders one string, so the reference ids come from the reference text cut at the Rust segment boundaries,
+# which examples/g1a_tokens.rs allows only when the two texts are byte-equal; see its header for the two
+# further conditions a fixture must meet to PASS. The fixtures syn-29 and syn-30 carry control literals in
+# message text, and the script requires the compare to report them ("hostile") on a full run.
+#
 # Step 1, before anything else counts: the non-vacuity case. One fixture is compared against its own
 # reference text (must PASS), then against a copy with one character changed (must FAIL). If either
 # is wrong the script exits 3 and the full run is not trusted. Then the full run: exit 1 on any FAIL.
@@ -70,6 +77,10 @@ rm -f "$out"/ref/*.txt
 render_status=0
 "$G1A_PYTHON" -I tools/g1a_reference_render.py -m "$model" --fixtures "$fixtures" --out "$out/ref" ${only[@]+"${only[@]}"} || render_status=$?
 status=0
-tokens --ref "$out/ref" ${only[@]+"${only[@]}"} || status=$?
+tokens --ref "$out/ref" ${only[@]+"${only[@]}"} | tee "$out/tokens.txt" || status=${PIPESTATUS[0]}
 [ "$render_status" -eq 0 ] || status=1
+# non-vacuity of the hostile cases: a full run must have seen the fixtures with control literals in message text
+if [ ${#only[@]} -eq 0 ] && ! grep -Eq '^SUMMARY .* hostile=[1-9]' "$out/tokens.txt"; then
+  echo "no fixture with a control literal in message text was compared (hostile=0)" >&2; status=1
+fi
 exit "$status"
