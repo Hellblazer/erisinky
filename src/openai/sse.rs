@@ -110,7 +110,13 @@ pub fn error_frame(e: &ApiError) -> String {
 }
 
 pub fn error_json(e: &ApiError) -> String {
-    format!(r#"{{"error":{{"message":{},"type":{},"param":null,"code":null}}}}"#, json_string(&e.message), json_string(e.error_type))
+    error_object(&e.message, e.error_type, e.code)
+}
+
+/// `{"error": {message, type, param: null, code}}`, the OpenAI error body; `code` is `null` when `None`.
+pub fn error_object(message: &str, error_type: &str, code: Option<&str>) -> String {
+    let code = code.map_or_else(|| "null".to_string(), json_string);
+    format!(r#"{{"error":{{"message":{},"type":{},"param":null,"code":{code}}}}}"#, json_string(message), json_string(error_type))
 }
 
 /// What a plain (non-streaming) reply is built from: every delta of the turn, joined.
@@ -239,7 +245,7 @@ mod tests {
 
     #[test]
     fn error_frame_is_a_data_frame_with_an_error_object() {
-        let e = ApiError { status: 500, error_type: "server_error", message: "boom \"x\"".into() };
+        let e = ApiError { status: 500, error_type: "server_error", code: None, message: "boom \"x\"".into() };
         let v = payload(&error_frame(&e));
         let err = v.get("error").unwrap();
         assert_eq!(err.get("message").unwrap().as_str(), Some("boom \"x\""));

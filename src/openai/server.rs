@@ -6,7 +6,11 @@
 //! (2 s timeout) and the keepalive's (`curl --max-time 5`, reap after repeated failures) therefore keep answering
 //! while the engine thread is deep in a prefill. `POST /v1/chat/completions` is the one route that reaches the
 //! engine, through a FIFO queue:
-//! - after a request parses, its connection thread admits a `Job` to the queue (503 with `Retry-After` when the
+//! - after a request parses, its connection thread renders and tokenizes the prompt (`PromptTokens`, one read-only
+//!   `Arc<Tokenizer>` shared by every connection) and checks that prompt plus `max_tokens` fits the context
+//!   (`guard.rs`); a request that does not fit is answered `400 context_length_exceeded` there, before any `200`
+//!   or SSE header, and is never queued;
+//! - then it admits a `Job` (the request and its token ids) to the queue (503 with `Retry-After` when the
 //!   queue is full) and then waits on the job's event channel;
 //! - one engine thread, started by `spawn_with`, owns the engine and runs the jobs one at a time in arrival
 //!   order (`EngineApi` explains the contract); a job whose client has already gone is skipped;
@@ -25,9 +29,11 @@
 //! - the head and the body each have an overall deadline, so a client sending one byte per read timeout cannot
 //!   hold a thread; the per-read timeout catches the idle ones sooner;
 //! - the number of connection threads is capped (`max_connections`); the accept thread answers 503 beyond it;
-//! - parsing a body to `JVal` expands it many times over, so at most `max_parses` run at once.
+//! - parsing a body to `JVal` expands it many times over, and rendering and tokenizing it takes CPU the engine thread
+//!   also wants, so at most `max_parses` of the parse-render-tokenize step run at once.
 
 use super::engine_api::{EngineApi, GenSummary, JobSink};
+use super::guard::{check_fit, effective_max_tokens, Prompt, PromptTokens};
 use super::parse::{json_string, Delta};
 use super::request::{parse_chat_request, ApiError, ChatRequest, MAX_BODY_BYTES};
 use super::sse::{self, Accum, ChunkMeta, Usage};
@@ -89,6 +95,10 @@ pub struct ServerConfig {
     /// leaves 48 connections for probes and new requests. qwen-code keeps one request in flight per session, so 16 is
     /// several sessions deep.
     pub max_queue: usize,
+    /// The output budget for a request that names none (16384, the battery's `max_output_tokens`; qwen-code's own
+    /// default is min(model limit, 8K)). The guard checks `prompt + this` against the context, and the engine gets
+    /// it as `Prompt::max_tokens`, so it must also be the cap the engine generates under. It counts thinking tokens.
+    pub default_max_tokens: usize,
 }
 
 impl Default for ServerConfig {
@@ -105,6 +115,7 @@ impl Default for ServerConfig {
             ping_interval: Duration::from_secs(10),
             disconnect_poll: Duration::from_millis(250),
             max_queue: 16,
+            default_max_tokens: 16384,
         }
     }
 }
@@ -218,6 +229,7 @@ struct Ctx {
     state: Arc<StaticState>,
     queue: Arc<JobQueue>,
     parse_gate: Arc<Gate>,
+    prompts: Arc<dyn PromptTokens>,
 }
 
 // ------------------------------------------------------------------------------------------ job queue
@@ -231,6 +243,8 @@ enum Event {
 
 struct Job {
     req: ChatRequest,
+    /// The request's prompt as token ids, with the output budget it was checked against.
+    prompt: Prompt,
     /// Set by the connection thread when the client is gone; read by the engine through `JobSink::cancelled`.
     cancel: Arc<AtomicBool>,
     tx: Sender<Event>,
@@ -339,10 +353,10 @@ impl JobSink for ChannelSink<'_> {
 fn engine_main(queue: Arc<JobQueue>, make_engine: impl FnOnce() -> Box<dyn EngineApi>) {
     let mut engine = make_engine();
     while let Some(job) = queue.next() {
-        let Job { req, cancel, tx } = job;
+        let Job { req, prompt, cancel, tx } = job;
         if !cancel.load(Ordering::SeqCst) {
-            let result = engine.generate(&req, &mut ChannelSink { cancel: &cancel, tx: &tx });
-            drop(req);
+            let result = engine.generate(&req, &prompt, &mut ChannelSink { cancel: &cancel, tx: &tx });
+            drop((req, prompt));
             let _ = tx.send(match result {
                 Ok(summary) => Event::Done(summary),
                 Err(e) => Event::Failed(e),
@@ -402,9 +416,16 @@ impl Drop for Server {
     }
 }
 
-/// Bind and start serving with an engine that is `Send`. See `spawn_with` for one that is not.
-pub fn spawn<E: EngineApi + Send + 'static>(cfg: ServerConfig, state: Arc<StaticState>, engine: E) -> std::io::Result<Server> {
-    spawn_with(cfg, state, move || Box::new(engine))
+/// Bind and start serving with an engine that is `Send`. See `spawn_with` for one that is not. `prompts` renders and
+/// tokenizes on the connection threads; with the real model it is the one `Arc<Tokenizer>` the engine thread's
+/// `Session`s borrow too.
+pub fn spawn<E: EngineApi + Send + 'static>(
+    cfg: ServerConfig,
+    state: Arc<StaticState>,
+    prompts: Arc<dyn PromptTokens>,
+    engine: E,
+) -> std::io::Result<Server> {
+    spawn_with(cfg, state, prompts, move || Box::new(engine))
 }
 
 /// Bind and start serving. `make_engine` runs on the engine thread, which then owns what it returned for good:
@@ -412,7 +433,12 @@ pub fn spawn<E: EngineApi + Send + 'static>(cfg: ServerConfig, state: Arc<Static
 /// closure is the place to load the model and then call `StaticState::set_loaded(true)`; until it does, `/health`
 /// answers 503 and the chat route says the model is not loaded. Returns once the listener is bound, so
 /// `local_addr()` is connectable at once.
-pub fn spawn_with<F>(cfg: ServerConfig, state: Arc<StaticState>, make_engine: F) -> std::io::Result<Server>
+pub fn spawn_with<F>(
+    cfg: ServerConfig,
+    state: Arc<StaticState>,
+    prompts: Arc<dyn PromptTokens>,
+    make_engine: F,
+) -> std::io::Result<Server>
 where
     F: FnOnce() -> Box<dyn EngineApi> + Send + 'static,
 {
@@ -424,7 +450,7 @@ where
     let queue = JobQueue::new(cfg.max_queue);
     let engine_queue = queue.clone();
     std::thread::Builder::new().name("openai-engine".into()).spawn(move || engine_main(engine_queue, make_engine))?;
-    let ctx = Arc::new(Ctx { cfg, state, queue: queue.clone(), parse_gate: parse_gate.clone() });
+    let ctx = Arc::new(Ctx { cfg, state, queue: queue.clone(), parse_gate: parse_gate.clone(), prompts });
     let stop_flag = stop.clone();
     let join = std::thread::Builder::new().name("openai-accept".into()).spawn(move || {
         for conn in listener.incoming() {
@@ -488,16 +514,12 @@ fn write_response(stream: &mut TcpStream, status: u16, extra: &[(&str, &str)], b
     let _ = stream.flush();
 }
 
-fn error_body(error_type: &str, message: &str) -> String {
-    format!(r#"{{"error":{{"message":{},"type":{},"param":null,"code":null}}}}"#, json_string(message), json_string(error_type))
-}
-
 fn write_error(stream: &mut TcpStream, status: u16, error_type: &str, message: &str, extra: &[(&str, &str)]) {
-    write_response(stream, status, extra, &error_body(error_type, message));
+    write_response(stream, status, extra, &sse::error_object(message, error_type, None));
 }
 
 fn write_api_error(stream: &mut TcpStream, e: &ApiError) {
-    write_error(stream, e.status, e.error_type, &e.message, &[]);
+    write_response(stream, e.status, &[], &sse::error_json(e));
 }
 
 /// Over the connection cap: a short 503 from the accept thread. The reply is tiny, so the write cannot block on a
@@ -739,24 +761,34 @@ fn chat(stream: &mut TcpStream, head: &mut Head, ctx: &Ctx) {
         Ok(b) => b,
         Err(r) => return reply_refusal(stream, r),
     };
-    // The permit covers the parse only: it is gone before the engine is called, so a long generation never holds
-    // one and a queue of generations cannot starve parsing.
-    let parsed = {
+    // The permit covers parse, render and tokenize: it is gone before the engine is called, so a long generation
+    // never holds one and a queue of generations cannot starve parsing. Tokenizing a full context takes real CPU
+    // (the engine thread wants a core), which is why it is inside the cap and not beside it.
+    let prepared = {
         let Some(_permit) = ctx.parse_gate.acquire_timeout(ctx.cfg.parse_wait) else {
             return write_error(stream, 503, "server_error", "too many requests are being parsed; retry", &[("Retry-After", "1")]);
         };
-        parse_chat_request(&body)
+        parse_chat_request(&body).and_then(|req| {
+            let ids = ctx.prompts.tokens(&req)?;
+            Ok((req, ids))
+        })
     };
     drop(body);
-    let req = match parsed {
+    let (req, ids) = match prepared {
         Ok(r) => r,
         Err(e) => return write_api_error(stream, &e),
     };
+    // The guard: before a single response byte, so an overflow is a 400 and not an error inside an open stream.
+    let max_tokens = effective_max_tokens(&req, ctx.cfg.default_max_tokens);
+    if let Err(e) = check_fit(0, ids.len(), max_tokens, ctx.state.n_ctx) {
+        return write_api_error(stream, &e);
+    }
+    let prompt = Prompt { ids, max_tokens };
     let streaming = req.stream;
     let include_usage = req.stream_options.include_usage;
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
-    match ctx.queue.admit(Job { req, cancel: cancel.clone(), tx }) {
+    match ctx.queue.admit(Job { req, prompt, cancel: cancel.clone(), tx }) {
         Ok(()) => {}
         Err(Refused::Full) => {
             return write_error(stream, 503, "server_error", "too many requests are queued; retry later", &[("Retry-After", "5")]);
@@ -781,7 +813,7 @@ impl Drop for CancelOnDrop {
 }
 
 fn gone_error() -> ApiError {
-    ApiError { status: 503, error_type: "server_error", message: "the engine stopped before this request finished".into() }
+    ApiError { status: 503, error_type: "server_error", code: None, message: "the engine stopped before this request finished".into() }
 }
 
 /// Write and flush. False when the client is gone (a reset, a closed pipe, or a write that timed out).
@@ -900,6 +932,7 @@ mod tests {
     use super::*;
     use crate::multistream::{parse_json, JVal};
     use crate::openai::engine_api::{EngineApi, FakeEngine, FakeScript, GenSummary, JobSink};
+    use crate::openai::guard::ByteTokens;
     use crate::openai::parse::{Delta, FinishReason, ToolCall};
     use crate::openai::request::{ApiError, ChatRequest};
     use crate::openai::request::MAX_BODY_BYTES;
@@ -983,7 +1016,7 @@ mod tests {
     }
 
     fn start(cfg: ServerConfig, loaded: bool, engine: Arc<FakeEngine>) -> Server {
-        spawn(cfg, state(loaded), engine).expect("spawn on port 0")
+        spawn(cfg, state(loaded), Arc::new(ByteTokens), engine).expect("spawn on port 0")
     }
 
     fn quick_engine() -> Arc<FakeEngine> {
@@ -1040,7 +1073,7 @@ mod tests {
     #[test]
     fn health_and_models_are_503_until_loaded_then_200_props_always() {
         let st = state(false);
-        let srv = spawn(test_cfg(), st.clone(), quick_engine()).unwrap();
+        let srv = spawn(test_cfg(), st.clone(), Arc::new(ByteTokens), quick_engine()).unwrap();
         let addr = srv.local_addr();
         assert_eq!(get(addr, "/health").status, 503);
         // The supervisor falls back to /v1/models when /health fails, and keepalive's readiness probe is
@@ -1363,7 +1396,7 @@ mod tests {
     #[test]
     fn chat_route_answers_for_unloaded_bad_json_and_both_reply_kinds() {
         let st = state(false);
-        let srv = spawn(test_cfg(), st.clone(), quick_engine()).unwrap();
+        let srv = spawn(test_cfg(), st.clone(), Arc::new(ByteTokens), quick_engine()).unwrap();
         let addr = srv.local_addr();
         let r = exchange(addr, &post_chat_raw(VALID_BODY), Duration::from_secs(1));
         assert_eq!(r.status, 503, "not loaded: {}", r.head);
@@ -1805,7 +1838,7 @@ mod tests {
     #[test]
     fn an_engine_error_is_an_http_status_when_plain_and_an_error_frame_when_streaming() {
         let engine = Arc::new(FakeEngine::new(Duration::ZERO));
-        let boom = ApiError { status: 500, error_type: "server_error", message: "engine exploded".into() };
+        let boom = ApiError { status: 500, error_type: "server_error", code: None, message: "engine exploded".into() };
         engine.push_script(FakeScript::tokens(3, Duration::ZERO).failing_after(0, boom.clone()));
         engine.push_script(FakeScript::tokens(3, Duration::ZERO).failing_after(1, boom));
         let srv = start(test_cfg(), true, engine);
@@ -1851,7 +1884,7 @@ mod tests {
     }
 
     impl EngineApi for LocalEngine {
-        fn generate(&mut self, _req: &ChatRequest, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
+        fn generate(&mut self, _req: &ChatRequest, _prompt: &Prompt, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
             self.calls.set(self.calls.get() + 1);
             let t = thread::current();
             self.seen.lock().unwrap().push((t.id(), t.name().map(str::to_string)));
@@ -1866,7 +1899,7 @@ mod tests {
         let st = state(false);
         let st2 = st.clone();
         let seen2 = seen.clone();
-        let srv = spawn_with(test_cfg(), st.clone(), move || {
+        let srv = spawn_with(test_cfg(), st.clone(), Arc::new(ByteTokens), move || {
             let e = LocalEngine { calls: std::rc::Rc::new(std::cell::Cell::new(0)), seen: seen2 };
             st2.set_loaded(true); // the factory marks the model loaded once it is built
             Box::new(e)
@@ -1935,7 +1968,7 @@ mod tests {
     fn props_escapes_strings() {
         let st = Arc::new(StaticState::new("a\"b\\c", 8, "x\ny"));
         st.set_loaded(true);
-        let srv = spawn(test_cfg(), st, quick_engine()).unwrap();
+        let srv = spawn(test_cfg(), st, Arc::new(ByteTokens), quick_engine()).unwrap();
         let r = get(srv.local_addr(), "/props");
         assert!(r.body.contains(r#""model":"a\"b\\c""#), "{}", r.body);
         assert!(r.body.contains(r#""effort":"x\ny""#), "{}", r.body);
@@ -1974,5 +2007,217 @@ mod tests {
         assert!(!st.loaded.load(Ordering::SeqCst));
         st.set_loaded(true);
         assert!(st.loaded.load(Ordering::SeqCst));
+    }
+
+    // ---- the context-length guard (bead gj36.2.12) ----
+
+    /// The request the guard tests send: one user message, `max_tokens` when given, streaming or not.
+    fn guarded_body(stream: bool, max_tokens: Option<usize>) -> String {
+        let mt = max_tokens.map(|m| format!(r#","max_tokens":{m}"#)).unwrap_or_default();
+        format!(r#"{{"model":"m","stream":{stream}{mt},"messages":[{{"role":"user","content":"count me"}}]}}"#)
+    }
+
+    /// What `ByteTokens` counts for `guarded_body`: the same number whatever the stream flag or `max_tokens`.
+    fn guarded_len() -> usize {
+        let req = parse_chat_request(guarded_body(false, None).as_bytes()).unwrap();
+        ByteTokens.tokens(&req).unwrap().len()
+    }
+
+    fn start_ctx(n_ctx: usize, cfg: ServerConfig, engine: Arc<FakeEngine>) -> Server {
+        let st = Arc::new(StaticState::new("inkling-test", n_ctx, "medium"));
+        st.set_loaded(true);
+        spawn(cfg, st, Arc::new(ByteTokens), engine).expect("spawn on port 0")
+    }
+
+    fn assert_context_error(r: &Reply) {
+        assert!(r.head.starts_with("HTTP/1.1 400 "), "{}", r.head);
+        assert!(r.head.contains("Content-Type: application/json"), "{}", r.head);
+        let v = parse_json(&r.body).unwrap_or_else(|e| panic!("{e}: {}", r.body));
+        let e = v.get("error").expect("an error object");
+        assert_eq!(e.get("code").unwrap().as_str(), Some("context_length_exceeded"), "{}", r.body);
+        assert_eq!(e.get("type").unwrap().as_str(), Some("invalid_request_error"), "{}", r.body);
+        assert!(e.get("message").unwrap().as_str().unwrap().contains("maximum context length"), "{}", r.body);
+    }
+
+    #[test]
+    fn an_overflowing_plain_request_is_a_400_and_is_never_queued() {
+        let p = guarded_len();
+        let engine = quick_engine();
+        let srv = start_ctx(p + 100, test_cfg(), engine.clone());
+        let r = exchange(srv.local_addr(), &post_chat_raw(&guarded_body(false, Some(101))), secs(2));
+        assert_context_error(&r);
+        assert_eq!((engine.entered(), engine.prefills(), srv.queued()), (0, 0, 0));
+        srv.shutdown();
+    }
+
+    #[test]
+    fn an_overflowing_stream_gets_a_400_with_no_200_header_and_no_sse_bytes_while_the_engine_is_busy() {
+        let p = guarded_len();
+        let engine = Arc::new(FakeEngine::new(secs(30))); // the first job holds the engine in prefill
+        let srv = start_ctx(p + 100, test_cfg(), engine.clone());
+        let addr = srv.local_addr();
+        let mut busy = open_stream(addr, &guarded_body(true, Some(100)), secs(2));
+        assert_eq!(busy.status, 200, "{}", busy.head);
+        wait_for("the first job to run", || engine.entered() == 1);
+        let r = exchange(addr, &post_chat_raw(&guarded_body(true, Some(101))), secs(1));
+        assert_context_error(&r);
+        assert!(!r.head.contains("200") && !r.head.contains("text/event-stream"), "{}", r.head);
+        assert!(!r.body.contains("data:") && !r.body.contains(": ping"), "{}", r.body);
+        assert!(r.elapsed < ms(900), "the refusal must not wait behind the busy engine: {:?}", r.elapsed);
+        assert_eq!((engine.entered(), engine.prefills(), srv.queued()), (1, 1, 0), "only the first job ever reached the engine");
+        engine.release();
+        let frames = busy.all(secs(5));
+        assert_eq!(frames.last(), Some(&Frame::Done));
+        srv.shutdown();
+    }
+
+    #[test]
+    fn a_request_exactly_at_the_limit_is_served_and_one_token_more_is_refused() {
+        let p = guarded_len();
+        let n_ctx = p + 64;
+        let engine = quick_engine();
+        let srv = start_ctx(n_ctx, test_cfg(), engine.clone());
+        let addr = srv.local_addr();
+        let mut ok = open_stream(addr, &guarded_body(true, Some(64)), secs(2));
+        assert_eq!((ok.status, ok.head.contains("text/event-stream")), (200, true), "{}", ok.head);
+        assert_eq!(ok.all(secs(5)).last(), Some(&Frame::Done));
+        let r = exchange(addr, &post_chat_raw(&guarded_body(false, Some(64))), secs(2));
+        assert_eq!(r.status, 200, "{}", r.body);
+        let over = exchange(addr, &post_chat_raw(&guarded_body(false, Some(65))), secs(2));
+        assert_context_error(&over);
+        // the two accepted jobs reached the engine with the counted ids and the budget the guard checked
+        let jobs = engine.jobs();
+        assert_eq!(jobs.len(), 2, "the refused one never arrived");
+        assert!(jobs.iter().all(|(ids, mt)| ids.len() == p && *mt == 64), "{:?}", jobs.iter().map(|(i, m)| (i.len(), *m)).collect::<Vec<_>>());
+        assert_eq!(engine.prefills(), 2);
+        srv.shutdown();
+    }
+
+    #[test]
+    fn a_request_without_max_tokens_is_checked_and_served_with_the_server_default() {
+        let p = guarded_len();
+        let cfg = ServerConfig { default_max_tokens: 50, ..test_cfg() };
+        let engine = quick_engine();
+        let fits = start_ctx(p + 50, cfg.clone(), engine.clone());
+        let r = exchange(fits.local_addr(), &post_chat_raw(&guarded_body(false, None)), secs(2));
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(engine.jobs().iter().map(|j| j.1).collect::<Vec<_>>(), [50], "the engine is told the cap the guard assumed");
+        fits.shutdown();
+        let engine = quick_engine();
+        let tight = start_ctx(p + 49, cfg, engine.clone());
+        let r = exchange(tight.local_addr(), &post_chat_raw(&guarded_body(false, None)), secs(2));
+        assert_context_error(&r);
+        assert_eq!(engine.entered(), 0);
+        tight.shutdown();
+    }
+
+    #[test]
+    fn a_prompt_that_fills_the_whole_context_is_refused_even_with_max_tokens_zero() {
+        let p = guarded_len();
+        let engine = quick_engine();
+        let full = start_ctx(p, test_cfg(), engine.clone());
+        let r = exchange(full.local_addr(), &post_chat_raw(&guarded_body(false, Some(0))), secs(2));
+        assert_context_error(&r);
+        full.shutdown();
+        let one_spare = start_ctx(p + 1, test_cfg(), engine.clone());
+        let r = exchange(one_spare.local_addr(), &post_chat_raw(&guarded_body(false, Some(0))), secs(2));
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(engine.entered(), 1);
+        one_spare.shutdown();
+    }
+
+    #[test]
+    fn a_refusal_from_the_template_is_a_400_on_the_connection_thread() {
+        let engine = quick_engine();
+        let srv = start_ctx(131072, test_cfg(), engine.clone());
+        let body = r#"{"model":"m","stream":true,"reasoning_effort":"bogus","messages":[{"role":"user","content":"x"}]}"#;
+        let r = exchange(srv.local_addr(), &post_chat_raw(body), secs(2));
+        assert_eq!(r.status, 400, "{}", r.head);
+        assert!(!r.head.contains("text/event-stream"), "{}", r.head);
+        assert!(r.body.contains("Unknown reasoning_effort"), "{}", r.body);
+        assert_eq!(engine.entered(), 0);
+        srv.shutdown();
+    }
+
+    #[test]
+    fn the_engine_recheck_ends_an_open_stream_with_an_error_frame_and_never_prefills() {
+        let p = guarded_len();
+        // The server's static context is roomy; the engine's real state is not (as after a rollback or a smaller -c).
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO).with_context(p + 10, 0));
+        let srv = start_ctx(1 << 20, test_cfg(), engine.clone());
+        let mut s = open_stream(srv.local_addr(), &guarded_body(true, Some(11)), secs(2));
+        assert_eq!(s.status, 200, "the connection-thread check passed, so the stream opened: {}", s.head);
+        let frames = s.all(secs(5));
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        let v = data_json(&frames[0]);
+        assert_eq!(v.get("error").unwrap().get("code").unwrap().as_str(), Some("context_length_exceeded"));
+        assert_eq!(frames[1], Frame::Done);
+        assert_eq!((engine.entered(), engine.prefills()), (1, 0));
+        // a plain request has no header out yet, so the same failure is a 400 body
+        let r = exchange(srv.local_addr(), &post_chat_raw(&guarded_body(false, Some(11))), secs(2));
+        assert_context_error(&r);
+        assert_eq!((engine.entered(), engine.prefills()), (2, 0));
+        // and the engine still serves what fits
+        let r = exchange(srv.local_addr(), &post_chat_raw(&guarded_body(false, Some(10))), secs(2));
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(engine.prefills(), 1);
+        srv.shutdown();
+    }
+
+    #[test]
+    fn the_engine_recheck_counts_the_committed_tokens() {
+        let p = guarded_len();
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO).with_context(p + 10, 5));
+        let srv = start_ctx(1 << 20, test_cfg(), engine.clone());
+        // 5 committed + p new + 5 out fits exactly; 6 out does not
+        let r = exchange(srv.local_addr(), &post_chat_raw(&guarded_body(false, Some(5))), secs(2));
+        assert_eq!(r.status, 200, "{}", r.body);
+        let r = exchange(srv.local_addr(), &post_chat_raw(&guarded_body(false, Some(6))), secs(2));
+        assert_context_error(&r);
+        assert_eq!(engine.prefills(), 1);
+        srv.shutdown();
+    }
+
+    /// Tokenizing blocks until released, to show what holds the parse permit.
+    struct SlowTokens {
+        entered: std::sync::atomic::AtomicUsize,
+        open: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl PromptTokens for SlowTokens {
+        fn tokens(&self, req: &ChatRequest) -> Result<Vec<u32>, ApiError> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let (lock, cv) = &*self.open;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            ByteTokens.tokens(req)
+        }
+    }
+
+    #[test]
+    fn the_parse_permit_is_held_while_tokenizing_and_returned_after_a_refusal() {
+        let p = guarded_len();
+        let open = Arc::new((Mutex::new(false), Condvar::new()));
+        let toks = Arc::new(SlowTokens { entered: std::sync::atomic::AtomicUsize::new(0), open: open.clone() });
+        let cfg = ServerConfig { max_parses: 1, parse_wait: ms(300), ..test_cfg() };
+        let st = Arc::new(StaticState::new("inkling-test", p, "medium")); // every request overflows
+        st.set_loaded(true);
+        let srv = spawn(cfg, st, toks.clone(), quick_engine()).unwrap();
+        let addr = srv.local_addr();
+        let first = thread::spawn(move || exchange(addr, &post_chat_raw(&guarded_body(false, Some(5))), secs(10)));
+        wait_for("the first request to reach the tokenizer", || toks.entered.load(Ordering::SeqCst) == 1);
+        let second = exchange(addr, &post_chat_raw(&guarded_body(false, Some(5))), secs(3));
+        assert_eq!(second.status, 503, "one permit, held by the tokenizing request: {}", second.head);
+        assert_eq!(toks.entered.load(Ordering::SeqCst), 1);
+        *open.0.lock().unwrap() = true;
+        open.1.notify_all();
+        assert_context_error(&first.join().unwrap());
+        // the refusal returned the permit: a third request is tokenized and refused too
+        let third = exchange(addr, &post_chat_raw(&guarded_body(false, Some(5))), secs(3));
+        assert_context_error(&third);
+        assert!(srv.parse_gate().try_acquire().is_some());
+        srv.shutdown();
     }
 }

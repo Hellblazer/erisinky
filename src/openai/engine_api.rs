@@ -5,8 +5,14 @@
 //! the sink as it produces them and asks the sink whether the client has gone before it samples each token. The
 //! three static routes (`/health`, `/v1/models`, `/props`) never reach this trait: they read `StaticState` only.
 //!
+//! The prompt arrives tokenized (`Prompt`, built on the connection thread, gj36.2.12) so the engine does not render or
+//! tokenize again. Just before prefill the engine must call `guard::check_fit(n_past + pending, new_tokens,
+//! prompt.max_tokens, max_ctx)` with its real state and return the error from `generate` when it fails: the server
+//! already checked the prompt against the static context, but only the engine knows what prefix reuse kept, and
+//! `Session::prefill` aborts the whole process (`panic = "abort"`) on a prompt that does not fit.
+//!
 //! The real engine (bead gj36.2.14) implements `EngineApi` over `Engine`, `Tokenizer` and `Session`:
-//! - `generate` renders and tokenizes `req`, prefills with `Session::resume`, then calls `Session::generate`, whose
+//! - `generate` takes the ids from `prompt`, prefills with `Session::resume`, then calls `Session::generate`, whose
 //!   `on_token` closure returns `false` to stop. That closure is where `sink.cancelled()` is checked (before each
 //!   token) and where `OutputParser::push` output goes to `sink.delta`. `OutputParser::finish` supplies the
 //!   `FinishReason` of the `GenSummary`.
@@ -17,6 +23,7 @@
 //! - Prefill is one call into the engine and is not interruptible; a client that leaves during prefill is noticed
 //!   at the first `cancelled()` check, which is the first token.
 
+use super::guard::{check_fit, Prompt};
 use super::parse::{Delta, FinishReason};
 use super::request::{ApiError, ChatRequest};
 use std::collections::VecDeque;
@@ -42,16 +49,18 @@ pub trait JobSink {
 }
 
 pub trait EngineApi {
-    /// Run one chat request. Stream every delta through `sink`, stop early when `sink.cancelled()`, and return how
-    /// it ended. An `Err` before any delta becomes the HTTP error; after the first delta it becomes an SSE error
-    /// frame. Only the engine thread calls this, one job at a time.
-    fn generate(&mut self, req: &ChatRequest, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError>;
+    /// Run one chat request whose prompt is already tokenized (`prompt`, checked by the connection thread against the
+    /// context). Check the fit again against the engine's own state before prefill (module doc). Stream every delta
+    /// through `sink`, stop early when `sink.cancelled()`, and return how it ended. An `Err` before any delta
+    /// becomes the HTTP error; once the stream is open it becomes an SSE error frame. Only the engine thread calls
+    /// this, one job at a time.
+    fn generate(&mut self, req: &ChatRequest, prompt: &Prompt, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError>;
 }
 
 /// A boxed engine is an engine, which is what the factory given to `server::spawn_with` returns.
 impl<T: EngineApi + ?Sized> EngineApi for Box<T> {
-    fn generate(&mut self, req: &ChatRequest, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
-        (**self).generate(req, sink)
+    fn generate(&mut self, req: &ChatRequest, prompt: &Prompt, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
+        (**self).generate(req, prompt, sink)
     }
 }
 
@@ -114,6 +123,12 @@ struct FakeLog {
 
 struct FakeInner {
     default_prefill: Duration,
+    /// The context the fake enforces before its prefill, and the committed tokens it pretends to hold.
+    max_ctx: usize,
+    n_past: usize,
+    prefills: AtomicUsize,
+    /// `(prompt ids, max_tokens)` of each job that reached `generate`, in order.
+    jobs: Mutex<Vec<(Vec<u32>, usize)>>,
     scripts: Mutex<VecDeque<FakeScript>>,
     released: Mutex<bool>,
     wake: Condvar,
@@ -138,6 +153,10 @@ impl FakeEngine {
         FakeEngine {
             inner: FakeInner {
                 default_prefill: delay,
+                max_ctx: usize::MAX,
+                n_past: 0,
+                prefills: AtomicUsize::new(0),
+                jobs: Mutex::new(Vec::new()),
                 scripts: Mutex::new(VecDeque::new()),
                 released: Mutex::new(false),
                 wake: Condvar::new(),
@@ -150,6 +169,24 @@ impl FakeEngine {
                 cancelled_jobs: AtomicUsize::new(0),
             },
         }
+    }
+
+    /// The fake's own state for the engine-side re-check: `n_past` committed tokens in a context of `max_ctx`. Without
+    /// it the fake accepts any prompt.
+    pub fn with_context(mut self, max_ctx: usize, n_past: usize) -> Self {
+        self.inner.max_ctx = max_ctx;
+        self.inner.n_past = n_past;
+        self
+    }
+
+    /// How many jobs passed the re-check and started their prefill.
+    pub fn prefills(&self) -> usize {
+        self.inner.prefills.load(Ordering::SeqCst)
+    }
+
+    /// The prompt ids and `max_tokens` the engine was handed for each job, in order.
+    pub fn jobs(&self) -> Vec<(Vec<u32>, usize)> {
+        self.inner.jobs.lock().unwrap().clone()
     }
 
     /// Queue a script for the next job that has none yet.
@@ -219,7 +256,7 @@ impl FakeEngine {
         }
     }
 
-    fn run(&self, req: &ChatRequest, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
+    fn run(&self, req: &ChatRequest, prompt: &Prompt, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
         let inner = &self.inner;
         inner.entered.fetch_add(1, Ordering::SeqCst);
         let now = inner.running.fetch_add(1, Ordering::SeqCst) + 1;
@@ -231,6 +268,16 @@ impl FakeEngine {
             .map(|m| m.content.text())
             .unwrap_or_default();
         inner.log.lock().unwrap().started.push(label.clone());
+        inner.jobs.lock().unwrap().push((prompt.ids.clone(), prompt.max_tokens));
+
+        // The re-check the real engine makes before prefill, against its own state.
+        if let Err(e) = check_fit(inner.n_past, prompt.ids.len(), prompt.max_tokens, inner.max_ctx) {
+            inner.log.lock().unwrap().ended.push(label);
+            inner.running.fetch_sub(1, Ordering::SeqCst);
+            inner.completed.fetch_add(1, Ordering::SeqCst);
+            return Err(e);
+        }
+        inner.prefills.fetch_add(1, Ordering::SeqCst);
 
         let script = inner.scripts.lock().unwrap().pop_front().unwrap_or_else(|| FakeScript {
             deltas: vec![Delta::Content("fake reply".into())],
@@ -286,13 +333,13 @@ impl FakeEngine {
 }
 
 impl EngineApi for FakeEngine {
-    fn generate(&mut self, req: &ChatRequest, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
-        self.run(req, sink)
+    fn generate(&mut self, req: &ChatRequest, prompt: &Prompt, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
+        self.run(req, prompt, sink)
     }
 }
 
 impl EngineApi for Arc<FakeEngine> {
-    fn generate(&mut self, req: &ChatRequest, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
-        self.run(req, sink)
+    fn generate(&mut self, req: &ChatRequest, prompt: &Prompt, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
+        self.run(req, prompt, sink)
     }
 }
