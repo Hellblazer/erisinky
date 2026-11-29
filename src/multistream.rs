@@ -239,7 +239,11 @@ struct MsOutPrepArgs {
 pub enum JVal {
     Null,
     Bool(bool),
-    Num(f64),
+    /// A number: its f64 value and, when `parse_json` produced it, its source text (the lexeme).
+    /// Python's `json.loads` keeps an int lexeme as an exact int of any size and a float lexeme as
+    /// a float, and the chat template prints them that way, so a value read from JSON must not
+    /// lose its lexeme. A value built in code has none (`JVal::num`).
+    Num(f64, Option<Box<str>>),
     Str(String),
     Arr(Vec<JVal>),
     Obj(Vec<(String, JVal)>),
@@ -259,8 +263,25 @@ impl JVal {
     pub fn as_str(&self) -> Option<&str> {
         if let JVal::Str(s) = self { Some(s) } else { None }
     }
+    /// A number built in code: no lexeme, so it prints as an int when integral and as a float otherwise.
+    pub fn num(n: f64) -> JVal {
+        JVal::Num(n, None)
+    }
     pub fn as_f64(&self) -> Option<f64> {
-        if let JVal::Num(n) = self { Some(*n) } else { None }
+        if let JVal::Num(n, _) = self { Some(*n) } else { None }
+    }
+    /// The source text of a parsed number.
+    pub fn lexeme(&self) -> Option<&str> {
+        if let JVal::Num(_, Some(l)) = self { Some(l) } else { None }
+    }
+    /// True for a parsed number whose text has no fraction or exponent: Python reads it as an int.
+    pub fn is_int_lexeme(&self) -> bool {
+        self.lexeme().is_some_and(is_int_lexeme)
+    }
+    /// The exact value of an int lexeme, or None for any other value or one beyond i128.
+    pub fn as_exact_int(&self) -> Option<i128> {
+        let l = self.lexeme().filter(|l| is_int_lexeme(l))?;
+        normalize_int_lexeme(l).parse().ok()
     }
     pub fn as_u64(&self) -> Option<u64> {
         self.as_f64().map(|n| n as u64)
@@ -270,6 +291,27 @@ impl JVal {
     }
     pub fn as_arr(&self) -> Option<&[JVal]> {
         if let JVal::Arr(v) = self { Some(v) } else { None }
+    }
+}
+
+/// An int lexeme has no `.`, `e` or `E`: what Python's `json.loads` turns into an `int`.
+pub fn is_int_lexeme(l: &str) -> bool {
+    !l.bytes().any(|c| matches!(c, b'.' | b'e' | b'E'))
+}
+
+/// The digits of an int lexeme as Python prints the int: no `+`, no leading zeros, `-0` is `0`.
+pub fn normalize_int_lexeme(l: &str) -> String {
+    let (neg, digits) = match l.strip_prefix('-') {
+        Some(d) => (true, d),
+        None => (false, l.strip_prefix('+').unwrap_or(l)),
+    };
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        "0".into()
+    } else if neg {
+        format!("-{digits}")
+    } else {
+        digits.into()
     }
 }
 
@@ -474,7 +516,7 @@ fn parse_jval(b: &[u8], i: &mut usize, depth: usize) -> Result<JVal, String> {
             }
             let s = std::str::from_utf8(&b[start..*i]).map_err(|e| e.to_string())?;
             let n: f64 = s.parse().map_err(|_| format!("bad number '{s}'"))?;
-            Ok(JVal::Num(n))
+            Ok(JVal::Num(n, Some(s.into())))
         }
     }
 }
@@ -2158,6 +2200,36 @@ mod tests {
         assert_eq!(parse_json("-2.5E-2").unwrap().as_f64(), Some(-0.025));
         assert_eq!(parse_json("0.5").unwrap().as_f64(), Some(0.5));
         assert_eq!(parse_json("[1E+2]").unwrap().as_arr().unwrap()[0].as_f64(), Some(100.0));
+    }
+
+    #[test]
+    fn numbers_keep_their_source_text() {
+        let lex = |s: &str| parse_json(s).unwrap().lexeme().map(str::to_string);
+        assert_eq!(lex("1.0").as_deref(), Some("1.0"));
+        assert_eq!(lex("-0").as_deref(), Some("-0"));
+        assert_eq!(lex("1E+2").as_deref(), Some("1E+2"));
+        assert_eq!(lex("123456789012345678").as_deref(), Some("123456789012345678"));
+        let v = parse_json("[1, 1.0, 1e0, -0, 007]").unwrap();
+        let ints: Vec<bool> = v.as_arr().unwrap().iter().map(JVal::is_int_lexeme).collect();
+        assert_eq!(ints, [true, false, false, true, true]);
+        assert_eq!(parse_json("123456789012345678").unwrap().as_exact_int(), Some(123_456_789_012_345_678));
+        assert_eq!(parse_json("-0").unwrap().as_exact_int(), Some(0));
+        assert_eq!(parse_json("+007").unwrap().as_exact_int(), Some(7));
+        assert_eq!(parse_json("1.0").unwrap().as_exact_int(), None);
+        assert_eq!(parse_json(&"9".repeat(60)).unwrap().as_exact_int(), None); // beyond i128
+        // a number made in code has no text and is never an int lexeme
+        assert_eq!(JVal::num(1.0).lexeme(), None);
+        assert!(!JVal::num(1.0).is_int_lexeme());
+        assert_eq!(JVal::num(1.0).as_f64(), Some(1.0));
+    }
+
+    #[test]
+    fn int_lexemes_normalize_as_python_ints() {
+        for (l, want) in [("0", "0"), ("-0", "0"), ("007", "7"), ("-007", "-7"), ("+5", "5"), ("00", "0"), ("123", "123")] {
+            assert_eq!(normalize_int_lexeme(l), want, "{l}");
+        }
+        assert!(is_int_lexeme("12") && is_int_lexeme("-3"));
+        assert!(!is_int_lexeme("1.0") && !is_int_lexeme("1e3") && !is_int_lexeme("1E3"));
     }
 
     #[test]

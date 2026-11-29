@@ -769,11 +769,14 @@ mod tests {
 
     #[test]
     fn json_numbers() {
+        // What Python's json.loads then json.dumps print (checked against transformers 5.24.1 for T):
+        // an int lexeme stays an int of any size, a float lexeme goes through repr(float).
         let c = |s: &str| to_json_compact(&parse_json(s).unwrap(), false);
-        assert_eq!(c("[1, 1.0, -0, 2.5, 1e3, -7]"), "[1,1,0,2.5,1000,-7]");
+        assert_eq!(c("[1, 1.0, -0, -0.0, 2.5, 1e3, -7]"), "[1,1.0,0,-0.0,2.5,1000.0,-7]");
         assert_eq!(c("[0.1, 123456789012]"), "[0.1,123456789012]");
-        // anything that is not an int prints as Python's float repr
-        assert_eq!(c("[1e20, 1.5e-7, 0.0001, 1e-5, 12345.678]"), "[1e+20,1.5e-07,0.0001,1e-05,12345.678]");
+        assert_eq!(c("[1e20, 1.5e-7, 0.0001, 1e-5, 12345.678, 1e16, 100.0]"), "[1e+20,1.5e-07,0.0001,1e-05,12345.678,1e+16,100.0]");
+        assert_eq!(c("[123456789012345678, 100000000000000000000, -9007199254740993]"), "[123456789012345678,100000000000000000000,-9007199254740993]");
+        assert_eq!(c("[1e400, -1e400]"), "[Infinity,-Infinity]");
     }
 
     #[test]

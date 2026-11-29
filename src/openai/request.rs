@@ -11,8 +11,9 @@ use crate::multistream::{parse_json, JVal};
 /// Largest request body accepted: 8 MiB, headroom for 131,072 tokens of text. A larger body is refused with 413.
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
-/// Largest integer an f64 carries exactly. `parse_json` stores every number as f64, so a bigger integer would be
-/// silently rounded; it is refused instead.
+/// Largest magnitude accepted for an integer field (`seed`, `max_tokens`, `top_k`): 2^53, the largest integer an f64
+/// carries exactly. The rule is applied to the number's source text when it is an int lexeme, so `9007199254740993`
+/// is refused rather than read as `9007199254740992`.
 const MAX_EXACT_INT: f64 = 9_007_199_254_740_992.0;
 
 /// An error the HTTP layer maps to a status code and an OpenAI-style error object.
@@ -313,17 +314,23 @@ fn opt_bool(obj: &JVal, key: &str, at: &str) -> Result<Option<bool>, ApiError> {
 fn opt_f64(obj: &JVal, key: &str) -> Result<Option<f64>, ApiError> {
     match present(obj, key) {
         None => Ok(None),
-        Some(JVal::Num(n)) if n.is_finite() => Ok(Some(*n)),
+        Some(JVal::Num(n, _)) if n.is_finite() => Ok(Some(*n)),
         Some(_) => Err(ApiError::invalid_request(format!("{key}: must be a finite number"))),
     }
 }
 
-/// A number that is an integer in `[-2^53, 2^53]`.
+/// A number that is an integer in `[-2^53, 2^53]`. An int lexeme is checked as written; a float lexeme (`4096.0`,
+/// `1e3`) must have a whole value in range.
 fn opt_int(obj: &JVal, key: &str) -> Result<Option<i64>, ApiError> {
-    match opt_f64(obj, key)? {
-        None => Ok(None),
-        Some(n) if n.fract() == 0.0 && n.abs() <= MAX_EXACT_INT => Ok(Some(n as i64)),
-        Some(_) => Err(ApiError::invalid_request(format!("{key}: must be an integer within +/-2^53"))),
+    let too_big = || ApiError::invalid_request(format!("{key}: must be an integer within +/-2^53"));
+    match (opt_f64(obj, key)?, present(obj, key)) {
+        (Some(_), Some(v)) if v.is_int_lexeme() => match v.as_exact_int() {
+            Some(i) if i.unsigned_abs() <= MAX_EXACT_INT as u128 => Ok(Some(i as i64)),
+            _ => Err(too_big()),
+        },
+        (Some(n), _) if n.fract() == 0.0 && n.abs() <= MAX_EXACT_INT => Ok(Some(n as i64)),
+        (None, _) => Ok(None),
+        _ => Err(too_big()),
     }
 }
 
@@ -715,9 +722,16 @@ mod tests {
         assert_eq!(ok(&with(r#""x": 1"#)).seed, None);
         assert_400(&bad(&with(r#""seed": 1.5"#)));
         assert_400(&bad(&with(r#""seed": "7""#)));
-        // above 2^53 the f64 the parser produces no longer names one integer
+        // above 2^53 an f64 no longer names one integer: the int text is checked as written
         assert_400(&bad(&with(r#""seed": 18446744073709551615"#)));
         assert_eq!(ok(&with(r#""seed": 9007199254740992"#)).seed, Some(9_007_199_254_740_992));
+        assert_400(&bad(&with(r#""seed": 9007199254740993"#))); // would round to ...992 as an f64
+        assert_eq!(ok(&with(r#""seed": -9007199254740992"#)).seed, Some(-9_007_199_254_740_992));
+        assert_400(&bad(&with(r#""seed": -9007199254740993"#)));
+        assert_400(&bad(&with(&format!(r#""seed": {}"#, "9".repeat(60))))); // past i128
+        // a float lexeme with a whole value in range is still an integer
+        assert_eq!(ok(&with(r#""seed": 7.0"#)).seed, Some(7));
+        assert_eq!(ok(&with(r#""seed": 1e3"#)).seed, Some(1000));
     }
 
     #[test]

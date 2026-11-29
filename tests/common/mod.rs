@@ -70,7 +70,7 @@ pub fn reference_tool(t: &JVal) -> ToolSpec {
 pub fn reference_effort(d: &JVal) -> Option<Effort> {
     match d.get("reasoning_effort") {
         Some(JVal::Str(e)) => Some(Effort::Named(e.clone())),
-        Some(JVal::Num(n)) => Some(Effort::Value(*n)),
+        Some(JVal::Num(n, _)) => Some(Effort::Value(*n)),
         _ => None,
     }
 }

@@ -11,7 +11,7 @@
 //! Jinja environment, so `tojson` is `json.dumps(..., ensure_ascii=False)`:
 //! non-ASCII stays as UTF-8 and `<`, `>`, `&`, `'` are not escaped.
 
-use crate::multistream::JVal;
+use crate::multistream::{is_int_lexeme, normalize_int_lexeme, JVal};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -197,7 +197,7 @@ fn truthy(v: &JVal) -> bool {
     match v {
         JVal::Null => false,
         JVal::Bool(b) => *b,
-        JVal::Num(n) => *n != 0.0,
+        JVal::Num(n, _) => *n != 0.0,
         JVal::Str(s) => !s.is_empty(),
         JVal::Arr(a) => !a.is_empty(),
         JVal::Obj(o) => !o.is_empty(),
@@ -223,14 +223,18 @@ pub(crate) fn json_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// A JSON number as Python prints what `json.loads` returned. `JVal::Num` keeps
-/// no lexeme, so an integral value prints as an int (`1`, never `1.0`) while it
-/// fits an i64, and anything else as a float repr.
-pub(crate) fn json_num(n: f64, out: &mut String) {
-    if n.fract() == 0.0 && n.abs() < 9.2e18 {
-        out.push_str(&(n as i64).to_string());
-    } else {
-        out.push_str(&py_float_repr(n));
+/// A JSON number as Python prints what `json.loads` returned (`json.dumps`). A parsed number keeps its
+/// source text: an int lexeme prints as the exact int of any size (`1`, `-0` is `0`, 20 digits stay 20
+/// digits) and a float lexeme through `repr(float)` (`1.0`, `100.0`, `-0.0`, `1e+16`); a float that
+/// overflows prints as `Infinity` or `-Infinity`, which `json.dumps` writes. A number built in code has no
+/// lexeme: integral values print as ints while they fit an i64, anything else as a float repr.
+pub(crate) fn json_num(n: f64, lexeme: Option<&str>, out: &mut String) {
+    match lexeme {
+        Some(l) if is_int_lexeme(l) => out.push_str(&normalize_int_lexeme(l)),
+        Some(_) if n.is_infinite() => out.push_str(if n < 0.0 { "-Infinity" } else { "Infinity" }),
+        Some(_) => out.push_str(&py_float_repr(n)),
+        None if n.fract() == 0.0 && n.abs() < 9.2e18 => out.push_str(&(n as i64).to_string()),
+        None => out.push_str(&py_float_repr(n)),
     }
 }
 
@@ -258,7 +262,7 @@ pub(crate) fn tojson(v: &JVal, sort_keys: bool, out: &mut String) {
     match v {
         JVal::Null => out.push_str("null"),
         JVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        JVal::Num(n) => json_num(*n, out),
+        JVal::Num(n, l) => json_num(*n, l.as_deref(), out),
         JVal::Str(s) => json_str(s, out),
         JVal::Arr(a) => {
             out.push('[');
@@ -715,19 +719,43 @@ mod tests {
     }
 
     #[test]
-    fn numbers_render_as_json_ints_or_python_floats() {
-        let a = calls(vec![call("c", "f", r#"{"a":1,"b":-7,"c":2.5,"d":0.00001,"e":1e20,"f":0,"g":false}"#)]);
-        let got = render(&[a]);
-        assert!(got.contains(r#""args":{"a":1,"b":-7,"c":2.5,"d":1e-05,"e":1e+20,"f":0,"g":false}"#), "{got}");
+    fn numbers_keep_their_lexeme_as_python_json_does() {
+        // Each pair was rendered by transformers 5.24.1 (json.loads then tojson) for T.
+        for (lex, want) in [
+            ("1", "1"), ("-7", "-7"), ("0", "0"), ("-0", "0"), ("1.0", "1.0"), ("-0.0", "-0.0"), ("100.0", "100.0"),
+            ("1e2", "100.0"), ("1E2", "100.0"), ("1e+16", "1e+16"), ("1e20", "1e+20"), ("2.5", "2.5"), ("0.00001", "1e-05"),
+            ("0.1", "0.1"), ("1.50", "1.5"), ("1e-400", "0.0"), ("1e400", "Infinity"), ("-1e400", "-Infinity"),
+            ("123456789012345678", "123456789012345678"), ("100000000000000000000", "100000000000000000000"),
+            ("-9007199254740993", "-9007199254740993"),
+        ] {
+            let a = calls(vec![call("c", "f", &format!(r#"{{"a":{lex}}}"#))]);
+            let got = render(&[a]);
+            assert!(got.contains(&format!(r#""args":{{"a":{want}}}}}"#)), "{lex}: {got}");
+        }
+        // inside containers, in a tool declaration, and with object keys sorted around them
+        let a = calls(vec![call("c", "f", r#"{"b":[1.0,2,{"y":1e2,"x":3}],"a":-0}"#)]);
+        assert!(render(&[a]).contains(r#""args":{"a":0,"b":[1.0,2,{"y":100.0,"x":3}]}}"#));
+        let t = [ToolSpec { kind: None, name: "n".into(), description: None, parameters: Some(parse_json(r#"{"maximum":1.0,"minimum":0,"default":1e2}"#).unwrap()) }];
+        let got = render_chat(&[], &t, None).unwrap();
+        assert!(got.contains(r#""parameters":{"default":100.0,"maximum":1.0,"minimum":0}"#), "{got}");
+    }
+
+    #[test]
+    fn numbers_built_in_code_have_no_lexeme_and_print_as_ints_or_float_reprs() {
+        for (n, want) in [(1.0, "1"), (-7.0, "-7"), (0.0, "0"), (2.5, "2.5"), (1e20, "1e+20"), (0.00001, "1e-05")] {
+            let mut out = String::new();
+            json_num(n, None, &mut out);
+            assert_eq!(out, want, "{n:e}");
+        }
     }
 
     #[test]
     fn duplicate_object_keys_keep_the_first_slot_and_the_last_value() {
         // Python's dict does this for json.loads; JVal::Obj keeps both pairs.
         let args = JVal::Obj(vec![
-            ("z".into(), JVal::Num(1.0)),
-            ("a".into(), JVal::Num(2.0)),
-            ("z".into(), JVal::Num(3.0)),
+            ("z".into(), JVal::num(1.0)),
+            ("a".into(), JVal::num(2.0)),
+            ("z".into(), JVal::num(3.0)),
         ]);
         let a = calls(vec![ToolCall { id: None, name: "f".into(), arguments: args }]);
         assert!(render(&[a]).contains(r#""args":{"a":2,"z":3}}"#));
@@ -735,7 +763,7 @@ mod tests {
 
     #[test]
     fn falsy_arguments_render_as_an_empty_object() {
-        for v in [JVal::Null, JVal::Str(String::new()), JVal::Arr(vec![]), JVal::Obj(vec![]), JVal::Bool(false), JVal::Num(0.0)] {
+        for v in [JVal::Null, JVal::Str(String::new()), JVal::Arr(vec![]), JVal::Obj(vec![]), JVal::Bool(false), JVal::num(0.0)] {
             let a = calls(vec![ToolCall { id: None, name: "f".into(), arguments: v }]);
             assert!(render(&[a]).contains(r#""args":{}}"#));
         }
@@ -749,7 +777,7 @@ mod tests {
 
     #[test]
     fn non_object_arguments_are_rejected() {
-        let a = calls(vec![ToolCall { id: None, name: "f".into(), arguments: JVal::Arr(vec![JVal::Num(1.0)]) }]);
+        let a = calls(vec![ToolCall { id: None, name: "f".into(), arguments: JVal::Arr(vec![JVal::num(1.0)]) }]);
         assert!(err(&[a]).contains("must be an object"));
     }
 
