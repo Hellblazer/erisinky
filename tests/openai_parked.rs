@@ -54,7 +54,7 @@ fn a_swapped_back_context_prefills_what_a_live_one_would_and_replies_the_same() 
     let prompts = ServerPrompts { tk: tk.clone(), default_effort: Some(0.2) };
     let lines = Rc::new(RefCell::new(Vec::<String>::new()));
     let sink = lines.clone();
-    let opts = RealOptions { token_log: None, seed: 7, park_bytes: 3 << 30 };
+    let opts = RealOptions { token_log: None, seed: 7, park_bytes: 3 << 30, pin_head: true };
     let mut e = RealEngine::new(eng, tk, opts).unwrap().with_log(move |l| sink.borrow_mut().push(l.to_string()));
 
     let run = |e: &mut RealEngine, messages: &str| -> (String, String) {
@@ -81,7 +81,7 @@ fn a_swapped_back_context_prefills_what_a_live_one_would_and_replies_the_same() 
     let run_append = |e: &mut RealEngine, base: &[u32]| -> (String, String) {
         let ids: Vec<u32> = base.iter().chain(suffix.iter()).copied().collect();
         let req = parse_chat_request(br#"{"model":"m","messages":[{"role":"user","content":"x"}],"temperature":0,"max_tokens":24}"#).unwrap();
-        let prompt = Prompt { ids, max_tokens: 24, clamp: false };
+        let prompt = Prompt { ids, max_tokens: 24, clamp: false, head: 0 };
         let mut c = Collect::default();
         e.generate(&req, &prompt, &mut c).unwrap();
         let line = lines.borrow().last().cloned().unwrap();

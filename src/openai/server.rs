@@ -250,6 +250,10 @@ struct EngineGauges {
     park_skips: AtomicUsize,
     parked_bytes: AtomicUsize,
     parked_entries: AtomicUsize,
+    pins: AtomicUsize,
+    pin_restores: AtomicUsize,
+    pin_tokens: AtomicUsize,
+    pin_bytes: AtomicUsize,
 }
 
 impl StaticState {
@@ -279,18 +283,23 @@ impl StaticState {
         g.park_skips.store(s.park_skips, Ordering::Relaxed);
         g.parked_bytes.store(s.parked_bytes, Ordering::Relaxed);
         g.parked_entries.store(s.parked_entries, Ordering::Relaxed);
+        g.pins.store(s.pins, Ordering::Relaxed);
+        g.pin_restores.store(s.pin_restores, Ordering::Relaxed);
+        g.pin_tokens.store(s.pin_tokens, Ordering::Relaxed);
+        g.pin_bytes.store(s.pin_bytes, Ordering::Relaxed);
     }
 
     /// The body of `GET /health` once the model is loaded. `queue_depth` is the jobs waiting behind the running one.
     /// `engine_heartbeat_age_ms` is the time since the engine thread last showed life (an idle thread every
     /// `heartbeat_interval`, a running job on every delta): it grows during a prefill and when the engine hangs, and
-    /// `engine_busy` says whether a job is running. The counters are the prefix cache's (`prefix::PrefixStats`), the park counters and the store's bytes and entries (gj36.3.1) among them.
+    /// `engine_busy` says whether a job is running. The counters are the prefix cache's (`prefix::PrefixStats`), the park counters and the store's bytes and entries (gj36.3.1) among them, and the pinned head's counters, tokens and
+    /// bytes (bead eza3; its bytes are outside `parked_bytes`).
     fn health_json(&self, queue_depth: usize) -> String {
         let g = &self.gauges;
         let e = &g.engine;
         let age = self.now_ms().saturating_sub(g.heartbeat_ms.load(Ordering::Relaxed));
         format!(
-            r#"{{"status":"ok","queue_depth":{queue_depth},"engine_busy":{},"engine_heartbeat_age_ms":{age},"committed_tokens":{},"requests":{},"rollbacks":{},"exact_restores":{},"full_reprefills":{},"parks":{},"swaps":{},"evictions":{},"park_skips":{},"parked_bytes":{},"parked_entries":{}}}"#,
+            r#"{{"status":"ok","queue_depth":{queue_depth},"engine_busy":{},"engine_heartbeat_age_ms":{age},"committed_tokens":{},"requests":{},"rollbacks":{},"exact_restores":{},"full_reprefills":{},"parks":{},"swaps":{},"evictions":{},"park_skips":{},"parked_bytes":{},"parked_entries":{},"pins":{},"pin_restores":{},"pin_tokens":{},"pin_bytes":{}}}"#,
             g.busy.load(Ordering::Relaxed),
             e.committed.load(Ordering::Relaxed),
             e.requests.load(Ordering::Relaxed),
@@ -303,6 +312,10 @@ impl StaticState {
             e.park_skips.load(Ordering::Relaxed),
             e.parked_bytes.load(Ordering::Relaxed),
             e.parked_entries.load(Ordering::Relaxed),
+            e.pins.load(Ordering::Relaxed),
+            e.pin_restores.load(Ordering::Relaxed),
+            e.pin_tokens.load(Ordering::Relaxed),
+            e.pin_bytes.load(Ordering::Relaxed),
         )
     }
 }
@@ -936,12 +949,12 @@ fn chat(stream: &mut TcpStream, head: &mut Head, ctx: &Ctx) {
             return write_error(stream, 503, "server_error", "too many requests are being parsed; retry", &[("Retry-After", "1")]);
         };
         parse_chat_request(&body).and_then(|req| {
-            let ids = ctx.prompts.tokens(&req)?;
-            Ok((req, ids))
+            let (ids, head) = ctx.prompts.tokens_with_head(&req)?;
+            Ok((req, ids, head))
         })
     };
     drop(body);
-    let (req, ids) = match prepared {
+    let (req, ids, head) = match prepared {
         Ok(r) => {
             ctx.state.warn_ignored(&r.0.ignored);
             r
@@ -954,7 +967,7 @@ fn chat(stream: &mut TcpStream, head: &mut Head, ctx: &Ctx) {
     // The guard: before a single response byte, so an overflow is a 400 and not an error inside an open stream.
     let n_prompt = ids.len();
     let prompt = match Prompt::for_request(&req, ids, ctx.cfg.default_max_tokens, ctx.state.n_ctx) {
-        Ok(p) => p,
+        Ok(p) => p.with_head(head),
         Err(e) => {
             ctx.state.note_unserved(Outcome::Refused, Some(e.status), Some(n_prompt));
             return write_api_error(stream, &e);
@@ -2576,7 +2589,7 @@ mod tests {
         let mut cfg = test_cfg();
         cfg.heartbeat_interval = ms(50);
         let engine = Arc::new(FakeEngine::new(secs(60)));
-        engine.set_stats(EngineStats { committed_tokens: 1234, requests: 5, rollbacks: 2, exact_restores: 3, full_reprefills: 1, parks: 4, swaps: 3, evictions: 2, park_skips: 1, parked_bytes: 1_234_567_890_123, parked_entries: 2 });
+        engine.set_stats(EngineStats { committed_tokens: 1234, requests: 5, rollbacks: 2, exact_restores: 3, full_reprefills: 1, parks: 4, swaps: 3, evictions: 2, park_skips: 1, parked_bytes: 1_234_567_890_123, parked_entries: 2, pins: 6, pin_restores: 7, pin_tokens: 41_937, pin_bytes: 172_573_748 });
         let srv = start(cfg, true, engine.clone());
         let addr = srv.local_addr();
         // idle: nothing queued, the engine alive, the counters as the engine published them at start
@@ -2589,6 +2602,7 @@ mod tests {
         assert_eq!((num_of(&h, "rollbacks"), num_of(&h, "exact_restores"), num_of(&h, "full_reprefills")), (2, 3, 1));
         assert_eq!((num_of(&h, "parks"), num_of(&h, "swaps"), num_of(&h, "evictions"), num_of(&h, "park_skips")), (4, 3, 2, 1), "{h:?}");
         assert_eq!((num_of(&h, "parked_bytes"), num_of(&h, "parked_entries")), (1_234_567_890_123, 2), "{h:?}");
+        assert_eq!((num_of(&h, "pins"), num_of(&h, "pin_restores"), num_of(&h, "pin_tokens"), num_of(&h, "pin_bytes")), (6, 7, 41_937, 172_573_748), "{h:?}");
         assert!(matches!(h.get("engine_busy"), Some(crate::multistream::JVal::Bool(false))), "{h:?}");
         assert!(num_of(&h, "engine_heartbeat_age_ms") < 250, "an idle engine ticks every 50 ms: {h:?}");
 

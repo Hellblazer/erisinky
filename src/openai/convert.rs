@@ -82,6 +82,13 @@ pub fn render_prompt_segments_with(req: &ChatRequest, default_effort: Option<f64
     render::render_segments(&messages, &tools, effort.as_ref()).map_err(|e| ApiError::invalid_request(e.0))
 }
 
+/// `render_prompt_segments_with` and the number of leading segments that are the head of the prompt (the tool
+/// declaration, `render::render_segments_head`).
+pub fn render_prompt_segments_head_with(req: &ChatRequest, default_effort: Option<f64>) -> Result<(Vec<Segment>, usize), ApiError> {
+    let (messages, tools, effort) = render_input_with(req, default_effort)?;
+    render::render_segments_head(&messages, &tools, effort.as_ref()).map_err(|e| ApiError::invalid_request(e.0))
+}
+
 /// The prompt text for a request as one string, for text comparison; `render_prompt_segments` joined.
 pub fn render_prompt(req: &ChatRequest) -> Result<String, ApiError> {
     render_prompt_segments(req).map(|s| render::segments_text(&s))
@@ -96,6 +103,14 @@ pub fn prompt_tokens(tk: &Tokenizer, req: &ChatRequest) -> Result<Vec<u32>, ApiE
 /// `prompt_tokens` with a server-default effort (`render_input_with`).
 pub fn prompt_tokens_with(tk: &Tokenizer, req: &ChatRequest, default_effort: Option<f64>) -> Result<Vec<u32>, ApiError> {
     render_prompt_segments_with(req, default_effort).map(|s| render::tokenize_segments(tk, &s))
+}
+
+/// `prompt_tokens_with` and the length in tokens of the head of the prompt: the first `n` ids are the tool declaration
+/// which every conversation of a client that sends the same tools shares (bead eza3). The ids are those of
+/// `prompt_tokens_with`.
+pub fn prompt_tokens_head_with(tk: &Tokenizer, req: &ChatRequest, default_effort: Option<f64>) -> Result<(Vec<u32>, usize), ApiError> {
+    let (segs, head) = render_prompt_segments_head_with(req, default_effort)?;
+    Ok(render::tokenize_segments_head(tk, &segs, head))
 }
 
 fn role(r: request::Role) -> Role {

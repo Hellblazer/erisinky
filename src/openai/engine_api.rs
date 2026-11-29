@@ -68,6 +68,12 @@ pub struct EngineStats {
     /// Bytes the parked contexts hold now, and how many there are.
     pub parked_bytes: usize,
     pub parked_entries: usize,
+    /// The pinned head (bead eza3, `prefix::PrefixCache`): snapshots taken, requests served from it, and the tokens
+    /// and host bytes it holds now (0 when there is none). Its bytes are not in `parked_bytes`.
+    pub pins: usize,
+    pub pin_restores: usize,
+    pub pin_tokens: usize,
+    pub pin_bytes: usize,
 }
 
 /// What a running job sees of its client. Both methods are cheap and never block.
@@ -591,6 +597,8 @@ pub struct FakeContext {
     refuse_restore: bool,
     fail_prefill: bool,
     fail_exchange: bool,
+    fail_snapshot: bool,
+    snapshot_skew: usize,
     kv_per_token: usize,
     snap_size: usize,
 }
@@ -615,6 +623,8 @@ impl FakeContext {
             refuse_restore: false,
             fail_prefill: false,
             fail_exchange: false,
+            fail_snapshot: false,
+            snapshot_skew: 0,
             kv_per_token: 10,
             snap_size: 100,
         }
@@ -631,6 +641,17 @@ impl FakeContext {
     /// Make every `exchange_kv` fail without changing anything.
     pub fn fail_exchange(&mut self, yes: bool) {
         self.fail_exchange = yes;
+    }
+
+    /// Make every `snapshot` fail (the engine cannot make one).
+    pub fn fail_snapshot(&mut self, yes: bool) {
+        self.fail_snapshot = yes;
+    }
+
+    /// Make every `snapshot` report a position `n` past the context's own (0 is honest), as an engine that moved on
+    /// between the prefill and the snapshot would.
+    pub fn skew_snapshot_pos(&mut self, n: usize) {
+        self.snapshot_skew = n;
     }
 
     /// Everything the context received, in order.
@@ -740,11 +761,14 @@ impl EngineContext for FakeContext {
 
     fn snapshot(&mut self) -> Result<FakeSnapshot, CtxError> {
         self.calls.push(CtxCall::Snapshot);
+        if self.fail_snapshot {
+            return Err(CtxError::new("snapshot failed"));
+        }
         let live = self.count.live.get() + 1;
         self.count.live.set(live);
         self.count.peak.set(self.count.peak.get().max(live));
         let logits = if self.carry_logits && self.logits_valid() { self.logits } else { None };
-        Ok(FakeSnapshot { pos: self.kv.len(), rec: self.rec, logits, size: self.snap_size, count: self.count.clone() })
+        Ok(FakeSnapshot { pos: self.kv.len() + self.snapshot_skew, rec: self.rec, logits, size: self.snap_size, count: self.count.clone() })
     }
 
     fn restore(&mut self, s: &FakeSnapshot) -> Result<(), CtxError> {
@@ -858,6 +882,13 @@ impl PromptTokens for ServerPrompts {
     fn tokens(&self, req: &ChatRequest) -> Result<Vec<u32>, ApiError> {
         match self.tk.get() {
             Some(tk) => super::convert::prompt_tokens_with(tk, req, self.default_effort),
+            None => Err(server_error(503, "model is not loaded yet")),
+        }
+    }
+
+    fn tokens_with_head(&self, req: &ChatRequest) -> Result<(Vec<u32>, usize), ApiError> {
+        match self.tk.get() {
+            Some(tk) => super::convert::prompt_tokens_head_with(tk, req, self.default_effort),
             None => Err(server_error(503, "model is not loaded yet")),
         }
     }
@@ -1248,6 +1279,8 @@ pub struct RealOptions {
     pub seed: u64,
     /// Bytes of host memory for parked contexts (gj36.3.1, `--park-bytes`); 0 turns parking off.
     pub park_bytes: usize,
+    /// Keep a snapshot at the end of the tool declaration (bead eza3, `--no-pin-head` turns it off).
+    pub pin_head: bool,
 }
 
 /// The `EngineApi` of `serve-openai`: prefix reuse over an `EngineCtx`, then `Session::generate` into the sink.
@@ -1278,7 +1311,7 @@ impl RealEngine {
             specials,
             // The cache's own per-request line is silenced: this engine writes one line per request, with the
             // generation fields the cache does not know (`request_line`).
-            cache: PrefixCache::new(|_| {}).with_parking(opts.park_bytes, |l| eprintln!("[inkling] {l}")),
+            cache: PrefixCache::new(|_| {}).with_parking(opts.park_bytes, |l| eprintln!("[inkling] {l}")).with_pin(opts.pin_head),
             opts,
             next_id: 0,
             log: Box::new(|l| eprintln!("[inkling] {l}")),
@@ -1304,6 +1337,7 @@ impl RealEngine {
     pub fn forget(&mut self) {
         self.cache.invalidate();
         self.cache.clear_parked();
+        self.cache.clear_pin();
     }
 
     fn fail(&mut self, id: &str, prompt_tokens: usize, e: ApiError) -> ApiError {
@@ -1335,6 +1369,10 @@ impl EngineApi for RealEngine {
             park_skips: s.park_skips,
             parked_bytes: self.cache.parked_bytes(),
             parked_entries: self.cache.parked_len(),
+            pins: s.pins,
+            pin_restores: s.pin_restores,
+            pin_tokens: self.cache.pin_tokens(),
+            pin_bytes: self.cache.pin_bytes(),
         }
     }
 
@@ -1347,7 +1385,7 @@ impl EngineApi for RealEngine {
         // Prefix reuse. `fit` runs once the plan is chosen and before the engine is touched, with the position and
         // suffix the plan leaves; its last answer is the budget to generate under.
         let mut budget = 0usize;
-        let prepared = self.cache.prepare_guarded(&mut self.ctx, &id, &prompt.ids, &mut |n_past, new| {
+        let prepared = self.cache.prepare_guarded_headed(&mut self.ctx, &id, &prompt.ids, prompt.head, &mut |n_past, new| {
             budget = prompt.fit(n_past, new, max_ctx)?;
             Ok(())
         });

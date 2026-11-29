@@ -92,9 +92,49 @@
 //! `evict req=N tokens=T bytes=B total_bytes=B entries=E`,
 //! `park_skip req=N tokens=T bytes=B cap=C reason=<short|too_big|no_logits|snapshot_failed|export_failed>`.
 //!
-//! What it does not do: a context is parked whole, so a new conversation that shares only a head (a system prompt and
-//! tools) with another still pays a full prefill. The conv state at the end of the head is in no snapshot, and parked
-//! K/V without it cannot be resumed from (bead eza3, a checkpoint at the head, is the answer to that).
+//! What it does not do: a context is parked whole, so a new conversation that shares only a head (the tools) with
+//! another one still pays a full prefill, unless the pin below holds that head.
+//!
+//! # The pinned head (bead eza3)
+//! G2e measured that each new qwen-code session re-prefilled its whole 45K-token prompt (63 to 78 s) although 41,937 of
+//! those tokens matched the live context: the conv state at the end of that shared head is in no checkpoint (they sit
+//! at prompt ends) and cannot be rewound to. One snapshot, taken at the end of the head, is what a new session
+//! needs. With `with_pin(true)` the cache keeps one:
+//! - What the head is. The request's `head` (`prepare_headed`, `guard::Prompt::head`) is the length in tokens of its
+//!   tool declaration, an exact boundary that `render::render_segments_head` knows. It is not the system message:
+//!   qwen-code puts per-session text there (measured on the three captured sessions: they share 41,925 tokens, of which
+//!   the tool declaration is 41,476). The pin's own tokens are what is compared, never the request's idea of its head, so a
+//!   head that differs in any token, a tool added or reordered, is not restored.
+//! - When it is taken. By the prefill that crosses the head's end (`start < head <= len`) when the pin does not already
+//!   hold those tokens: that prefill is made in two calls, `req[start..head]`, a snapshot, `req[head..]`. A head shorter
+//!   than `MIN_PIN_TOKENS` is not pinned. A different head replaces the pin (one slot: the old snapshot is dropped
+//!   once the new one is made and checked; if the engine cannot make it, or it is at another position, the old pin
+//!   stays) and is logged (`pin ... replaced=T`).
+//! - How it is used. As one more checkpoint, at position `h = pin.tokens.len()`, in the plan of every context (the live
+//!   one and each parked one) for a request that starts with the pinned tokens (`infos_with_pin`). `plan` takes a
+//!   checkpoint only at or before the lcp of the context and the request, and that is the rule that makes it safe: the
+//!   pin holds the recurrent state and the logits at `h` and no K/V, so it can serve only a context whose first `h`
+//!   tokens are the request's, whose K/V rows `0..h` are then the right ones. A decoy that overwrote them gets no plan
+//!   from it. A pin restore is `restore(pin)`, then `truncate(h)`, then a prefill from `h`, the same order as any
+//!   rollback (conv state cannot be rewound, so the snapshot comes before the position moves). For a parked context
+//!   the cost comparison of `route` includes the pin, so it can win the swap, and `apply` then restores the pin on it.
+//! - What it displaces. The restore overwrites the live context's rows past `h`, so, as for a full re-prefill, the live
+//!   context is parked first (`Route::ParkThenStay`) and switching back to it is a swap. A pin restore is a new
+//!   conversation, not a rollback: `PrefixReport::rollback` is `None`, `PrefixStats::pin_restores` counts it (not
+//!   `rollbacks`) and the request line says `pinned=yes`.
+//! - What it costs. One snapshot, about 164 MiB, plus 4 bytes a head token, held outside the parked-context cap
+//!   (`pin_bytes`, `/health` `pin_bytes`): it is a fixed single entry that must not be evicted by the LRU, and counting
+//!   it against `--park-bytes` would only shrink the store by the same amount. Peak: the pin, the two checkpoints, and
+//!   during a swap the live tip, so at most four snapshots (five for the moment a new head's snapshot is made while the old
+//!   pin is held). `with_pin(false)` (`--no-pin-head`) takes none and splits
+//!   no prefill. An engine that refuses the restore drops the pin (`pin_drop`) and the request is served by a full
+//!   prefill, which takes a new one.
+//! - What it does not do: serve a context that holds no rows of the head (nothing live or parked starts with it: the
+//!   first session after a restart, or after another head replaced the pin), or a client whose tools differ from
+//!   session to session.
+//!
+//! Event lines, with the park ones: `pin req=N tokens=T bytes=B replaced=T0 ms=M` (taken; `replaced` is the tokens of
+//! the pin it displaced, 0 for none) and `pin_drop req=N tokens=T reason=restore_refused`.
 //!
 //! The pure decisions (`common_prefix`, `plan`) need no engine. `PrefixCache` drives an `EngineContext`.
 
@@ -102,6 +142,23 @@ use super::engine_api::{CtxError, EngineContext, SnapshotInfo};
 use super::parked::{Checkpoint, Parked, ParkedLru, MIN_PARK_TOKENS, TOKEN_BYTES};
 use super::request::ApiError;
 use std::time::Instant;
+
+/// A head shorter than this is not pinned: re-prefilling it costs under three seconds (2,048 tokens at 762 tok/s) and
+/// a snapshot is about 164 MiB. The same floor as `MIN_PARK_TOKENS`.
+pub const MIN_PIN_TOKENS: usize = 2048;
+
+/// The pinned head (bead eza3): a snapshot (conv state, window ring, logits) taken at the end of the head of a prompt,
+/// with the head's tokens. One of these serves every conversation that starts with the same tokens.
+struct Pin<S> {
+    tokens: Vec<u32>,
+    snap: S,
+}
+
+impl<S: SnapshotInfo> Pin<S> {
+    fn bytes(&self) -> usize {
+        self.snap.size() + self.tokens.len() * TOKEN_BYTES
+    }
+}
 
 /// Length of the longest common prefix of `a` and `b`.
 pub fn common_prefix(a: &[u32], b: &[u32]) -> usize {
@@ -127,8 +184,10 @@ fn infos<S: SnapshotInfo>(cks: &[Checkpoint<S>]) -> Vec<CkInfo> {
 enum Route {
     /// Carry on with the live context.
     Stay,
-    /// The live context is about to be overwritten by a full re-prefill: park it first, if it is worth it.
-    ParkThenStay,
+    /// The live context is about to be overwritten, by a full re-prefill or by another conversation's tail after the
+    /// pinned head: park it first, if it is worth it. `at` is where the plan then starts prefilling (0 for a full
+    /// re-prefill, the head's end for a restore of the pin).
+    ParkThenStay { at: usize },
     /// Swap the parked context at this index (oldest is 0) in for the live one, which is parked if it is worth it.
     /// `at` is where the swapped-in context's plan starts prefilling.
     Swap { idx: usize, at: usize },
@@ -214,6 +273,11 @@ pub struct PrefixReport {
     pub full_reprefill: bool,
     /// A parked context was swapped in for this request (gj36.3.1): `committed` and `lcp` are the swapped-in context's.
     pub swapped: bool,
+    /// The context was brought back to the end of the pinned head (bead eza3): a new conversation that starts with the
+    /// head another one left in the context (or in a parked one) prefills only what follows it. Not a rollback (it
+    /// is a different conversation, so `rollback` is `None` and it is not in `PrefixStats::rollbacks`) and not a full
+    /// re-prefill.
+    pub pin_restored: bool,
     pub logits: LogitsSource,
 }
 
@@ -254,6 +318,10 @@ pub struct PrefixStats {
     pub evictions: usize,
     /// Live contexts that were not parked: too short, too big for the cap, or without usable state.
     pub park_skips: usize,
+    /// Head snapshots taken (bead eza3), the first one and every replacement when a request's head differs.
+    pub pins: usize,
+    /// Requests served from the pinned head: restored to its end, the tail prefilled.
+    pub pin_restores: usize,
 }
 
 pub struct PrefixCache<S> {
@@ -267,6 +335,10 @@ pub struct PrefixCache<S> {
     /// Contexts set aside while another one is live (gj36.3.1); empty and off unless `with_parking` was called.
     parked: ParkedLru<S>,
     park_log: Box<dyn FnMut(&str)>,
+    /// Pinned-head snapshots are taken only when this is on (`with_pin`).
+    pin_on: bool,
+    /// The snapshot at the end of the shared head (bead eza3); outside the parked-context cap.
+    pin: Option<Pin<S>>,
 }
 
 impl<S: SnapshotInfo> PrefixCache<S> {
@@ -280,7 +352,34 @@ impl<S: SnapshotInfo> PrefixCache<S> {
             log: Box::new(log),
             parked: ParkedLru::new(0),
             park_log: Box::new(|_| {}),
+            pin_on: false,
+            pin: None,
         }
+    }
+
+    /// Turn the pinned head on or off (bead eza3, module doc "The pinned head"). Off drops a pin already held.
+    pub fn with_pin(mut self, on: bool) -> Self {
+        self.pin_on = on;
+        if !on {
+            self.pin = None;
+        }
+        self
+    }
+
+    /// Tokens in the pinned head, 0 when there is none.
+    pub fn pin_tokens(&self) -> usize {
+        self.pin.as_ref().map_or(0, |p| p.tokens.len())
+    }
+
+    /// Host bytes the pin holds (its snapshot and its token list), 0 when there is none. Not part of `parked_bytes`:
+    /// it is a fixed one-entry overhead outside the parked-context cap.
+    pub fn pin_bytes(&self) -> usize {
+        self.pin.as_ref().map_or(0, Pin::bytes)
+    }
+
+    /// Drop the pin.
+    pub fn clear_pin(&mut self) {
+        self.pin = None;
     }
 
     /// Turn parking on: a byte-capped LRU of parked contexts (`cap` bytes, 0 keeps it off) with one `log` line per
@@ -342,7 +441,14 @@ impl<S: SnapshotInfo> PrefixCache<S> {
     /// were computed or restored). The caller generates, then calls `finish` (or `invalidate` when the engine
     /// failed). On `Err` the cache has already invalidated itself.
     pub fn prepare<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, req_id: &str, req: &[u32]) -> Result<PrefixReport, CtxError> {
-        self.prepare_guarded(ctx, req_id, req, &mut |_, _| Ok(())).map_err(|e| match e {
+        self.prepare_headed(ctx, req_id, req, 0)
+    }
+
+    /// `prepare` for a request whose first `head` tokens are the head of its prompt (the tool declaration and the leading
+    /// system messages, `guard::Prompt::head`; 0 when it has none). A prefill that crosses the head's end snapshots there
+    /// (module doc, "The pinned head").
+    pub fn prepare_headed<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, req_id: &str, req: &[u32], head: usize) -> Result<PrefixReport, CtxError> {
+        self.prepare_guarded_headed(ctx, req_id, req, head, &mut |_, _| Ok(())).map_err(|e| match e {
             PrepareError::Ctx(e) => e,
             PrepareError::Guard(e) => CtxError::new(e.message),
         })
@@ -358,6 +464,18 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         req: &[u32],
         fit: &mut dyn FnMut(usize, usize) -> Result<(), ApiError>,
     ) -> Result<PrefixReport, PrepareError> {
+        self.prepare_guarded_headed(ctx, req_id, req, 0, fit)
+    }
+
+    /// `prepare_guarded` with the request's head length (`prepare_headed`).
+    pub fn prepare_guarded_headed<C: EngineContext<Snapshot = S>>(
+        &mut self,
+        ctx: &mut C,
+        req_id: &str,
+        req: &[u32],
+        head: usize,
+        fit: &mut dyn FnMut(usize, usize) -> Result<(), ApiError>,
+    ) -> Result<PrefixReport, PrepareError> {
         if req.is_empty() {
             return Err(PrepareError::Ctx(CtxError::new("empty prompt")));
         }
@@ -370,41 +488,45 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         let route = self.route(req, common_prefix(&self.committed, req));
         match route {
             Route::Swap { at, .. } => fit(at, req.len() - at).map_err(PrepareError::Guard)?,
-            Route::ParkThenStay => fit(0, req.len()).map_err(PrepareError::Guard)?,
+            Route::ParkThenStay { at } => fit(at, req.len() - at).map_err(PrepareError::Guard)?,
             Route::Stay => {}
         }
         let swapped = matches!(route, Route::Swap { .. });
         match route {
             Route::Swap { idx, at } => self.swap_in(ctx, idx, at, req, req_id).map_err(PrepareError::Ctx)?,
-            Route::ParkThenStay => self.park_live(ctx, req_id),
+            Route::ParkThenStay { .. } => self.park_live(ctx, req_id),
             Route::Stay => {}
         }
         // From here on the live context is the one the plan runs on: after a swap, the swapped-in one, so `committed`
         // and `lcp` in the report describe it.
         let before = self.committed.len();
         let lcp = common_prefix(&self.committed, req);
-        match self.apply(ctx, req, lcp, fit) {
-            Ok((start, plan)) => {
+        match self.apply(ctx, req_id, req, lcp, head, fit) {
+            Ok((start, plan, via_pin)) => {
                 // A restore at the request's very end prefills nothing: the prompt is unchanged and only the
-                // generation after it is given up. That is a retry, not a rollback.
-                let exact = matches!(plan, Plan::Rollback { .. }) && start == req.len();
+                // generation after it is given up. That is a retry, not a rollback. A restore of the pinned head is
+                // neither (it is a new conversation), and it counts apart.
+                let restored_only = matches!(plan, Plan::Rollback { .. }) && start == req.len();
+                let exact = restored_only && !via_pin;
                 let report = PrefixReport {
                     prompt_tokens: req.len(),
                     prefilled_tokens: req.len() - start,
                     committed: before,
                     lcp,
                     rollback: match plan {
-                        Plan::Rollback { pos } if !exact => Some(before - pos),
+                        Plan::Rollback { pos } if !exact && !via_pin => Some(before - pos),
                         _ => None,
                     },
                     restore_exact: exact,
                     full_reprefill: plan == Plan::Full,
                     swapped,
-                    logits: if exact { LogitsSource::Restored } else { LogitsSource::Live },
+                    pin_restored: via_pin,
+                    logits: if restored_only { LogitsSource::Restored } else { LogitsSource::Live },
                 };
                 self.stats.requests += 1;
                 match plan {
                     Plan::Cold => self.stats.cold_starts += 1,
+                    Plan::Rollback { .. } if via_pin => self.stats.pin_restores += 1,
                     Plan::Rollback { .. } if exact => self.stats.exact_restores += 1,
                     Plan::Rollback { .. } => self.stats.rollbacks += 1,
                     Plan::Full => self.stats.full_reprefills += 1,
@@ -429,26 +551,50 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         (self.park_log)(&line);
     }
 
+    /// The head length of the pin when `req` starts with the pinned tokens, else `None`: the pin describes `req`'s first
+    /// `h` tokens and may be restored for it, whatever the request's own idea of its head is.
+    fn pin_for(&self, req: &[u32]) -> Option<usize> {
+        let p = self.pin.as_ref()?;
+        let h = p.tokens.len();
+        (req.len() >= h && common_prefix(&p.tokens, req) == h).then_some(h)
+    }
+
+    /// The checkpoints of a context as `plan` sees them, with the pinned head as one more when `req` starts with it. Whether
+    /// this context can use it is `plan`'s own rule for every checkpoint, `pos <= lcp`: the context shares the pinned
+    /// tokens with the request, so it holds their full-attention K/V rows (the pin holds the recurrent state at `h` and
+    /// nothing else), and a context that does not, a decoy that overwrote them, gets no plan from it.
+    fn infos_with_pin(&self, cks: &[Checkpoint<S>], pin_h: Option<usize>) -> Vec<CkInfo> {
+        let mut v = infos(cks);
+        if let (Some(h), Some(p)) = (pin_h, self.pin.as_ref()) {
+            v.push(CkInfo { pos: h, logits: p.snap.has_logits() });
+        }
+        v
+    }
+
     /// Decide what to do about the live context (module doc, "Parked contexts"). A parked context is swapped in when
     /// the plan it gives prefills strictly fewer tokens than the live one's plan; among those, the fewest, then the
     /// longest shared prefix, then the most recently parked. Tokens only, never a session id. When no parked context
-    /// is better and the live one is about to be overwritten by a full re-prefill, it is parked first. A rollback is
-    /// the same conversation going back inside its last turn, so it parks nothing.
+    /// is better and the live one is about to be overwritten by a full re-prefill, or by the tail of another
+    /// conversation after the pinned head, it is parked first. A rollback is the same conversation going back inside
+    /// its last turn, so it parks nothing. The pinned head is a checkpoint for any context that holds its rows.
     fn route(&self, req: &[u32], lcp: usize) -> Route {
-        let live = plan(self.committed.len(), lcp, req.len(), &infos(&self.cks));
+        let pin_h = self.pin_for(req);
+        let live = plan(self.committed.len(), lcp, req.len(), &self.infos_with_pin(&self.cks, pin_h));
         let live_cost = req.len() - plan_start(live, req.len());
         let mut best: Option<(usize, usize, usize, usize)> = None; // cost, shared prefix, index, start
         for (i, e) in self.parked.iter().enumerate() {
             let l = common_prefix(&e.tokens, req);
-            let at = plan_start(plan(e.tokens.len(), l, req.len(), &infos(&e.cks)), req.len());
+            let at = plan_start(plan(e.tokens.len(), l, req.len(), &self.infos_with_pin(&e.cks, pin_h)), req.len());
             let cost = req.len() - at;
             if cost < live_cost && best.map_or(true, |(bc, bl, _, _)| cost < bc || (cost == bc && l >= bl)) {
                 best = Some((cost, l, i, at));
             }
         }
+        // the live context's rows past the head are about to be overwritten by another conversation's tail
+        let to_pin = matches!(live, Plan::Rollback { pos } if Some(pos) == pin_h && !self.cks.iter().any(|c| c.pos == pos));
         match best {
             Some((_, _, idx, at)) => Route::Swap { idx, at },
-            None if live == Plan::Full && !self.committed.is_empty() => Route::ParkThenStay,
+            None if (live == Plan::Full || to_pin) && !self.committed.is_empty() => Route::ParkThenStay { at: plan_start(live, req.len()) },
             None => Route::Stay,
         }
     }
@@ -586,25 +732,24 @@ impl<S: SnapshotInfo> PrefixCache<S> {
     }
 
     /// Lifecycle steps 1 and 2: drop what the request makes untrue, restore, prefill. Returns the position the
-    /// prefill started at (the request length when there was none) and the plan that was followed.
+    /// prefill started at (the request length when there was none), the plan that was followed and whether the restore
+    /// was the pinned head's.
     fn apply<C: EngineContext<Snapshot = S>>(
         &mut self,
         ctx: &mut C,
+        req_id: &str,
         req: &[u32],
         lcp: usize,
+        head: usize,
         fit: &mut dyn FnMut(usize, usize) -> Result<(), ApiError>,
-    ) -> Result<(usize, Plan), PrepareError> {
+    ) -> Result<(usize, Plan, bool), PrepareError> {
         loop {
-            let infos: Vec<CkInfo> = self.cks.iter().map(|c| CkInfo { pos: c.pos, logits: c.snap.has_logits() }).collect();
+            let infos = self.infos_with_pin(&self.cks, self.pin_for(req));
             let p = plan(self.committed.len(), lcp, req.len(), &infos);
             // Where the context will be once the plan is applied, so what the guard counts is the suffix after it.
-            let at = match p {
-                Plan::Same => req.len(),
-                Plan::Append { from } => from,
-                Plan::Cold | Plan::Full => 0,
-                Plan::Rollback { pos } => pos,
-            };
+            let at = plan_start(p, req.len());
             fit(at, req.len() - at).map_err(PrepareError::Guard)?;
+            let mut via_pin = false;
             let start = match p {
                 Plan::Same => req.len(),
                 Plan::Append { from } => from,
@@ -615,11 +760,23 @@ impl<S: SnapshotInfo> PrefixCache<S> {
                     0
                 }
                 Plan::Rollback { pos } => {
-                    let i = self.cks.iter().position(|c| c.pos == pos).expect("planned checkpoint is held");
-                    if ctx.restore(&self.cks[i].snap).is_err() {
-                        // All or nothing: the engine is as it was. Lose this checkpoint and plan again.
-                        self.cks.remove(i);
-                        continue;
+                    if let Some(i) = self.cks.iter().position(|c| c.pos == pos) {
+                        if ctx.restore(&self.cks[i].snap).is_err() {
+                            // All or nothing: the engine is as it was. Lose this checkpoint and plan again.
+                            self.cks.remove(i);
+                            continue;
+                        }
+                    } else {
+                        // The pinned head: the context holds its K/V rows (`infos_with_pin`), and the recurrent state
+                        // comes from the pin.
+                        let pin = self.pin.as_ref().expect("a rollback to no checkpoint of the context is to the pin");
+                        if ctx.restore(&pin.snap).is_err() {
+                            let tokens = pin.tokens.len();
+                            self.pin = None;
+                            self.event(format!("pin_drop req={req_id} tokens={tokens} reason=restore_refused"));
+                            continue;
+                        }
+                        via_pin = true;
                     }
                     // Recurrent state is now that of position `pos`; only now may the position go back to it.
                     ctx.truncate(pos);
@@ -629,10 +786,38 @@ impl<S: SnapshotInfo> PrefixCache<S> {
                 }
             };
             if start < req.len() {
-                ctx.prefill(&req[start..], start).map_err(PrepareError::Ctx)?;
+                self.prefill_from(ctx, req_id, req, start, head)?;
             }
-            return Ok((start, p));
+            return Ok((start, p, via_pin));
         }
+    }
+
+    /// Prefill `req[start..]`. When that crosses the end of the request's head, and the pin does not already hold this
+    /// head, it is done in two calls with a snapshot between them: the pin (module doc, "The pinned head"). A
+    /// snapshot the engine cannot make leaves the pin as it was and the prefill goes on.
+    fn prefill_from<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, req_id: &str, req: &[u32], start: usize, head: usize) -> Result<(), PrepareError> {
+        let crosses = self.pin_on && head >= MIN_PIN_TOKENS && start < head && head <= req.len();
+        if !crosses || self.pin.as_ref().is_some_and(|p| p.tokens == req[..head]) {
+            return ctx.prefill(&req[start..], start).map_err(PrepareError::Ctx);
+        }
+        let t0 = Instant::now();
+        ctx.prefill(&req[start..head], start).map_err(PrepareError::Ctx)?;
+        // The old pin stays until the new snapshot is made and checked: one the engine cannot make, or one at another
+        // position, leaves it as it was. For that moment there are two (one more snapshot, about 164 MiB).
+        if let Ok(snap) = ctx.snapshot() {
+            if snap.pos() == head {
+                let replaced = self.pin.as_ref().map_or(0, |p| p.tokens.len());
+                let pin = Pin { tokens: req[..head].to_vec(), snap };
+                let bytes = pin.bytes();
+                self.pin = Some(pin);
+                self.stats.pins += 1;
+                self.event(format!("pin req={req_id} tokens={head} bytes={bytes} replaced={replaced} ms={}", t0.elapsed().as_millis()));
+            }
+        }
+        if head < req.len() {
+            ctx.prefill(&req[head..], head).map_err(PrepareError::Ctx)?;
+        }
+        Ok(())
     }
 
     /// Lifecycle step 3. `prev` is the latest checkpoint below the request's end; everything else is dropped before
@@ -1734,9 +1919,9 @@ mod parked_tests {
 
     #[test]
     fn a_new_conversation_that_shares_only_a_head_with_a_parked_one_still_pays_a_full_prefill() {
-        // The measured case of G1d: a new qwen-code session shares its system prompt and tools with the cache but
-        // has no checkpoint inside that head. A parked context does not help (the conv state at the end of the head
-        // is nowhere), only a checkpoint at the head does (bead eza3). This pins the limit.
+        // The measured case of G1d: a new qwen-code session shares its tools with the cache but has no checkpoint
+        // inside that head. A parked context does not help (the conv state at the end of the head is nowhere), only a
+        // snapshot at the head does (the pin, bead eza3, off in this rig). This is the limit without it.
         let mut rig = Rig::new(1 << 20);
         let head: Vec<u32> = (0..2500).map(|i| 7_000_000 + i).collect();
         let (mut a, mut b) = (Conv::new(1), Conv::new(2));
@@ -2065,5 +2250,508 @@ mod parked_tests {
             rig.turn(&mut b, FIRST, GEN);
             assert_eq!(rig.cache.parked_tokens().len(), parked as usize, "a context of {n} tokens");
         }
+    }
+}
+
+/// The pinned head (bead eza3): one snapshot at the end of the tool declaration, restored for any conversation that
+/// starts with the same tokens and whose context (live or parked) holds their K/V rows.
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+    use crate::openai::engine_api::{CtxCall, FakeContext, FakeSnapshot};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const KV: usize = 10;
+    const SNAP: usize = 100;
+    /// Tokens in the shared head: past `MIN_PIN_TOKENS` and `MIN_PARK_TOKENS`.
+    const HEAD: usize = 3000;
+    const TAIL: usize = 500;
+    const USER: usize = 200;
+    const GEN: usize = 50;
+
+    /// A head of `n` tokens. `tag` makes a different head (a different tools list); `at` flips the token at that index.
+    fn head(tag: u32, n: usize) -> Vec<u32> {
+        (0..n as u32).map(|i| 5_000_000 + tag * 100_000 + i).collect()
+    }
+
+    /// One conversation: the head every conversation of the client shares, then tokens of its own.
+    struct Sess {
+        id: u32,
+        head: Vec<u32>,
+        history: Vec<u32>,
+        next: u32,
+    }
+
+    impl Sess {
+        fn new(id: u32, head: Vec<u32>) -> Sess {
+            Sess { id, head, history: Vec::new(), next: 0 }
+        }
+        fn fresh(&mut self, n: usize) -> Vec<u32> {
+            let v: Vec<u32> = (0..n as u32).map(|i| self.id * 1_000_000 + self.next + i).collect();
+            self.next += n as u32;
+            v
+        }
+        /// The next request: the history (the head and what followed) and `user` new tokens.
+        fn request(&mut self, user: usize) -> Vec<u32> {
+            let mut r = if self.history.is_empty() { self.head.clone() } else { self.history.clone() };
+            r.extend(self.fresh(user));
+            r
+        }
+    }
+
+    struct Rig {
+        ctx: FakeContext,
+        cache: PrefixCache<FakeSnapshot>,
+        events: Rc<RefCell<Vec<String>>>,
+        next_req: u32,
+    }
+
+    impl Rig {
+        /// Parking with `cap` bytes (0 = off), the pin on or off.
+        fn new(cap: usize, pin: bool) -> Rig {
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let sink = events.clone();
+            Rig {
+                ctx: FakeContext::new().with_sizes(KV, SNAP),
+                cache: PrefixCache::new(|_| {}).with_parking(cap, move |l| sink.borrow_mut().push(l.to_string())).with_pin(pin),
+                events,
+                next_req: 0,
+            }
+        }
+
+        /// One request of `s` with `user` new tokens after its history and `gen` generated ones; `head` is the length of
+        /// the head the request reports. Checks what every path must: the context holds exactly the request, its
+        /// recurrent state is the state of those tokens, and the first token is the one a fresh context would give.
+        fn turn_head(&mut self, s: &mut Sess, user: usize, gen: usize, head: usize) -> PrefixReport {
+            let req = s.request(user);
+            self.next_req += 1;
+            let id = self.next_req.to_string();
+            let r = self.cache.prepare_headed(&mut self.ctx, &id, &req, head).expect("prepare");
+            assert_eq!(self.ctx.kv(), &req[..], "after prepare the context holds the request");
+            assert!(self.ctx.coherent(), "the recurrent state is the state of the K/V: {r:?}");
+            assert_eq!(self.ctx.first_token(), Ok(FakeContext::expected_first_token(&req)), "first token after {r:?}");
+            let g = s.fresh(gen);
+            self.ctx.step(&g);
+            self.cache.finish(&g, req.len() + g.len()).expect("finish");
+            s.history = req;
+            s.history.extend(g);
+            r
+        }
+
+        /// `turn_head` with the session's own head.
+        fn turn(&mut self, s: &mut Sess, user: usize, gen: usize) -> PrefixReport {
+            let h = s.head.len();
+            self.turn_head(s, user, gen, h)
+        }
+
+        fn events_of(&self, kind: &str) -> Vec<String> {
+            self.events.borrow().iter().filter(|l| l.starts_with(&format!("{kind} "))).cloned().collect()
+        }
+    }
+
+    fn field(line: &str, key: &str) -> usize {
+        line.split(' ').find_map(|t| t.strip_prefix(&format!("{key}="))).unwrap_or_else(|| panic!("no {key} in {line:?}")).parse().unwrap_or_else(|_| panic!("{key} in {line:?}"))
+    }
+
+    /// Room for several contexts of this size.
+    const BIG: usize = 1 << 22;
+
+    #[test]
+    fn a_second_session_sharing_the_head_prefills_only_its_tail_after_the_head() {
+        let mut rig = Rig::new(0, true); // the pin works without parking
+        let h = head(1, HEAD);
+        let (mut a, mut b) = (Sess::new(1, h.clone()), Sess::new(2, h));
+        let a1 = rig.turn(&mut a, TAIL, GEN);
+        assert_eq!((a1.prefilled_tokens, a1.pin_restored, a1.full_reprefill), (HEAD + TAIL, false, false), "the first request is cold");
+        assert_eq!(rig.cache.pin_tokens(), HEAD, "the cold prefill that crossed the head's end took the pin");
+        rig.ctx.clear_calls();
+        let b1 = rig.turn(&mut b, TAIL, GEN);
+        assert_eq!(b1.prefilled_tokens, TAIL, "B prefills what follows the head and nothing of the head: {b1:?}");
+        assert!(b1.pin_restored && !b1.full_reprefill && b1.rollback.is_none() && !b1.restore_exact, "{b1:?}");
+        assert_eq!(b1.logits, LogitsSource::Live);
+        let calls = rig.ctx.calls().to_vec();
+        assert_eq!(calls.iter().filter(|c| matches!(c, CtxCall::Reset)).count(), 0, "{calls:?}");
+        let (rs, tr, pf) = (
+            calls.iter().position(|c| *c == CtxCall::Restore { pos: HEAD }).expect("the pin is restored"),
+            calls.iter().position(|c| *c == CtxCall::Truncate(HEAD)).expect("the position goes back to the head"),
+            calls.iter().position(|c| *c == CtxCall::Prefill { from: HEAD, len: TAIL }).expect("the tail is prefilled from the head's end"),
+        );
+        assert!(rs < tr && tr < pf, "restore, then truncate, then prefill: {calls:?}");
+        let s = rig.cache.stats();
+        assert_eq!((s.pins, s.pin_restores, s.full_reprefills, s.rollbacks), (1, 1, 0, 0), "{s:?}: a pin restore is neither a rollback nor a re-prefill");
+    }
+
+    #[test]
+    fn the_pin_is_taken_by_the_prefill_that_crosses_the_head_in_two_calls_with_a_snapshot_between() {
+        let mut rig = Rig::new(0, true);
+        let mut a = Sess::new(1, head(1, HEAD));
+        rig.turn(&mut a, TAIL, GEN);
+        let calls: Vec<CtxCall> = rig.ctx.calls().iter().filter(|c| !matches!(c, CtxCall::Reset)).cloned().collect();
+        assert_eq!(&calls[..3], [CtxCall::Prefill { from: 0, len: HEAD }, CtxCall::Snapshot, CtxCall::Prefill { from: HEAD, len: TAIL }], "{calls:?}");
+        assert_eq!(rig.cache.pin_tokens(), HEAD);
+        let ev = rig.events_of("pin");
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_eq!((field(&ev[0], "tokens"), field(&ev[0], "bytes"), field(&ev[0], "replaced")), (HEAD, SNAP + HEAD * TOKEN_BYTES, 0), "{ev:?}");
+    }
+
+    #[test]
+    fn a_request_that_is_exactly_the_head_takes_the_pin_without_a_tail() {
+        let mut rig = Rig::new(0, true);
+        let mut a = Sess::new(1, head(1, HEAD));
+        let r = rig.turn_head(&mut a, 0, GEN, HEAD);
+        assert_eq!(r.prefilled_tokens, HEAD);
+        assert_eq!(rig.cache.pin_tokens(), HEAD);
+        let prefills: Vec<_> = rig.ctx.calls().iter().filter(|c| matches!(c, CtxCall::Prefill { .. })).collect();
+        assert_eq!(prefills, [&CtxCall::Prefill { from: 0, len: HEAD }], "no empty tail prefill");
+    }
+
+    #[test]
+    fn a_head_under_the_minimum_or_unknown_is_not_pinned() {
+        let mut rig = Rig::new(0, true);
+        let mut a = Sess::new(1, head(1, MIN_PIN_TOKENS - 1));
+        rig.turn(&mut a, TAIL, GEN);
+        assert_eq!((rig.cache.pin_tokens(), rig.cache.stats().pins), (0, 0), "one token short of the minimum");
+        let mut b = Sess::new(2, head(1, MIN_PIN_TOKENS));
+        rig.turn(&mut b, TAIL, GEN);
+        assert_eq!(rig.cache.pin_tokens(), MIN_PIN_TOKENS, "exactly the minimum is pinned");
+        let mut c = Sess::new(3, head(2, HEAD));
+        rig.turn_head(&mut c, TAIL, GEN, 0); // the request reports no head
+        assert_eq!(rig.cache.pin_tokens(), MIN_PIN_TOKENS, "a request with no head leaves the pin as it was");
+        // a head that claims more than the request has is not taken either
+        let mut d = Sess::new(4, head(3, HEAD));
+        rig.turn_head(&mut d, 0, GEN, HEAD + 1);
+        assert_eq!(rig.cache.pin_tokens(), MIN_PIN_TOKENS);
+    }
+
+    #[test]
+    fn with_the_pin_off_nothing_is_snapshotted_at_the_head_and_a_new_session_prefills_everything() {
+        let mut rig = Rig::new(0, false);
+        let h = head(1, HEAD);
+        let (mut a, mut b) = (Sess::new(1, h.clone()), Sess::new(2, h));
+        rig.turn(&mut a, TAIL, GEN);
+        assert_eq!((rig.cache.pin_tokens(), rig.cache.pin_bytes()), (0, 0));
+        let prefills: Vec<_> = rig.ctx.calls().iter().filter(|c| matches!(c, CtxCall::Prefill { .. })).collect();
+        assert_eq!(prefills, [&CtxCall::Prefill { from: 0, len: HEAD + TAIL }], "one prefill, not split");
+        let b1 = rig.turn(&mut b, TAIL, GEN);
+        assert!(b1.full_reprefill && !b1.pin_restored && b1.prefilled_tokens == HEAD + TAIL, "{b1:?}");
+    }
+
+    #[test]
+    fn a_head_mismatch_falls_back_to_a_full_prefill_and_never_restores_the_pin() {
+        let mut rig = Rig::new(0, true);
+        let (mut a, mut c) = (Sess::new(1, head(1, HEAD)), Sess::new(3, head(2, HEAD)));
+        rig.turn(&mut a, TAIL, GEN);
+        rig.ctx.clear_calls();
+        let c1 = rig.turn(&mut c, TAIL, GEN); // another tools list: the whole head differs
+        assert!(c1.full_reprefill && !c1.pin_restored && c1.prefilled_tokens == HEAD + TAIL, "{c1:?}");
+        assert!(!rig.ctx.calls().iter().any(|k| matches!(k, CtxCall::Restore { .. })), "no snapshot of A's head went back into the context: {:?}", rig.ctx.calls());
+        // the same head up to its last token: still a different head
+        let mut late = head(1, HEAD);
+        late[HEAD - 1] ^= 1;
+        let mut d = Sess::new(4, late);
+        rig.ctx.clear_calls();
+        let mut a2 = Sess::new(5, head(1, HEAD));
+        rig.turn(&mut a2, TAIL, GEN); // A's head again: C's pin replaced A's, so this prefills it all and re-pins
+        rig.ctx.clear_calls();
+        let d1 = rig.turn(&mut d, TAIL, GEN);
+        assert!(d1.full_reprefill && !d1.pin_restored, "a head that differs only at its last token: {d1:?}");
+        assert!(!rig.ctx.calls().iter().any(|k| matches!(k, CtxCall::Restore { .. })), "{:?}", rig.ctx.calls());
+    }
+
+    #[test]
+    fn a_pin_of_another_head_is_not_restored_even_when_the_live_context_shares_the_requests_head() {
+        // C's request reported no head, so its context holds head X while the pin is still A's head Y. The next request
+        // of C shares X with the live context (`lcp` past the pin's length) and the pin is not X: it must not be used.
+        let mut rig = Rig::new(0, true);
+        let (mut a, mut c) = (Sess::new(1, head(1, HEAD)), Sess::new(3, head(2, HEAD)));
+        rig.turn(&mut a, TAIL, GEN);
+        rig.turn_head(&mut c, TAIL, GEN, 0);
+        assert_eq!(rig.cache.pin_tokens(), HEAD, "A's pin is still the pin");
+        rig.ctx.clear_calls();
+        // a new session on head X, with its context being C's live one: lcp(live, req) >= HEAD, pin_match is false
+        let mut c2 = Sess::new(6, head(2, HEAD));
+        let r = rig.turn(&mut c2, TAIL, GEN);
+        assert!(!r.pin_restored, "the pin is A's head, not this one: {r:?}");
+        assert!(!rig.ctx.calls().iter().any(|k| matches!(k, CtxCall::Restore { pos } if *pos == HEAD)), "{:?}", rig.ctx.calls());
+        assert_eq!(r.prefilled_tokens, HEAD + TAIL, "nothing usable: everything is prefilled");
+    }
+
+    #[test]
+    fn a_request_whose_head_is_longer_than_the_pin_still_restores_it_for_the_tokens_they_share() {
+        let mut rig = Rig::new(0, true);
+        let h = head(1, HEAD);
+        let mut a = Sess::new(1, h.clone());
+        rig.turn(&mut a, TAIL, GEN);
+        // an extra system message after the same tools and system prompt: its head is longer, its first HEAD tokens equal the pin
+        let mut longer = h;
+        longer.extend(head(7, 100));
+        let mut b = Sess::new(2, longer);
+        let r = rig.turn(&mut b, TAIL, GEN);
+        assert!(r.pin_restored, "{r:?}");
+        assert_eq!(r.prefilled_tokens, 100 + TAIL, "the tokens after the pinned ones");
+        assert_eq!(rig.cache.pin_tokens(), HEAD + 100, "and the longer head replaced the pin, since the prefill crossed it");
+    }
+
+    #[test]
+    fn the_pin_is_not_used_for_a_context_that_does_not_hold_the_heads_rows() {
+        // A (pin), a decoy that overwrites the live context (no parking), then B on A's head: nothing holds the rows
+        let mut rig = Rig::new(0, true);
+        let h = head(1, HEAD);
+        let (mut a, mut b) = (Sess::new(1, h.clone()), Sess::new(2, h));
+        rig.turn(&mut a, TAIL, GEN);
+        let mut decoy = Sess::new(9, head(9, MIN_PIN_TOKENS - 1)); // no head worth pinning, own tokens
+        rig.turn(&mut decoy, 3000, GEN);
+        assert_eq!(rig.cache.pin_tokens(), HEAD, "the decoy left the pin alone");
+        rig.ctx.clear_calls();
+        let r = rig.turn(&mut b, TAIL, GEN); // `turn` checks the context holds exactly B's request and is coherent
+        assert!(r.full_reprefill && !r.pin_restored && r.prefilled_tokens == HEAD + TAIL, "the pin has no K/V behind it here: {r:?}");
+        assert!(!rig.ctx.calls().iter().any(|k| matches!(k, CtxCall::Restore { .. })), "{:?}", rig.ctx.calls());
+    }
+
+    #[test]
+    fn a_context_that_was_swapped_in_serves_a_new_session_from_the_pin() {
+        let mut rig = Rig::new(BIG, true);
+        let h = head(1, HEAD);
+        let (mut a, mut b) = (Sess::new(1, h.clone()), Sess::new(2, h));
+        let mut decoy = Sess::new(9, head(9, 100));
+        rig.turn(&mut a, TAIL, GEN);
+        rig.turn(&mut decoy, 3000, GEN); // parks A; the live context is the decoy's and holds none of the head
+        assert_eq!(rig.cache.parked_len(), 1);
+        rig.ctx.clear_calls();
+        let r = rig.turn(&mut b, TAIL, GEN);
+        assert!(r.swapped && r.pin_restored && !r.full_reprefill, "{r:?}");
+        assert_eq!(r.prefilled_tokens, TAIL, "A's context came in, and B prefilled only what follows the head: {r:?}");
+        let calls = rig.ctx.calls().to_vec();
+        let ex = calls.iter().position(|c| matches!(c, CtxCall::Exchange { .. })).expect("the swap");
+        assert!(calls[ex..].contains(&CtxCall::Restore { pos: HEAD }), "{calls:?}");
+        assert_eq!(rig.cache.stats().pin_restores, 1);
+    }
+
+    #[test]
+    fn a_new_session_parks_the_conversation_whose_rows_it_overwrites_so_switching_back_is_cheap() {
+        let mut rig = Rig::new(BIG, true);
+        let h = head(1, HEAD);
+        let (mut a, mut b) = (Sess::new(1, h.clone()), Sess::new(2, h));
+        rig.turn(&mut a, TAIL, GEN);
+        rig.turn(&mut a, USER, GEN);
+        let b1 = rig.turn(&mut b, TAIL, GEN);
+        assert!(b1.pin_restored, "{b1:?}");
+        assert_eq!(rig.events_of("park").len(), 1, "A was parked before B's tail overwrote its rows: {:?}", rig.events_of("park"));
+        let a3 = rig.turn(&mut a, USER, GEN);
+        assert_eq!(a3.prefilled_tokens, USER, "A comes back by a swap and prefills only its new tokens: {a3:?}");
+        assert!(a3.swapped && !a3.pin_restored, "{a3:?}");
+    }
+
+    #[test]
+    fn a_follow_up_in_the_same_session_does_not_touch_the_pin() {
+        let mut rig = Rig::new(BIG, true);
+        let mut a = Sess::new(1, head(1, HEAD));
+        rig.turn(&mut a, TAIL, GEN);
+        let a2 = rig.turn(&mut a, USER, GEN);
+        assert_eq!((a2.prefilled_tokens, a2.pin_restored, a2.full_reprefill), (USER, false, false), "an append");
+        assert_eq!((rig.cache.stats().pins, rig.cache.stats().pin_restores), (1, 0));
+        assert_eq!(rig.events_of("park").len(), 0);
+    }
+
+    #[test]
+    fn a_new_head_replaces_the_pin_and_a_session_on_the_old_head_then_prefills_everything() {
+        let mut rig = Rig::new(0, true);
+        let (mut a, mut c) = (Sess::new(1, head(1, HEAD)), Sess::new(3, head(2, HEAD + 10)));
+        rig.turn(&mut a, TAIL, GEN);
+        rig.turn(&mut c, TAIL, GEN);
+        assert_eq!(rig.cache.pin_tokens(), HEAD + 10, "the new head's pin replaced the old one");
+        let ev = rig.events_of("pin");
+        assert_eq!((ev.len(), field(&ev[1], "tokens"), field(&ev[1], "replaced")), (2, HEAD + 10, HEAD), "{ev:?}");
+        assert_eq!(rig.cache.stats().pins, 2);
+        let mut a2 = Sess::new(4, head(1, HEAD));
+        let r = rig.turn(&mut a2, TAIL, GEN);
+        assert!(r.full_reprefill && !r.pin_restored, "the old head's pin is gone: {r:?}");
+        assert_eq!(rig.cache.pin_tokens(), HEAD, "and it was pinned again");
+    }
+
+    #[test]
+    fn a_restore_the_engine_refuses_drops_the_pin_and_the_request_is_served_by_a_full_prefill() {
+        let mut rig = Rig::new(0, true);
+        let h = head(1, HEAD);
+        let (mut a, mut b) = (Sess::new(1, h.clone()), Sess::new(2, h));
+        rig.turn(&mut a, TAIL, GEN);
+        rig.ctx.refuse_restore(true);
+        let r = rig.turn(&mut b, TAIL, GEN);
+        assert!(r.full_reprefill && !r.pin_restored && r.prefilled_tokens == HEAD + TAIL, "{r:?}");
+        let dropped = rig.events_of("pin_drop");
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert!(dropped[0].contains("reason=restore_refused"), "{dropped:?}");
+        assert_eq!(rig.cache.stats().pin_restores, 0);
+        assert_eq!(rig.cache.pin_tokens(), HEAD, "the full prefill crossed the head and took a pin again");
+    }
+
+    #[test]
+    fn the_fake_refuses_a_pin_rewind_that_skips_the_restore() {
+        // The conv state cannot be rewound: restoring the pin is what makes the position H valid. A context truncated
+        // to the head without it is incoherent and the next prefill fails.
+        let mut ctx = FakeContext::new().with_sizes(KV, SNAP);
+        let h = head(1, HEAD);
+        let mut toks = h.clone();
+        toks.extend(head(2, TAIL));
+        ctx.prefill(&toks, 0).unwrap();
+        ctx.truncate(HEAD);
+        assert!(ctx.prefill(&head(3, 10), HEAD).is_err(), "a rewind without a restore is refused");
+    }
+
+    #[test]
+    fn at_most_three_snapshots_are_alive_with_the_pin_the_two_checkpoints_and_never_a_fourth() {
+        let mut rig = Rig::new(0, true);
+        let h = head(1, HEAD);
+        let (mut a, mut b) = (Sess::new(1, h.clone()), Sess::new(2, h));
+        for _ in 0..3 {
+            rig.turn(&mut a, USER, GEN);
+            rig.turn(&mut b, USER, GEN);
+        }
+        assert!(rig.ctx.peak_snapshots() <= 3, "peak {}", rig.ctx.peak_snapshots());
+        assert_eq!(rig.ctx.live_snapshots(), rig.cache.checkpoints().len() + 1, "the checkpoints and the pin, nothing else");
+    }
+
+    #[test]
+    fn the_pin_is_counted_outside_the_parked_cap_and_nothing_else_does_not() {
+        let mut rig = Rig::new(BIG, true);
+        let mut a = Sess::new(1, head(1, HEAD));
+        rig.turn(&mut a, TAIL, GEN);
+        assert_eq!(rig.cache.pin_bytes(), SNAP + HEAD * TOKEN_BYTES, "a snapshot and the head's token list");
+        assert_eq!(rig.cache.parked_bytes(), 0, "the pin is not an entry of the parked store");
+        let mut decoy = Sess::new(9, head(9, 100));
+        rig.turn(&mut decoy, 3000, GEN);
+        let parked: usize = rig.cache.parked_bytes();
+        assert!(parked > 0 && parked <= BIG, "{parked}");
+        assert_eq!(rig.cache.pin_bytes(), SNAP + HEAD * TOKEN_BYTES, "parking does not move it");
+    }
+
+    #[test]
+    fn a_cap_of_zero_and_a_cap_that_holds_one_entry_leave_the_pin_working() {
+        // the cap that holds one 3,500-token entry (about 52 KB) and no more
+        let mut rig = Rig::new(60_000, true);
+        let h = head(1, HEAD);
+        let (mut a, mut b) = (Sess::new(1, h.clone()), Sess::new(2, h));
+        rig.turn(&mut a, TAIL, GEN);
+        let r = rig.turn(&mut b, TAIL, GEN);
+        assert!(r.pin_restored, "{r:?}");
+        assert!(rig.cache.parked_bytes() <= 60_000);
+        assert_eq!(rig.cache.pin_tokens(), HEAD, "the parked store's churn does not evict the pin");
+    }
+
+    #[test]
+    fn clear_pin_and_with_pin_false_drop_it() {
+        let mut rig = Rig::new(0, true);
+        let mut a = Sess::new(1, head(1, HEAD));
+        rig.turn(&mut a, TAIL, GEN);
+        assert_eq!(rig.cache.pin_tokens(), HEAD);
+        rig.cache.clear_pin();
+        assert_eq!((rig.cache.pin_tokens(), rig.cache.pin_bytes()), (0, 0));
+    }
+
+    #[test]
+    fn a_request_the_guard_refuses_takes_no_pin_and_restores_none() {
+        let mut rig = Rig::new(0, true);
+        let h = head(1, HEAD);
+        let (mut a, b) = (Sess::new(1, h.clone()), Sess::new(2, h));
+        rig.turn(&mut a, TAIL, GEN);
+        let mut b = b;
+        let req = b.request(TAIL);
+        rig.ctx.clear_calls();
+        let e = rig.cache.prepare_guarded_headed(&mut rig.ctx, "g", &req, HEAD, &mut |n, new| Err(ApiError::context_length_exceeded(format!("{n}+{new}"))));
+        assert!(matches!(e, Err(PrepareError::Guard(_))));
+        assert!(rig.ctx.calls().is_empty(), "the engine was not touched: {:?}", rig.ctx.calls());
+        assert_eq!(rig.cache.stats().pin_restores, 0);
+    }
+
+    #[test]
+    fn the_guard_sees_the_head_restore_numbers_not_a_full_prefill() {
+        let mut rig = Rig::new(0, true);
+        let h = head(1, HEAD);
+        let (mut a, mut b) = (Sess::new(1, h.clone()), Sess::new(2, h));
+        rig.turn(&mut a, TAIL, GEN);
+        let req = b.request(TAIL);
+        let mut seen = Vec::new();
+        rig.cache.prepare_guarded_headed(&mut rig.ctx, "g", &req, HEAD, &mut |n, new| {
+            seen.push((n, new));
+            Ok(())
+        }).unwrap();
+        // asked once for the route (parking the live context first) and once by the plan: the same numbers both times
+        assert!(!seen.is_empty() && seen.iter().all(|&s| s == (HEAD, TAIL)), "n_past is the head's end and the suffix is what follows it: {seen:?}");
+    }
+
+    #[test]
+    fn a_live_context_whose_head_differs_from_the_pin_in_the_last_token_never_restores_the_pin() {
+        // C's request reports no head, so the pin stays A's (head X) while the live context holds head Y, which
+        // differs from X only in its last token. D then sends Y: it shares HEAD tokens with the live context and HEAD - 1
+        // with the pin, so `plan`'s `pos <= lcp` would take the pin if `pin_for` let it through.
+        let mut rig = Rig::new(0, true);
+        let x = head(1, HEAD);
+        let mut y = x.clone();
+        y[HEAD - 1] ^= 1;
+        let (mut a, mut c, mut d) = (Sess::new(1, x), Sess::new(3, y.clone()), Sess::new(4, y));
+        rig.turn(&mut a, TAIL, GEN);
+        rig.turn_head(&mut c, TAIL, GEN, 0);
+        assert_eq!(rig.cache.pin_tokens(), HEAD, "A's pin is still the pin");
+        rig.ctx.clear_calls();
+        let r = rig.turn(&mut d, TAIL, GEN); // `turn` fails when the context is incoherent
+        assert!(r.full_reprefill && !r.pin_restored && r.prefilled_tokens == HEAD + TAIL, "{r:?}");
+        assert!(!rig.ctx.calls().iter().any(|k| matches!(k, CtxCall::Restore { .. })), "{:?}", rig.ctx.calls());
+    }
+
+    /// A pin of head 1, then a new head (2) whose snapshot `break_it` spoils; the rig parks, so the first session's
+    /// context (parked by a decoy) is still around to prove the old pin works. Returns the rig and the first session.
+    fn pin_then_spoiled_snapshot(break_it: impl Fn(&mut FakeContext)) -> (Rig, Sess) {
+        let mut rig = Rig::new(BIG, true);
+        let mut a = Sess::new(1, head(1, HEAD));
+        rig.turn(&mut a, TAIL, GEN);
+        let mut decoy = Sess::new(9, head(9, 100));
+        rig.turn(&mut decoy, 3000, GEN); // parks A, so its rows are around once the pin is the only thing under test
+        assert_eq!(rig.cache.parked_len(), 1);
+        break_it(&mut rig.ctx);
+        let mut c = Sess::new(3, head(2, HEAD + 10));
+        let rc = rig.turn(&mut c, TAIL, GEN);
+        assert!(rc.full_reprefill && rc.prefilled_tokens == HEAD + 10 + TAIL, "the request itself is served: {rc:?}");
+        (rig, a)
+    }
+
+    fn the_old_pin_still_serves(mut rig: Rig) {
+        let before = rig.cache.stats().pins;
+        assert_eq!((rig.cache.pin_tokens(), before), (HEAD, 1), "the snapshot that could not be made left the pin as it was");
+        assert_eq!(rig.events_of("pin").len(), 1, "no new pin line: {:?}", rig.events_of("pin"));
+        rig.ctx.skew_snapshot_pos(0);
+        rig.ctx.fail_snapshot(false);
+        let mut b = Sess::new(2, head(1, HEAD));
+        let r = rig.turn(&mut b, TAIL, GEN);
+        assert!(r.pin_restored && r.prefilled_tokens == TAIL, "the old pin restores for its own head: {r:?}");
+    }
+
+    #[test]
+    fn a_snapshot_the_engine_cannot_make_leaves_the_existing_pin_as_it_was() {
+        let (rig, _) = pin_then_spoiled_snapshot(|c| c.fail_snapshot(true));
+        the_old_pin_still_serves(rig);
+    }
+
+    #[test]
+    fn a_snapshot_at_another_position_than_the_head_leaves_the_existing_pin_as_it_was() {
+        let (rig, _) = pin_then_spoiled_snapshot(|c| c.skew_snapshot_pos(1));
+        the_old_pin_still_serves(rig);
+    }
+
+    #[test]
+    fn a_full_prefill_over_a_head_the_pin_already_holds_is_one_prefill_and_takes_no_second_snapshot() {
+        let mut rig = Rig::new(0, true);
+        let h = head(1, HEAD);
+        let (mut a, mut b) = (Sess::new(1, h.clone()), Sess::new(2, h));
+        rig.turn(&mut a, TAIL, GEN);
+        let mut decoy = Sess::new(9, head(9, 100));
+        rig.turn(&mut decoy, 3000, GEN); // no parking: nothing holds the head's rows now
+        rig.ctx.clear_calls();
+        let r = rig.turn(&mut b, TAIL, GEN);
+        assert!(r.full_reprefill && !r.pin_restored, "{r:?}");
+        let prefills: Vec<_> = rig.ctx.calls().iter().filter(|c| matches!(c, CtxCall::Prefill { .. })).cloned().collect();
+        assert_eq!(prefills, [CtxCall::Prefill { from: 0, len: HEAD + TAIL }], "not split at the head: the pin already holds it");
+        assert_eq!(rig.cache.stats().pins, 1, "no second snapshot of the same head");
+        assert_eq!(rig.events_of("pin").len(), 1);
     }
 }

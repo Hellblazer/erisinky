@@ -42,6 +42,8 @@ options:
   --model-name S    model id serve-openai reports in /v1/models and /props (default inkling-2-mini)
   --park-bytes N    serve-openai: bytes of host memory for parked contexts, so interleaved sessions each prefill only their new
                     suffix (default 4294967296 = 4 GiB; a 32K context takes about 1.5 GiB; 0 turns parking off)
+  --no-pin-head     serve-openai: do not keep the snapshot at the end of the tool declaration (a new session that sends
+                    the same tools then prefills them again; the snapshot is about 164 MiB, outside --park-bytes)
   --token-log PATH  append the generated token ids to PATH, one request per line, without the end-of-sampling token (run, serve-openai)
   --ticks N         max ticks for multistream CLI (default 96)
   --max-kv N        max non-silent KV keys for multistream/serve (default 4096)
@@ -78,7 +80,7 @@ struct Opts {
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
-    host: String, model_name: String, token_log: Option<String>, park_bytes: usize, kv8: bool, kv_disk: bool, ctx_set: bool, effort_set: bool,
+    host: String, model_name: String, token_log: Option<String>, park_bytes: usize, pin_head: bool, kv8: bool, kv_disk: bool, ctx_set: bool, effort_set: bool,
     /// flags only `run`, `chat` and the like act on, in the order given; `serve-openai` refuses them
     run_only: Vec<String>,
 }
@@ -124,7 +126,7 @@ fn parse_from(args: impl IntoIterator<Item = String>, home: &str) -> Result<Pars
                        webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
                        policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64,
-                       host: "127.0.0.1".into(), model_name: "inkling-2-mini".into(), token_log: None, park_bytes: SERVE_OPENAI_PARK_BYTES, kv8: false, kv_disk: false,
+                       host: "127.0.0.1".into(), model_name: "inkling-2-mini".into(), token_log: None, park_bytes: SERVE_OPENAI_PARK_BYTES, pin_head: true, kv8: false, kv_disk: false,
                        ctx_set: false, effort_set: false, run_only: Vec::new() };
     while let Some(a) = args.next() {
         let mut v = || args.next().ok_or_else(|| format!("missing value for {a}"));
@@ -145,6 +147,7 @@ fn parse_from(args: impl IntoIterator<Item = String>, home: &str) -> Result<Pars
             "--model-name" => o.model_name = v()?,
             "--token-log" => o.token_log = Some(v()?),
             "--park-bytes" => o.park_bytes = num(&a, v()?)?,
+            "--no-pin-head" => o.pin_head = false,
             "--ticks" => o.ticks = num(&a, v()?)?,
             "--max-kv" => o.max_kv = num(&a, v()?)?,
             "--silence-penalty" => o.silence_penalty = num(&a, v()?)?,
@@ -1196,7 +1199,7 @@ fn run_serve_openai(o: &Opts) {
     if let Err(e) = check_model_file(&o.model) { eprintln!("[inkling] error: {e}"); std::process::exit(1) }
     let w = wire(&LaunchOptions {
         model: o.model.clone(), model_name: o.model_name.clone(), ctx: o.ctx, effort: o.effort.clone(), host: o.host.clone(),
-        port: o.port, token_log: o.token_log.clone(), seed: o.seed, park_bytes: o.park_bytes,
+        port: o.port, token_log: o.token_log.clone(), seed: o.seed, park_bytes: o.park_bytes, pin_head: o.pin_head,
     }).unwrap_or_else(|e| { eprintln!("[inkling] error: {e}"); std::process::exit(2) });
     let (model, ctx, loaded, tk, real_opts) = (o.model.clone(), o.ctx, w.state.clone(), w.tk.clone(), w.real);
     let server = openai_server::spawn_with(w.cfg, w.state, w.prompts, move || {
@@ -1248,6 +1251,7 @@ mod tests {
         assert_eq!(o.model_name, "inkling-2-mini");
         assert_eq!(o.token_log, None);
         assert_eq!(o.park_bytes, 4 << 30, "4 GiB, the RDR's default");
+        assert!(o.pin_head, "the pinned head is on unless asked off");
         assert!(!o.kv8 && !o.kv_disk);
     }
 
@@ -1305,6 +1309,12 @@ mod tests {
         // and the other commands still take them
         let (_, o) = parse_args(&["run", "--temp", "0.5", "--top-p", "0.9", "--top-k", "40", "-n", "100", "--system", "s", "-p", "hi"]).unwrap();
         assert_eq!((o.temp, o.top_p, o.top_k, o.n, o.system.as_str()), (0.5, 0.9, 40, 100, "s"));
+    }
+
+    #[test]
+    fn no_pin_head_turns_the_pinned_head_off() {
+        assert!(!serve(&["--no-pin-head"]).unwrap().pin_head);
+        assert!(serve(&[]).unwrap().pin_head);
     }
 
     #[test]

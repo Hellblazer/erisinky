@@ -51,19 +51,29 @@ pub struct Prompt {
     /// True when the client named no budget: the engine may lower `max_tokens` to the room it has itself (`fit`).
     /// False when the client named one: it is checked as it stands and never lowered.
     pub clamp: bool,
+    /// How many of the first `ids` are the head of the prompt, the tool declaration every conversation of a client that
+    /// sends the same tools shares (bead eza3); 0 when the prompt has none or the source cannot tell. The prefix cache
+    /// pins a snapshot at its end.
+    pub head: usize,
 }
 
 impl Prompt {
     /// The connection thread's check, against the server's context `max_ctx` (module doc, "The budget when the
     /// client names none"). `default` is `ServerConfig::default_max_tokens`.
     pub fn for_request(req: &ChatRequest, ids: Vec<u32>, default: usize, max_ctx: usize) -> Result<Prompt, ApiError> {
-        let mut p = Prompt { ids, max_tokens: 0, clamp: req.max_tokens.is_none() };
+        let mut p = Prompt { ids, max_tokens: 0, clamp: req.max_tokens.is_none(), head: 0 };
         p.max_tokens = match req.max_tokens {
             Some(m) => usize::try_from(m).unwrap_or(usize::MAX),
             None => default,
         };
         p.max_tokens = p.fit(0, p.ids.len(), max_ctx)?;
         Ok(p)
+    }
+
+    /// The same prompt with its head length set (`PromptTokens::tokens_with_head`). A head past the prompt is cut to it.
+    pub fn with_head(mut self, head: usize) -> Prompt {
+        self.head = head.min(self.ids.len());
+        self
     }
 
     /// The engine's check, right before prefill: `n_past` tokens are in the context and `new_tokens` more are about
@@ -90,6 +100,12 @@ impl Prompt {
 /// connection threads at once through an `Arc`, so an implementation is read-only.
 pub trait PromptTokens: Send + Sync {
     fn tokens(&self, req: &ChatRequest) -> Result<Vec<u32>, ApiError>;
+
+    /// `tokens`, and how many of the leading ids are the head of the prompt (`Prompt::head`). The default knows no
+    /// head: 0.
+    fn tokens_with_head(&self, req: &ChatRequest) -> Result<(Vec<u32>, usize), ApiError> {
+        self.tokens(req).map(|ids| (ids, 0))
+    }
 }
 
 /// The real tokenizer: `convert::prompt_tokens`, template segments with control tokens parsed and message bodies
@@ -97,6 +113,10 @@ pub trait PromptTokens: Send + Sync {
 impl PromptTokens for Tokenizer {
     fn tokens(&self, req: &ChatRequest) -> Result<Vec<u32>, ApiError> {
         super::convert::prompt_tokens(self, req)
+    }
+
+    fn tokens_with_head(&self, req: &ChatRequest) -> Result<(Vec<u32>, usize), ApiError> {
+        super::convert::prompt_tokens_head_with(self, req, None)
     }
 }
 
@@ -115,6 +135,12 @@ pub struct ByteTokens;
 impl PromptTokens for ByteTokens {
     fn tokens(&self, req: &ChatRequest) -> Result<Vec<u32>, ApiError> {
         super::convert::render_prompt(req).map(|s| (0..s.len() as u32).collect())
+    }
+
+    fn tokens_with_head(&self, req: &ChatRequest) -> Result<(Vec<u32>, usize), ApiError> {
+        let (segs, head) = super::convert::render_prompt_segments_head_with(req, None)?;
+        let n = super::render::segments_text(&segs).len();
+        Ok(((0..n as u32).collect(), super::render::segments_text(&segs[..head]).len()))
     }
 }
 
@@ -224,13 +250,13 @@ mod tests {
 
     #[test]
     fn the_engine_lowers_a_defaulted_budget_to_its_own_room_and_leaves_a_named_one_alone() {
-        let defaulted = Prompt { ids: vec![], max_tokens: 50, clamp: true };
+        let defaulted = Prompt { ids: vec![], max_tokens: 50, clamp: true, head: 0 };
         assert_eq!(defaulted.fit(60, 20, 128), Ok(48), "128 - 80 = 48 left, less than the 50 the server allowed");
         assert_eq!(defaulted.fit(60, 0, 128), Ok(50), "an empty suffix still has to leave room");
         assert_eq!(defaulted.fit(100, 27, 128), Ok(1));
         assert!(defaulted.fit(100, 28, 128).is_err());
         assert!(defaulted.fit(usize::MAX, 10, 128).is_err());
-        let named = Prompt { ids: vec![], max_tokens: 50, clamp: false };
+        let named = Prompt { ids: vec![], max_tokens: 50, clamp: false, head: 0 };
         assert_eq!(named.fit(60, 18, 128), Ok(50));
         assert!(named.fit(60, 19, 128).is_err(), "a named budget is refused, not lowered");
         assert!(named.fit(128, 0, 128).is_err());
@@ -244,5 +270,34 @@ mod tests {
         assert!(ids.len() > 2, "the template adds its own text around 'hi'");
         let e = ByteTokens.tokens(&req(r#", "reasoning_effort": "bogus""#)).unwrap_err();
         assert_eq!(e.status, 400);
+    }
+
+    #[test]
+    fn a_source_that_cannot_tell_has_no_head_and_a_prompt_carries_the_head_it_is_given_cut_to_its_length() {
+        struct Plain;
+        impl PromptTokens for Plain {
+            fn tokens(&self, _: &ChatRequest) -> Result<Vec<u32>, ApiError> {
+                Ok(vec![1, 2, 3])
+            }
+        }
+        assert_eq!(Plain.tokens_with_head(&req("")).unwrap(), (vec![1, 2, 3], 0), "the default knows no head");
+        let p = prompt_of("", 3, 100, 1000).unwrap();
+        assert_eq!(p.head, 0, "for_request knows no head");
+        assert_eq!(p.clone().with_head(2).head, 2);
+        assert_eq!(p.with_head(9).head, 3, "never past the prompt");
+    }
+
+    #[test]
+    fn byte_tokens_report_the_head_as_the_bytes_of_the_tool_declaration() {
+        let r = parse_chat_request(
+            br#"{"model":"m","tools":[{"type":"function","function":{"name":"f","parameters":{}}}],"messages":[{"role":"system","content":"S"},{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        let (ids, head) = ByteTokens.tokens_with_head(&r).unwrap();
+        assert_eq!(ids, ByteTokens.tokens(&r).unwrap(), "the same ids as `tokens`");
+        let text = super::super::convert::render_prompt(&r).unwrap();
+        let head_text = &text[..head];
+        assert!(head_text.starts_with("<|message_system|>tool_declare") && head_text.ends_with("}]<|end_message|>"), "{head_text}");
+        assert!(text[head..].starts_with("<|message_system|><|content_text|>S<|end_message|>"), "{}", &text[head..]);
     }
 }
