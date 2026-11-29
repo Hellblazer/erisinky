@@ -10,6 +10,7 @@
 //! tool calls carry `index`, `id`, `type: "function"` and `function.{name, arguments}`, all in one chunk, because the
 //! parser only hands out a call once its block has closed.
 
+use super::engine_api::GenSummary;
 use super::parse::{json_string, Delta, FinishReason, ToolCall};
 use super::request::ApiError;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,15 +49,24 @@ impl ChunkMeta {
 pub struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
+    /// `prompt_tokens_details.cached_tokens`: prompt tokens that were not prefilled (the context already held them).
+    pub cached_tokens: usize,
+}
+
+impl From<&GenSummary> for Usage {
+    fn from(s: &GenSummary) -> Usage {
+        Usage { prompt_tokens: s.prompt_tokens, completion_tokens: s.completion_tokens, cached_tokens: s.cached_tokens }
+    }
 }
 
 impl Usage {
     fn json(&self) -> String {
         format!(
-            r#"{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}"#,
+            r#"{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{},"prompt_tokens_details":{{"cached_tokens":{}}}}}"#,
             self.prompt_tokens,
             self.completion_tokens,
-            self.prompt_tokens + self.completion_tokens
+            self.prompt_tokens + self.completion_tokens,
+            self.cached_tokens
         )
     }
 }
@@ -214,7 +224,7 @@ mod tests {
 
     #[test]
     fn usage_chunk_has_no_choices_and_a_total() {
-        let c = usage_chunk(&meta(), Usage { prompt_tokens: 12, completion_tokens: 5 });
+        let c = usage_chunk(&meta(), Usage { prompt_tokens: 12, completion_tokens: 5, cached_tokens: 0 });
         let v = payload(&c);
         assert_eq!(v.get("choices").unwrap().as_arr().unwrap().len(), 0);
         let u = v.get("usage").unwrap();
@@ -227,7 +237,7 @@ mod tests {
     #[test]
     fn every_chunk_of_a_reply_repeats_id_created_and_model() {
         let m = meta();
-        for c in [role_chunk(&m), delta_chunk(&m, &Delta::Content("x".into())), finish_chunk(&m, FinishReason::Stop), usage_chunk(&m, Usage { prompt_tokens: 1, completion_tokens: 1 })] {
+        for c in [role_chunk(&m), delta_chunk(&m, &Delta::Content("x".into())), finish_chunk(&m, FinishReason::Stop), usage_chunk(&m, Usage { prompt_tokens: 1, completion_tokens: 1, cached_tokens: 0 })] {
             let v = payload(&c);
             assert_eq!(v.get("id").unwrap().as_str(), Some("chatcmpl-abc"));
             assert_eq!(v.get("created").unwrap().as_u64(), Some(1700000000));
@@ -259,7 +269,7 @@ mod tests {
         acc.push(Delta::Reasoning("more".into()));
         acc.push(Delta::Content("Hel".into()));
         acc.push(Delta::Content("lo".into()));
-        let v = parse_json(&completion_json(&meta(), &acc, FinishReason::Stop, Usage { prompt_tokens: 3, completion_tokens: 4 })).unwrap();
+        let v = parse_json(&completion_json(&meta(), &acc, FinishReason::Stop, Usage { prompt_tokens: 3, completion_tokens: 4, cached_tokens: 0 })).unwrap();
         assert_eq!(v.get("object").unwrap().as_str(), Some("chat.completion"));
         let ch = &v.get("choices").unwrap().as_arr().unwrap()[0];
         assert_eq!(ch.get("finish_reason").unwrap().as_str(), Some("stop"));
@@ -271,7 +281,7 @@ mod tests {
         assert_eq!(v.get("usage").unwrap().get("total_tokens").unwrap().as_u64(), Some(7));
 
         let plain = Accum { content: "x".into(), ..Accum::default() };
-        let v = parse_json(&completion_json(&meta(), &plain, FinishReason::Length, Usage { prompt_tokens: 0, completion_tokens: 1 })).unwrap();
+        let v = parse_json(&completion_json(&meta(), &plain, FinishReason::Length, Usage { prompt_tokens: 0, completion_tokens: 1, cached_tokens: 0 })).unwrap();
         assert!(v.get("choices").unwrap().as_arr().unwrap()[0].get("message").unwrap().get("reasoning_content").is_none());
     }
 
@@ -279,7 +289,7 @@ mod tests {
     fn completion_json_tool_calls_have_null_content_and_no_index() {
         let mut acc = Accum::default();
         acc.push(Delta::ToolCall(ToolCall { index: 0, id: "call_a".into(), name: "f".into(), arguments: "{}".into() }));
-        let v = parse_json(&completion_json(&meta(), &acc, FinishReason::ToolCalls, Usage { prompt_tokens: 1, completion_tokens: 1 })).unwrap();
+        let v = parse_json(&completion_json(&meta(), &acc, FinishReason::ToolCalls, Usage { prompt_tokens: 1, completion_tokens: 1, cached_tokens: 0 })).unwrap();
         let ch = &v.get("choices").unwrap().as_arr().unwrap()[0];
         assert_eq!(ch.get("finish_reason").unwrap().as_str(), Some("tool_calls"));
         let m = ch.get("message").unwrap();

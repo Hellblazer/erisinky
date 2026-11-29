@@ -4,7 +4,9 @@
 //! Three routes are answered on the connection thread from `StaticState` alone and never touch the engine, the job
 //! queue or any lock the engine holds: `GET /health`, `GET /v1/models`, `GET /props`. The supervisor's health probe
 //! (2 s timeout) and the keepalive's (`curl --max-time 5`, reap after repeated failures) therefore keep answering
-//! while the engine thread is deep in a prefill. `POST /v1/chat/completions` is the one route that reaches the
+//! while the engine thread is deep in a prefill. `/health` also reports the queue depth, whether the engine is busy,
+//! the age of its last sign of life, the committed length and the prefix counters; all of it is read from atomics that
+//! the engine thread writes (`Gauges`), so the answer never waits for the engine. `POST /v1/chat/completions` is the one route that reaches the
 //! engine, through a FIFO queue:
 //! - after a request parses, its connection thread renders and tokenizes the prompt (`PromptTokens`, one read-only
 //!   `Arc<Tokenizer>` shared by every connection) and checks that prompt plus `max_tokens` fits the context
@@ -33,15 +35,15 @@
 //! - parsing a body to `JVal` expands it many times over, and rendering and tokenizing it takes CPU the engine thread
 //!   also wants, so at most `max_parses` of the parse-render-tokenize step run at once.
 
-use super::engine_api::{EngineApi, GenSummary, JobSink};
+use super::engine_api::{EngineApi, EngineStats, GenSummary, JobSink};
 use super::guard::{Prompt, PromptTokens};
 use super::parse::{json_string, Delta};
 use super::reqlog::{unserved_line, Outcome};
-use super::request::{parse_chat_request, ApiError, ChatRequest, MAX_BODY_BYTES};
+use super::request::{parse_chat_request, ApiError, ChatRequest, IgnoredFields, MAX_BODY_BYTES};
 use super::sse::{self, Accum, ChunkMeta, Usage};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -103,6 +105,10 @@ pub struct ServerConfig {
     /// as it stands. The engine gets the result as `Prompt::max_tokens`, so it must also be the cap the engine
     /// generates under. It counts thinking tokens.
     pub default_max_tokens: usize,
+    /// How often an idle engine thread marks itself alive (1 s), so `/health`'s `engine_heartbeat_age_ms` stays small
+    /// while the engine waits for work. A running job marks it on every delta; only a prefill, which cannot be
+    /// interrupted, or a hung engine lets the age grow.
+    pub heartbeat_interval: Duration,
 }
 
 impl Default for ServerConfig {
@@ -120,6 +126,7 @@ impl Default for ServerConfig {
             disconnect_poll: Duration::from_millis(250),
             max_queue: 16,
             default_max_tokens: 16384,
+            heartbeat_interval: Duration::from_secs(1),
         }
     }
 }
@@ -145,6 +152,10 @@ pub struct StaticState {
     pub effort: String,
     pub build_info: String,
     pub loaded: AtomicBool,
+    born: Instant,
+    gauges: Gauges,
+    /// Bit per ignored request field already warned about (`Ignored`).
+    warned: AtomicU64,
     /// Where the server's own request lines go (`reqlog`): requests it refused before queueing and jobs it skipped.
     /// The engine writes the lines of the requests it served. Stderr as `[inkling] <line>` unless replaced.
     log: Box<dyn Fn(&str) + Send + Sync>,
@@ -159,6 +170,9 @@ impl StaticState {
             effort: effort.to_string(),
             build_info: build_info(),
             loaded: AtomicBool::new(false),
+            born: Instant::now(),
+            gauges: Gauges::default(),
+            warned: AtomicU64::new(0),
             log: Box::new(|l| eprintln!("[inkling] {l}")),
         }
     }
@@ -167,6 +181,22 @@ impl StaticState {
     pub fn with_log(mut self, log: impl Fn(&str) + Send + Sync + 'static) -> Self {
         self.log = Box::new(log);
         self
+    }
+
+    /// Say once per process, for each field, that a request carried one the server reads and does not apply. The
+    /// request is served as if the field were absent; the line is for the person reading the log.
+    fn warn_ignored(&self, ig: &IgnoredFields) {
+        let mut first = |bit: u64, line: String| {
+            if self.warned.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                (self.log)(&line);
+            }
+        };
+        if ig.stop {
+            first(1, "WARN a request carries \"stop\"; it is ignored (a turn ends on the model's own end token). Said once.".to_string());
+        }
+        if let Some(tc) = &ig.tool_choice {
+            first(2, format!("WARN a request carries tool_choice {tc:?}; it is ignored (tools are always chosen by the model, as with \"auto\"). Said once."));
+        }
     }
 
     /// Write one request line for a request that never reached the engine (`reqlog::unserved_line`).
@@ -193,6 +223,68 @@ impl StaticState {
             self.n_ctx,
             json_string(&self.model),
             json_string(&self.effort)
+        )
+    }
+}
+
+/// Numbers `/health` reports, all atomics: the engine thread writes them, the connection threads read them, and
+/// nothing on that path takes a lock the engine holds.
+#[derive(Default)]
+struct Gauges {
+    /// Milliseconds since `StaticState::born` at the engine thread's last sign of life.
+    heartbeat_ms: AtomicU64,
+    busy: AtomicBool,
+    engine: EngineGauges,
+}
+
+#[derive(Default)]
+struct EngineGauges {
+    committed: AtomicUsize,
+    requests: AtomicUsize,
+    rollbacks: AtomicUsize,
+    exact_restores: AtomicUsize,
+    full_reprefills: AtomicUsize,
+}
+
+impl StaticState {
+    fn now_ms(&self) -> u64 {
+        self.born.elapsed().as_millis() as u64
+    }
+
+    /// The engine thread is alive.
+    fn tick(&self) {
+        self.gauges.heartbeat_ms.store(self.now_ms(), Ordering::Relaxed);
+    }
+
+    fn set_busy(&self, busy: bool) {
+        self.gauges.busy.store(busy, Ordering::Relaxed);
+    }
+
+    fn publish(&self, s: EngineStats) {
+        let g = &self.gauges.engine;
+        g.committed.store(s.committed_tokens, Ordering::Relaxed);
+        g.requests.store(s.requests, Ordering::Relaxed);
+        g.rollbacks.store(s.rollbacks, Ordering::Relaxed);
+        g.exact_restores.store(s.exact_restores, Ordering::Relaxed);
+        g.full_reprefills.store(s.full_reprefills, Ordering::Relaxed);
+    }
+
+    /// The body of `GET /health` once the model is loaded. `queue_depth` is the jobs waiting behind the running one.
+    /// `engine_heartbeat_age_ms` is the time since the engine thread last showed life (an idle thread every
+    /// `heartbeat_interval`, a running job on every delta): it grows during a prefill and when the engine hangs, and
+    /// `engine_busy` says whether a job is running. The counters are the prefix cache's (`prefix::PrefixStats`).
+    fn health_json(&self, queue_depth: usize) -> String {
+        let g = &self.gauges;
+        let e = &g.engine;
+        let age = self.now_ms().saturating_sub(g.heartbeat_ms.load(Ordering::Relaxed));
+        format!(
+            r#"{{"status":"ok","queue_depth":{queue_depth},"engine_busy":{},"engine_heartbeat_age_ms":{age},"committed_tokens":{},"requests":{},"rollbacks":{},"exact_restores":{},"full_reprefills":{}}}"#,
+            g.busy.load(Ordering::Relaxed),
+            e.committed.load(Ordering::Relaxed),
+            e.requests.load(Ordering::Relaxed),
+            e.rollbacks.load(Ordering::Relaxed),
+            e.exact_restores.load(Ordering::Relaxed),
+            e.full_reprefills.load(Ordering::Relaxed),
         )
     }
 }
@@ -288,11 +380,13 @@ struct JobQueue {
     state: Mutex<QueueState>,
     wake: Condvar,
     cap: usize,
+    /// `state.waiting.len()`, mirrored for `/health`, which must not take the queue lock.
+    waiting_n: AtomicUsize,
 }
 
 impl JobQueue {
     fn new(cap: usize) -> Arc<JobQueue> {
-        Arc::new(JobQueue { state: Mutex::new(QueueState { waiting: VecDeque::new(), active: 0, closed: false }), wake: Condvar::new(), cap: cap.max(1) })
+        Arc::new(JobQueue { state: Mutex::new(QueueState { waiting: VecDeque::new(), active: 0, closed: false }), wake: Condvar::new(), cap: cap.max(1), waiting_n: AtomicUsize::new(0) })
     }
 
     fn admit(&self, job: Job) -> Result<(), Refused> {
@@ -305,22 +399,29 @@ impl JobQueue {
         }
         st.active += 1;
         st.waiting.push_back(job);
+        self.waiting_n.store(st.waiting.len(), Ordering::Relaxed);
         drop(st);
         self.wake.notify_one();
         Ok(())
     }
 
-    /// The oldest waiting job, blocking until there is one. `None` once the queue is closed.
-    fn next(&self) -> Option<Job> {
+    /// The oldest waiting job, blocking until there is one. `None` once the queue is closed. While it waits it calls
+    /// `idle` every `interval`, which is how an idle engine thread shows it is alive.
+    fn next(&self, interval: Duration, idle: &dyn Fn()) -> Option<Job> {
         let mut st = self.state.lock().unwrap();
         loop {
             if st.closed {
                 return None;
             }
             if let Some(job) = st.waiting.pop_front() {
+                self.waiting_n.store(st.waiting.len(), Ordering::Relaxed);
                 return Some(job);
             }
-            st = self.wake.wait(st).unwrap();
+            let (guard, res) = self.wake.wait_timeout(st, interval).unwrap();
+            st = guard;
+            if res.timed_out() {
+                idle();
+            }
         }
     }
 
@@ -337,6 +438,7 @@ impl JobQueue {
             let mut st = self.state.lock().unwrap();
             st.closed = true;
             st.active = st.active.saturating_sub(st.waiting.len());
+            self.waiting_n.store(0, Ordering::Relaxed);
             std::mem::take(&mut st.waiting)
         };
         self.wake.notify_all();
@@ -346,12 +448,18 @@ impl JobQueue {
     fn waiting(&self) -> usize {
         self.state.lock().unwrap().waiting.len()
     }
+
+    /// The waiting jobs, from the atomic: no lock.
+    fn waiting_hint(&self) -> usize {
+        self.waiting_n.load(Ordering::Relaxed)
+    }
 }
 
 /// The engine's view of one job: deltas go down the job's channel; `cancelled` reads the flag.
 struct ChannelSink<'a> {
     cancel: &'a AtomicBool,
     tx: &'a Sender<Event>,
+    state: &'a StaticState,
 }
 
 impl JobSink for ChannelSink<'_> {
@@ -360,6 +468,7 @@ impl JobSink for ChannelSink<'_> {
     }
 
     fn delta(&mut self, d: Delta) {
+        self.state.tick();
         // A closed channel means the connection thread is gone, whatever the flag says.
         if self.tx.send(Event::Delta(d)).is_err() {
             self.cancel.store(true, Ordering::SeqCst);
@@ -369,14 +478,21 @@ impl JobSink for ChannelSink<'_> {
 
 /// The engine thread: build the engine here (it may not be `Send`), then run jobs in arrival order until the queue
 /// closes. A job whose client left while it waited is skipped without touching the engine.
-fn engine_main(queue: Arc<JobQueue>, state: Arc<StaticState>, make_engine: impl FnOnce() -> Box<dyn EngineApi>) {
+fn engine_main(queue: Arc<JobQueue>, state: Arc<StaticState>, interval: Duration, make_engine: impl FnOnce() -> Box<dyn EngineApi>) {
     let mut engine = make_engine();
-    while let Some(job) = queue.next() {
+    state.tick();
+    state.publish(engine.stats());
+    while let Some(job) = queue.next(interval, &|| state.tick()) {
         let Job { req, prompt, cancel, tx } = job;
         if cancel.load(Ordering::SeqCst) {
             state.note_unserved(Outcome::Skipped, None, Some(prompt.ids.len()));
         } else {
-            let result = engine.generate(&req, &prompt, &mut ChannelSink { cancel: &cancel, tx: &tx });
+            state.tick();
+            state.set_busy(true);
+            let result = engine.generate(&req, &prompt, &mut ChannelSink { cancel: &cancel, tx: &tx, state: &state });
+            state.set_busy(false);
+            state.tick();
+            state.publish(engine.stats());
             drop((req, prompt));
             let _ = tx.send(match result {
                 Ok(summary) => Event::Done(summary),
@@ -471,7 +587,8 @@ where
     let queue = JobQueue::new(cfg.max_queue);
     let engine_queue = queue.clone();
     let engine_state = state.clone();
-    std::thread::Builder::new().name("openai-engine".into()).spawn(move || engine_main(engine_queue, engine_state, make_engine))?;
+    let interval = cfg.heartbeat_interval.max(Duration::from_millis(1));
+    std::thread::Builder::new().name("openai-engine".into()).spawn(move || engine_main(engine_queue, engine_state, interval, make_engine))?;
     let ctx = Arc::new(Ctx { cfg, state, queue: queue.clone(), parse_gate: parse_gate.clone(), prompts });
     let stop_flag = stop.clone();
     let join = std::thread::Builder::new().name("openai-accept".into()).spawn(move || {
@@ -758,7 +875,7 @@ fn serve(stream: &mut TcpStream, ctx: &Ctx) {
     match head.path.as_str() {
         "/health" => {
             if ctx.state.is_loaded() {
-                write_response(stream, 200, &[], r#"{"status":"ok"}"#)
+                write_response(stream, 200, &[], &ctx.state.health_json(ctx.queue.waiting_hint()))
             } else {
                 write_error(stream, 503, "unavailable_error", "loading model", &[("Retry-After", "1")])
             }
@@ -807,7 +924,10 @@ fn chat(stream: &mut TcpStream, head: &mut Head, ctx: &Ctx) {
     };
     drop(body);
     let (req, ids) = match prepared {
-        Ok(r) => r,
+        Ok(r) => {
+            ctx.state.warn_ignored(&r.0.ignored);
+            r
+        }
         Err(e) => {
             ctx.state.note_unserved(Outcome::Refused, Some(e.status), None);
             return write_api_error(stream, &e);
@@ -910,7 +1030,7 @@ fn stream_reply(stream: &mut TcpStream, ctx: &Ctx, rx: &Receiver<Event>, include
                 }
                 out.push_str(&sse::finish_chunk(&meta, sum.finish));
                 if include_usage {
-                    out.push_str(&sse::usage_chunk(&meta, Usage { prompt_tokens: sum.prompt_tokens, completion_tokens: sum.completion_tokens }));
+                    out.push_str(&sse::usage_chunk(&meta, Usage::from(&sum)));
                 }
                 out.push_str(sse::DONE);
                 finished = true;
@@ -958,7 +1078,7 @@ fn plain_reply(stream: &mut TcpStream, ctx: &Ctx, rx: &Receiver<Event>) {
             Ok(Event::Delta(d)) => acc.push(d),
             Ok(Event::Done(sum)) => {
                 let meta = ChunkMeta::new(&ctx.state.model);
-                let usage = Usage { prompt_tokens: sum.prompt_tokens, completion_tokens: sum.completion_tokens };
+                let usage = Usage::from(&sum);
                 return write_response(stream, 200, &[], &sse::completion_json(&meta, &acc, sum.finish, usage));
             }
             Ok(Event::Failed(e)) => return write_api_error(stream, &e),
@@ -978,7 +1098,7 @@ fn plain_reply(stream: &mut TcpStream, ctx: &Ctx, rx: &Receiver<Event>) {
 mod tests {
     use super::*;
     use crate::multistream::{parse_json, JVal};
-    use crate::openai::engine_api::{EngineApi, FakeEngine, FakeScript, GenSummary, JobSink};
+    use crate::openai::engine_api::{EngineApi, FakeEngine, FakeScript, EngineStats, GenSummary, JobSink};
     use crate::openai::guard::ByteTokens;
     use crate::openai::parse::{Delta, FinishReason, ToolCall};
     use crate::openai::request::{ApiError, ChatRequest};
@@ -1097,7 +1217,8 @@ mod tests {
         assert_eq!(engine.completed(), 0, "the engine must still be blocked while the routes answered");
 
         let r = get(addr, "/health");
-        assert_eq!(r.body, r#"{"status":"ok"}"#);
+        let h = parse_json(&r.body).unwrap();
+        assert_eq!(h.get("status").unwrap().as_str(), Some("ok"), "the supervisor's probe needs a 2xx; the extra keys are for people: {}", r.body);
         let r = get(addr, "/v1/models");
         assert_eq!(r.body, r#"{"object":"list","data":[{"id":"inkling-test","object":"model"}]}"#);
         let r = get(addr, "/props");
@@ -1958,7 +2079,7 @@ mod tests {
             let t = thread::current();
             self.seen.lock().unwrap().push((t.id(), t.name().map(str::to_string)));
             sink.delta(Delta::Content(format!("call {}", self.calls.get())));
-            Ok(GenSummary { finish: FinishReason::Stop, prompt_tokens: 1, completion_tokens: 1 })
+            Ok(GenSummary { finish: FinishReason::Stop, prompt_tokens: 1, completion_tokens: 1, cached_tokens: 0 })
         }
     }
 
@@ -2417,6 +2538,108 @@ mod tests {
         assert_eq!((field_of(&l[0], "outcome"), field_of(&l[0], "finish_reason"), field_of(&l[0], "status")), ("skipped", "skipped", "-"), "{}", l[0]);
         assert!(field_of(&l[0], "prompt_tokens").parse::<usize>().unwrap() > 0);
         assert_eq!(engine.started_order(), ["A"], "B never reached the engine");
+        srv.shutdown();
+    }
+
+    // ---- /health gauges, cached_tokens, ignored fields (gj36.2.17 minor, comparison 3e and 5a) ----
+
+    fn health_of(addr: SocketAddr) -> (u16, crate::multistream::JVal) {
+        let r = get(addr, "/health");
+        let v = parse_json(&r.body).unwrap_or_else(|e| panic!("{e}: {}", r.body));
+        (r.status, v)
+    }
+
+    fn num_of(v: &crate::multistream::JVal, k: &str) -> u64 {
+        v.get(k).unwrap_or_else(|| panic!("no {k}")).as_f64().unwrap_or_else(|| panic!("{k} is not a number")) as u64
+    }
+
+    #[test]
+    fn health_reports_the_queue_the_counters_and_the_heartbeat_without_asking_the_engine() {
+        let mut cfg = test_cfg();
+        cfg.heartbeat_interval = ms(50);
+        let engine = Arc::new(FakeEngine::new(secs(60)));
+        engine.set_stats(EngineStats { committed_tokens: 1234, requests: 5, rollbacks: 2, exact_restores: 3, full_reprefills: 1 });
+        let srv = start(cfg, true, engine.clone());
+        let addr = srv.local_addr();
+        // idle: nothing queued, the engine alive, the counters as the engine published them at start
+        wait_for("the idle engine to mark itself alive", || health_of(addr).1.get("engine_heartbeat_age_ms").is_some());
+        thread::sleep(ms(300));
+        let (st, h) = health_of(addr);
+        assert_eq!(st, 200);
+        assert_eq!(h.get("status").unwrap().as_str(), Some("ok"));
+        assert_eq!((num_of(&h, "queue_depth"), num_of(&h, "committed_tokens"), num_of(&h, "requests")), (0, 1234, 5), "{h:?}");
+        assert_eq!((num_of(&h, "rollbacks"), num_of(&h, "exact_restores"), num_of(&h, "full_reprefills")), (2, 3, 1));
+        assert!(matches!(h.get("engine_busy"), Some(crate::multistream::JVal::Bool(false))), "{h:?}");
+        assert!(num_of(&h, "engine_heartbeat_age_ms") < 250, "an idle engine ticks every 50 ms: {h:?}");
+
+        // a job in prefill (60 s, no ticks) with two more behind it: the answer comes at once and shows it
+        let _a = open_stream(addr, &stream_body("A", false), secs(2));
+        wait_for("A to run", || engine.entered() == 1);
+        let _b = open_stream(addr, &stream_body("B", false), secs(2));
+        let _c = open_stream(addr, &stream_body("C", false), secs(2));
+        wait_for("B and C to queue", || srv.queued() == 2);
+        thread::sleep(ms(400));
+        let t = Instant::now();
+        let (st, h) = health_of(addr);
+        assert_eq!(st, 200);
+        assert!(t.elapsed() < ms(500), "/health waited for the engine");
+        assert_eq!(num_of(&h, "queue_depth"), 2, "{h:?}");
+        assert!(matches!(h.get("engine_busy"), Some(crate::multistream::JVal::Bool(true))), "{h:?}");
+        assert!(num_of(&h, "engine_heartbeat_age_ms") >= 300, "a prefill gives no sign of life, and the age says so: {h:?}");
+        engine.release();
+        srv.shutdown();
+    }
+
+    #[test]
+    fn health_stats_are_republished_after_every_job() {
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO));
+        let srv = start(test_cfg(), true, engine.clone());
+        let addr = srv.local_addr();
+        assert_eq!(num_of(&health_of(addr).1, "requests"), 0);
+        engine.set_stats(EngineStats { committed_tokens: 77, requests: 1, rollbacks: 0, exact_restores: 0, full_reprefills: 0 });
+        assert_eq!(exchange(addr, &post_chat_raw(&plain_body("A")), secs(2)).status, 200);
+        wait_for("the stats to be published", || num_of(&health_of(addr).1, "committed_tokens") == 77);
+        assert_eq!(num_of(&health_of(addr).1, "requests"), 1);
+        srv.shutdown();
+    }
+
+    #[test]
+    fn usage_carries_prompt_tokens_details_cached_tokens_in_both_reply_shapes() {
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO));
+        engine.push_script(FakeScript::tokens(2, Duration::ZERO).with_cached(5));
+        engine.push_script(FakeScript::tokens(2, Duration::ZERO).with_cached(7));
+        let srv = start(test_cfg(), true, engine.clone());
+        let addr = srv.local_addr();
+        let r = exchange(addr, &post_chat_raw(&plain_body("A")), secs(2));
+        let v = parse_json(&r.body).unwrap();
+        let usage = v.get("usage").unwrap();
+        assert_eq!(num_of(usage.get("prompt_tokens_details").unwrap(), "cached_tokens"), 5, "{}", r.body);
+        assert_eq!(num_of(usage, "prompt_tokens"), 7);
+        let mut s = open_stream(addr, &stream_body("B", true), secs(2));
+        let frames = s.all(secs(5));
+        let usage_frame = frames.iter().find_map(|f| match f {
+            Frame::Data(d) if d.contains("\"usage\"") => Some(d.clone()),
+            _ => None,
+        });
+        let u = parse_json(&usage_frame.expect("a usage frame")).unwrap();
+        assert_eq!(num_of(u.get("usage").unwrap().get("prompt_tokens_details").unwrap(), "cached_tokens"), 7);
+        srv.shutdown();
+    }
+
+    #[test]
+    fn stop_and_a_non_auto_tool_choice_are_warned_about_once_and_the_request_is_still_served() {
+        let (st, lines) = logging_state(131072);
+        let srv = spawn(test_cfg(), st, Arc::new(ByteTokens), quick_engine()).unwrap();
+        let addr = srv.local_addr();
+        let with = |extra: &str| format!(r#"{{"model":"m","messages":[{{"role":"user","content":"x"}}]{extra}}}"#);
+        for extra in [r#","stop":["END"]"#, r#","stop":"a""#, r#","tool_choice":"required""#, r#","tool_choice":{"type":"function","function":{"name":"f"}}"#, ""] {
+            assert_eq!(exchange(addr, &post_chat_raw(&with(extra)), secs(2)).status, 200, "{extra}");
+        }
+        // auto and an empty stop say nothing
+        assert_eq!(exchange(addr, &post_chat_raw(&with(r#","tool_choice":"auto","stop":[]"#)), secs(2)).status, 200);
+        let warns: Vec<String> = lines.lock().unwrap().iter().filter(|l| l.starts_with("WARN")).cloned().collect();
+        assert_eq!(warns.len(), 2, "one warning per field, not per request: {warns:?}");
+        assert!(warns[0].contains("\"stop\"") && warns[1].contains("tool_choice") && warns[1].contains("required"), "{warns:?}");
         srv.shutdown();
     }
 }

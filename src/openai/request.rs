@@ -123,6 +123,16 @@ pub struct StreamOptions {
     pub include_usage: bool,
 }
 
+/// Request fields that are read but not acted on, so the server can say so once (gj36.2.17 minor, comparison 3e).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IgnoredFields {
+    /// `stop` carries at least one sequence. The model ends its turn on its own end token; the sequences are not applied.
+    pub stop: bool,
+    /// A `tool_choice` other than `"auto"`: the text of a string (`none`, `required`), `function:<name>` for a forced
+    /// function, `object` for anything else. Tool use is always automatic.
+    pub tool_choice: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
     pub model: String,
@@ -139,6 +149,7 @@ pub struct ChatRequest {
     pub seed: Option<i64>,
     /// Top-level `reasoning_effort`, else `reasoning.effort`.
     pub reasoning_effort: Option<String>,
+    pub ignored: IgnoredFields,
 }
 
 /// Parse a request body. Order of checks: size (413), strict UTF-8 (400), JSON (400), then the fields (400).
@@ -196,6 +207,25 @@ pub fn parse_chat_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         },
     };
 
+    let ignored = IgnoredFields {
+        stop: match present(&root, "stop") {
+            Some(JVal::Str(s)) => !s.is_empty(),
+            Some(JVal::Arr(a)) => !a.is_empty(),
+            Some(_) => true,
+            None => false,
+        },
+        tool_choice: match present(&root, "tool_choice") {
+            None => None,
+            Some(JVal::Str(s)) if s == "auto" => None,
+            Some(JVal::Str(s)) => Some(s.clone()),
+            Some(o @ JVal::Obj(_)) => Some(match o.get("function").and_then(|f| f.get("name")).and_then(JVal::as_str) {
+                Some(name) => format!("function:{name}"),
+                None => "object".to_string(),
+            }),
+            Some(_) => Some("object".to_string()),
+        },
+    };
+
     Ok(ChatRequest {
         model,
         messages,
@@ -211,6 +241,7 @@ pub fn parse_chat_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         top_k: opt_uint(&root, "top_k")?,
         seed: opt_int(&root, "seed")?,
         reasoning_effort,
+        ignored,
     })
 }
 
@@ -555,6 +586,21 @@ mod tests {
         assert_400(&bad(&msg(r#"{"role": "user", "content": ["bare string"]}"#)));
         assert_400(&bad(&msg(r#"{"role": "user", "content": 5}"#)));
         assert_400(&bad(&msg(r#"{"role": "user", "content": {"type": "text", "text": "x"}}"#)));
+    }
+
+    #[test]
+    fn stop_and_a_non_auto_tool_choice_are_noted_as_ignored() {
+        let ig = |extra: &str| ok(&format!(r#"{{"model":"m","messages":[{{"role":"user","content":"x"}}]{extra}}}"#)).ignored;
+        assert_eq!(ig(""), IgnoredFields::default());
+        assert_eq!(ig(r#","stop":null,"tool_choice":null"#), IgnoredFields::default());
+        assert_eq!(ig(r#","stop":[],"tool_choice":"auto""#), IgnoredFields::default(), "nothing to ignore");
+        assert_eq!(ig(r#","stop":"""#), IgnoredFields::default());
+        assert!(ig(r#","stop":"END""#).stop);
+        assert!(ig(r#","stop":["a","b"]"#).stop);
+        assert_eq!(ig(r#","tool_choice":"none""#).tool_choice.as_deref(), Some("none"));
+        assert_eq!(ig(r#","tool_choice":"required""#).tool_choice.as_deref(), Some("required"));
+        assert_eq!(ig(r#","tool_choice":{"type":"function","function":{"name":"get_time"}}"#).tool_choice.as_deref(), Some("function:get_time"));
+        assert_eq!(ig(r#","tool_choice":{"type":"x"}"#).tool_choice.as_deref(), Some("object"));
     }
 
     #[test]

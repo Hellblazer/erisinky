@@ -41,6 +41,25 @@ pub struct GenSummary {
     pub finish: FinishReason,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
+    /// Prompt tokens the engine did not have to prefill because the context already held them (`usage.prompt_tokens_details.
+    /// cached_tokens`): `prompt_tokens` minus what was fed.
+    pub cached_tokens: usize,
+}
+
+/// What the engine reports about itself between jobs, for `/health`. The server copies it into atomics after every job,
+/// so `/health` reads numbers and never asks the engine thread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineStats {
+    /// Tokens the context holds now.
+    pub committed_tokens: usize,
+    /// Requests the engine has served.
+    pub requests: usize,
+    /// Checkpoint restores that left part of the prompt to prefill (`prefix::PrefixStats::rollbacks`).
+    pub rollbacks: usize,
+    /// Restores at the request's end, nothing prefilled (retries).
+    pub exact_restores: usize,
+    /// Requests that had to prefill everything again for want of a usable checkpoint.
+    pub full_reprefills: usize,
 }
 
 /// What a running job sees of its client. Both methods are cheap and never block.
@@ -59,12 +78,21 @@ pub trait EngineApi {
     /// becomes the HTTP error; once the stream is open it becomes an SSE error frame. Only the engine thread calls
     /// this, one job at a time.
     fn generate(&mut self, req: &ChatRequest, prompt: &Prompt, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError>;
+
+    /// The engine's own counters, read by the engine thread after each job (`EngineStats`). The default reports none.
+    fn stats(&self) -> EngineStats {
+        EngineStats::default()
+    }
 }
 
 /// A boxed engine is an engine, which is what the factory given to `server::spawn_with` returns.
 impl<T: EngineApi + ?Sized> EngineApi for Box<T> {
     fn generate(&mut self, req: &ChatRequest, prompt: &Prompt, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
         (**self).generate(req, prompt, sink)
+    }
+
+    fn stats(&self) -> EngineStats {
+        (**self).stats()
     }
 }
 
@@ -79,6 +107,8 @@ pub struct FakeScript {
     pub token_delay: Duration,
     pub finish: FinishReason,
     pub prompt_tokens: usize,
+    /// What the summary reports as not prefilled.
+    pub cached_tokens: usize,
     /// Fail after `fail_after` tokens with this error instead of finishing.
     pub fail: Option<(usize, ApiError)>,
 }
@@ -92,8 +122,14 @@ impl FakeScript {
             token_delay,
             finish: FinishReason::Stop,
             prompt_tokens: 7,
+            cached_tokens: 0,
             fail: None,
         }
+    }
+
+    pub fn with_cached(mut self, cached: usize) -> Self {
+        self.cached_tokens = cached;
+        self
     }
 
     pub fn with_prefill(mut self, prefill: Duration) -> Self {
@@ -143,6 +179,7 @@ struct FakeInner {
     max_running: AtomicUsize,
     emitted: AtomicUsize,
     cancelled_jobs: AtomicUsize,
+    stats: Mutex<EngineStats>,
 }
 
 /// A scripted engine for tests. Each job takes the next `FakeScript` (the default when none is left: one token,
@@ -171,6 +208,7 @@ impl FakeEngine {
                 max_running: AtomicUsize::new(0),
                 emitted: AtomicUsize::new(0),
                 cancelled_jobs: AtomicUsize::new(0),
+                stats: Mutex::new(EngineStats::default()),
             },
         }
     }
@@ -181,6 +219,11 @@ impl FakeEngine {
         self.inner.max_ctx = max_ctx;
         self.inner.n_past = n_past;
         self
+    }
+
+    /// What `stats()` reports from now on.
+    pub fn set_stats(&self, s: EngineStats) {
+        *self.inner.stats.lock().unwrap() = s;
     }
 
     /// How many jobs passed the re-check and started their prefill.
@@ -291,6 +334,7 @@ impl FakeEngine {
             token_delay: Duration::ZERO,
             finish: FinishReason::Stop,
             prompt_tokens: 7,
+            cached_tokens: 0,
             fail: None,
         });
         let mut produced = 0usize;
@@ -333,7 +377,7 @@ impl FakeEngine {
         inner.completed.fetch_add(1, Ordering::SeqCst);
         match failure {
             Some(e) => Err(e),
-            None => Ok(GenSummary { finish: script.finish, prompt_tokens: script.prompt_tokens, completion_tokens: produced }),
+            None => Ok(GenSummary { finish: script.finish, prompt_tokens: script.prompt_tokens, completion_tokens: produced, cached_tokens: script.cached_tokens }),
         }
     }
 }
@@ -342,11 +386,19 @@ impl EngineApi for FakeEngine {
     fn generate(&mut self, req: &ChatRequest, prompt: &Prompt, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
         self.run(req, prompt, sink)
     }
+
+    fn stats(&self) -> EngineStats {
+        *self.inner.stats.lock().unwrap()
+    }
 }
 
 impl EngineApi for Arc<FakeEngine> {
     fn generate(&mut self, req: &ChatRequest, prompt: &Prompt, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
         self.run(req, prompt, sink)
+    }
+
+    fn stats(&self) -> EngineStats {
+        *self.inner.stats.lock().unwrap()
     }
 }
 
@@ -1056,6 +1108,17 @@ impl RealEngine {
 }
 
 impl EngineApi for RealEngine {
+    fn stats(&self) -> EngineStats {
+        let s = self.cache.stats();
+        EngineStats {
+            committed_tokens: self.cache.committed().len(),
+            requests: self.next_id as usize,
+            rollbacks: s.rollbacks,
+            exact_restores: s.exact_restores,
+            full_reprefills: s.full_reprefills,
+        }
+    }
+
     fn generate(&mut self, req: &ChatRequest, prompt: &Prompt, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
         self.next_id += 1;
         let id = self.next_id.to_string();
@@ -1086,7 +1149,7 @@ impl EngineApi for RealEngine {
             let _ = self.cache.finish(&[], self.ctx.n_past);
             let d = DecodeReport { prompt_secs, decode_tokens: 0, decode_secs: 0.0, peak_ctx: self.ctx.n_past, finish: FinishReason::Length };
             self.ok_line(&id, Outcome::Cancelled, &prefix, &d);
-            return Ok(GenSummary { finish: FinishReason::Length, prompt_tokens: n_prompt, completion_tokens: 0 });
+            return Ok(GenSummary { finish: FinishReason::Length, prompt_tokens: n_prompt, completion_tokens: 0, cached_tokens: n_prompt - prefix.prefilled_tokens });
         }
 
         let first = match self.ctx.first_token() {
@@ -1126,7 +1189,7 @@ impl EngineApi for RealEngine {
         let d = DecodeReport { prompt_secs, decode_tokens: n, decode_secs, peak_ctx: n_past, finish };
         let outcome = if cancelled { Outcome::Cancelled } else { Outcome::Ok };
         self.ok_line(&id, outcome, &prefix, &d);
-        Ok(GenSummary { finish, prompt_tokens: n_prompt, completion_tokens: n })
+        Ok(GenSummary { finish, prompt_tokens: n_prompt, completion_tokens: n, cached_tokens: n_prompt - prefix.prefilled_tokens })
     }
 }
 

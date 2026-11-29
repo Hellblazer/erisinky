@@ -74,6 +74,8 @@ fn the_real_engine_generates_reuses_prefixes_and_matches_a_cold_prefill() {
         let sum = e.generate(&req, &prompt, &mut c).unwrap();
         assert!(sum.completion_tokens >= 1 && sum.completion_tokens <= 48, "{sum:?}");
         let line = lines.borrow().last().cloned().unwrap();
+        // usage.prompt_tokens_details.cached_tokens: what was not prefilled
+        assert_eq!(sum.cached_tokens, num(&line, "prompt_tokens") - num(&line, "prefilled_tokens"), "{line}");
         eprintln!("{line}\n  -> reasoning {:?} content {:?}", c.reasoning.chars().take(60).collect::<String>(), c.content.chars().take(60).collect::<String>());
         (c, line, sum.finish)
     };
@@ -150,6 +152,15 @@ fn the_real_engine_generates_reuses_prefixes_and_matches_a_cold_prefill() {
         assert_eq!(keys, inkling::openai::reqlog::KEYS, "{l}");
         assert!(field(l, "ts").parse::<u64>().unwrap() > 1_700_000_000_000, "{l}");
     }
+    // /health's counters are the same numbers the lines show
+    let count = |pred: &dyn Fn(&str) -> bool| all.iter().filter(|l| pred(l)).count();
+    let st = e.stats();
+    assert_eq!(st.requests, all.len());
+    assert_eq!(st.rollbacks, count(&|l| field(l, "rollback") != "none"));
+    assert_eq!(st.exact_restores, count(&|l| field(l, "restore") == "exact"));
+    assert_eq!(st.full_reprefills, count(&|l| field(l, "full_reprefill") == "yes"));
+    assert_eq!(st.committed_tokens, e.cache().committed().len());
+    assert!(st.exact_restores >= 2 && st.rollbacks >= 1, "{st:?}: the run has retries and a rollback");
     let outcomes: Vec<String> = all.iter().map(|l| field(l, "outcome")).collect();
     assert_eq!(outcomes, ["ok", "ok", "ok", "ok", "ok", "ok", "cancelled", "ok", "ok"], "the request the client left is the one marked cancelled");
 }
