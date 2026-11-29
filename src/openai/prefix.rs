@@ -969,6 +969,35 @@ mod tests {
         assert_eq!((s.rollbacks, s.full_reprefills), (1, 0));
     }
 
+    // Bead und7 (upstream PR #2): a one-token suffix reaches `EngineContext::prefill` as a one-token prefill, on both
+    // paths that can produce one. The real-engine check that its logits equal a cold prefill's is
+    // `tests/openai_one_token_suffix.rs`.
+    #[test]
+    fn an_append_of_exactly_one_token_is_a_one_token_prefill() {
+        let mut r = Rig::new();
+        let p = seq(100, 10);
+        let g = seq(200, 5);
+        r.turn("1", &p, &g);
+        r.ctx.clear_calls();
+        let rep = r.turn("2", &cat(&[&p, &g, &[300]]), &[]);
+        assert_eq!((rep.prefilled_tokens, rep.rollback, rep.full_reprefill), (1, None, false));
+        assert_eq!(r.non_snapshot_calls(), vec![CtxCall::Prefill { from: 15, len: 1 }]);
+    }
+
+    #[test]
+    fn a_restore_with_exactly_one_token_left_is_a_one_token_prefill() {
+        let mut r = Rig::new();
+        let p = seq(100, 10);
+        let g = seq(200, 5);
+        r.turn("1", &p, &g);
+        // Diverges inside the generation, and the request ends one token after the prompt checkpoint (10).
+        let req = cat(&[&p, &[999]]);
+        r.ctx.clear_calls();
+        let rep = r.turn("2", &req, &[]);
+        assert_eq!((rep.prefilled_tokens, rep.rollback, rep.full_reprefill), (1, Some(5), false));
+        assert_eq!(r.non_snapshot_calls(), vec![CtxCall::Restore { pos: 10 }, CtxCall::Truncate(10), CtxCall::Prefill { from: 10, len: 1 }]);
+    }
+
     #[test]
     fn divergence_before_every_checkpoint_is_a_full_reprefill_and_counted_as_one() {
         let mut r = Rig::new();
