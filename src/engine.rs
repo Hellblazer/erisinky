@@ -3019,7 +3019,7 @@ mod accum_layout_tests {
             let e = Enc::new(&cb);
             e.pso(&gpu.pso("k_layout_sg")); e.buf(&buf_a, 0, 2); e.bytes(&zero, 5);
             e.dispatch((1, 1, 1), 32);
-            e.end(); cb.commit(); cb.waitUntilCompleted();
+            e.end(); cb.commit(); cb.wait_ok();
             let o = unsafe { std::slice::from_raw_parts(buf_a.contents().as_ptr() as *const i32, 32 * 64) };
             classify_sg_layout(o)
         };
@@ -3028,7 +3028,7 @@ mod accum_layout_tests {
             let e = Enc::new(&cb);
             e.pso(&gpu.pso("k_layout_att")); e.buf(&buf_a, 0, 2); e.buf(&buf_kv, 0, 3); e.bytes(&zero, 5);
             e.dispatch((1, 1, 1), 256);
-            e.end(); cb.commit(); cb.waitUntilCompleted();
+            e.end(); cb.commit(); cb.wait_ok();
             let o = unsafe { std::slice::from_raw_parts(buf_a.contents().as_ptr() as *const i32, 256 * 64) };
             classify_att_layout(o)
         };
@@ -3090,7 +3090,7 @@ mod accum_layout_tests {
             e.pso(&gpu.pso(sg_name)); e.bytes(&ha, 5);
             if t > 64 { e.dispatch((t.div_ceil(128), rows / 64, 1), 256); }
             else { e.dispatch((1, rows / 64, 1), 128); }
-            e.end(); cb.commit(); cb.waitUntilCompleted();
+            e.end(); cb.commit(); cb.wait_ok();
 
             unsafe {
                 let af = buf_a.contents().as_ptr() as *const f32;
@@ -3176,7 +3176,7 @@ mod accum_layout_tests {
                 e.barrier();
                 e.pso(&gpu.pso(moe_name)); e.bytes(&mha, 5);
                 e.dispatch((1, y_tiles, 1), tg);
-                e.end(); cb.commit(); cb.waitUntilCompleted();
+                e.end(); cb.commit(); cb.wait_ok();
 
                 unsafe {
                     let af = buf_a.contents().as_ptr() as *const f32;
@@ -3235,7 +3235,7 @@ mod accum_layout_tests {
             e.buf(&buf_pb, 0, 1); e.buf(&buf_a, 0, 2);
             e.pso(&gpu.pso(cname)); e.bytes(&ca, 5);
             e.dispatch((t.div_ceil(128), E / 32, 1), 256);
-            e.end(); cb.commit(); cb.waitUntilCompleted();
+            e.end(); cb.commit(); cb.wait_ok();
 
             unsafe {
                 let af = buf_a.contents().as_ptr() as *const f32;
@@ -3305,7 +3305,7 @@ mod accum_layout_tests {
             e.barrier();
             e.pso(&gpu.pso(aname)); e.bytes(&ah, 5);
             e.dispatch((t.div_ceil(32), NH, 1), 256);
-            e.end(); cb.commit(); cb.waitUntilCompleted();
+            e.end(); cb.commit(); cb.wait_ok();
 
             unsafe {
                 let af = buf_a.contents().as_ptr() as *const f32;
