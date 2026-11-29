@@ -1457,6 +1457,10 @@ impl Engine {
         if sg_lay == att_lay { sg_lay } else { AccumLayout::Unsupported }
     }
     #[inline] fn is_pair(&self) -> bool { self.accum_layout == AccumLayout::Pair }
+    /// The fp16 tensor path with the M5 quad accumulator layout. The batch, 256K, offload and persona-LoRA kernels
+    /// (`batch.metal`, `batch_opt.metal`, `persona.metal`) have only quad register epilogues, so they must not run on the
+    /// pair layout (M1-M4) that `hgemm` now also accepts.
+    pub fn quad_hgemm(&self) -> bool { self.hgemm && self.accum_layout == AccumLayout::Quad }
     #[inline] fn moe_cls(&self) -> &'static [(&'static str, usize, usize); NTC] {
         if self.is_pair() { &MOE_CLS_P } else { &MOE_CLS }
     }
@@ -2656,6 +2660,7 @@ impl Engine {
             self.tohalf_x(e, C_GATHER, sh(b.fh, E / 2), E, b.xgh, E, E, n * TOPK, Some(b.perm), true);
             e.barrier();
             let moe_lora = self.persona.borrow().as_ref().is_some_and(|p| p.has_moe_lora());
+            assert!(!(moe_lora && self.is_pair()), "persona MoE LoRA prefill (k_moe_sg_lora) has only the M5 quad epilogue; set INK_NO_HGEMM=1 on Apple7-9");
             // tiles in four widths, sized on the GPU by the routing kernel (indirect dispatch); classes run concurrently
             if self.skip.get() & (1 << C_GU) == 0 {
                 if moe_lora {
