@@ -97,7 +97,7 @@ fn every_qwen_code_capture_body_renders_through_the_request_path() {
         assert!(in_cap > 0, "{cap}: no records examined");
     }
     assert_eq!(n, 48, "8 + 10 + 4 + 26 captured requests");
-    assert!(longest > 100_000, "the longest captured prompt is {longest} bytes; the captures were not read");
+    assert_eq!(longest, 177_443, "the longest captured prompt, in bytes (the largest p0 reference text from transformers is the same size)");
 }
 
 #[test]

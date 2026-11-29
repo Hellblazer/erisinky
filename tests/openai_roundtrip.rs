@@ -15,11 +15,15 @@ mod common;
 use common::{body_of, CAPTURES};
 use inkling::multistream::parse_json;
 use inkling::openai::convert::render_input;
-use inkling::openai::parse::{json_string, to_json_compact, Delta, FinishReason, OutputParser, Specials, ToolCall as ParsedCall};
+use inkling::openai::parse::{json_string, Delta, FinishReason, OutputParser, Specials, ToolCall as ParsedCall};
 use inkling::openai::render::{render_chat, Content, Message, Role, ToolCall};
 use inkling::openai::request::parse_chat_request;
 
 const S: Specials = Specials::INKLING;
+
+/// Top-level members in the arguments of the 48 captured calls (counted over the four captures' last requests by a
+/// script outside this crate).
+const MEMBERS_IN_CAPTURE_ARGS: usize = 105;
 
 fn lit(id: u32) -> &'static str {
     match id {
@@ -121,6 +125,12 @@ const CASES: &[Case] = &[
     Case { reasoning: "", content: "héllo 世界 🚀 \"quoted\" \\ and\nnewline", calls: &[] },
     Case { reasoning: "plan: call it", content: "", calls: &[("run", r#"{"cmd": "echo \"é\"\n", "cwd": "/tmp"}"#, r#"{"cmd":"echo \"é\"\n","cwd":"/tmp"}"#)] },
     Case { reasoning: "", content: "", calls: &[] },
+    // number lexemes survive the whole loop as text: 1.0 stays a float, a 64-bit int stays exact, 1.50 reads as 1.5
+    Case {
+        reasoning: "",
+        content: "",
+        calls: &[("calc", r#"{"x": 1.0, "id": 123456789012345678, "r": 1.50, "z": -0.0, "e": 1e2, "k": [2, 3.0]}"#, r#"{"e":100.0,"id":123456789012345678,"k":[2,3.0],"r":1.5,"x":1.0,"z":-0.0}"#)],
+    },
 ];
 
 fn assistant_of(c: &Case) -> Message {
@@ -218,12 +228,12 @@ fn the_parsed_turn_sent_back_renders_to_the_text_the_model_wrote() {
         assert_eq!(again, want, "case {n}");
         with_calls += t.calls.len();
     }
-    assert_eq!(with_calls, 4, "the cases carry 4 tool calls");
+    assert_eq!(with_calls, 5, "the cases carry 5 tool calls");
 }
 
 #[test]
 fn every_assistant_turn_of_every_capture_round_trips_through_the_real_renderer() {
-    let (mut turns, mut calls, mut with_reasoning, mut with_content, mut exact_args) = (0, 0, 0, 0, 0);
+    let (mut turns, mut calls, mut with_reasoning, mut with_content, mut exact_args, mut members) = (0, 0, 0, 0, 0, 0);
     for (cap, jsonl) in CAPTURES {
         // the last request of a capture holds the whole conversation
         let line = jsonl.lines().filter(|l| !l.trim().is_empty()).last().unwrap();
@@ -248,9 +258,14 @@ fn every_assistant_turn_of_every_capture_round_trips_through_the_real_renderer()
                 assert_eq!(got.name, sent.name, "{cap} message {i}");
                 // the arguments the parser returns are what the renderer writes for the client's own text
                 assert!(gen.contains(&format!("\"args\":{}}}<|end_message|>", got.arguments)), "{cap} message {i}");
-                // same object as the client sent, as data; only the member order of the top level may differ
-                let (a, b) = (parse_json(&got.arguments).unwrap(), parse_json(&sent.arguments_raw).unwrap());
-                assert_eq!(to_json_compact(&a, true), to_json_compact(&b, true), "{cap} message {i}: arguments changed");
+                // the same members as the client wrote, as raw text (no number or string passes through a value type
+                // here): only the order of the top-level members may differ. qwen-code writes compact JSON, so a member's
+                // text is the same on both sides.
+                let (mut mg, mut ms) = (top_level_members(&got.arguments), top_level_members(&sent.arguments_raw));
+                mg.sort();
+                ms.sort();
+                assert_eq!(mg, ms, "{cap} message {i}: arguments changed");
+                members += mg.len();
                 exact_args += (got.arguments == sent.arguments_raw) as usize;
             }
             turns += 1;
@@ -264,6 +279,56 @@ fn every_assistant_turn_of_every_capture_round_trips_through_the_real_renderer()
     // qwen-code sends `file_path, old_string, new_string`; T writes the keys sorted, so the 5 `edit` calls whose keys
     // are not already in order (an independent count over the captures) come back reordered, the other 43 unchanged
     assert_eq!(exact_args, 43);
+    assert_eq!(members, MEMBERS_IN_CAPTURE_ARGS, "members compared");
+}
+
+/// The members of a JSON object text, each as written (`"key":value`), split at the commas of the top level.
+fn top_level_members(json: &str) -> Vec<String> {
+    let (mut out, mut cur) = (Vec::new(), String::new());
+    let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+    for c in json.trim().chars() {
+        if in_str {
+            cur.push(c);
+            match (esc, c) {
+                (true, _) => esc = false,
+                (false, '\\') => esc = true,
+                (false, '"') => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_str = true;
+                cur.push(c);
+            }
+            '{' | '[' => {
+                depth += 1;
+                if depth > 1 {
+                    cur.push(c);
+                }
+            }
+            '}' | ']' => {
+                depth -= 1;
+                if depth >= 1 {
+                    cur.push(c);
+                }
+            }
+            ',' if depth == 1 => out.push(std::mem::take(&mut cur).trim().to_string()),
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+#[test]
+fn top_level_members_splits_at_the_top_level_only() {
+    assert_eq!(top_level_members(r#"{"b":{"x":1,"y":[1,2]},"a":"p,q}","c":1.0}"#), [r#""b":{"x":1,"y":[1,2]}"#, r#""a":"p,q}""#, r#""c":1.0"#]);
+    assert_eq!(top_level_members("{}"), Vec::<String>::new());
+    assert_eq!(top_level_members(r#"{ "z": 1 , "a" : "q\\\"," }"#), [r#""z": 1"#, r#""a" : "q\\\",""#]);
 }
 
 #[test]

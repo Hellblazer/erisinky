@@ -38,16 +38,16 @@ fn decoded(tk: &Tokenizer, ids: &[u32]) -> Vec<u8> {
     ids.iter().flat_map(|&i| tk.decode_bytes(i)).collect()
 }
 
-/// Fixture and how many of its message-text segments carry a control literal: the user task and a tool result;
-/// the reasoning, the call JSON and the tool declaration JSON.
-const HOSTILE: [(&str, usize); 2] = [("syn-29-control-literals-in-content", 2), ("syn-30-control-literals-in-args-reasoning-tools", 3)];
+/// Fixture, how many of its message-text segments carry a control literal (the user task and a tool result; the
+/// reasoning, the call JSON and the tool declaration JSON) and how many control tokens its template emits.
+const HOSTILE: [(&str, usize, usize); 2] = [("syn-29-control-literals-in-content", 2, 42), ("syn-30-control-literals-in-args-reasoning-tools", 3, 43)];
 
 #[test]
 #[ignore = "needs INKLING_GGUF=<path to an Inkling-2-Mini gguf>"]
 fn a_control_literal_in_a_message_tokenizes_to_text_tokens() {
     let tk = tokenizer();
     let all = g1a_fixtures();
-    for (name, want_bodies) in HOSTILE {
+    for (name, want_bodies, want_specials) in HOSTILE {
         let (_, text, _) = all.iter().find(|(n, _, _)| n == name).unwrap_or_else(|| panic!("no fixture {name}"));
         let segs = segs_of(text);
         let ids = tokenize_segments(&tk, &segs);
@@ -59,7 +59,7 @@ fn a_control_literal_in_a_message_tokenizes_to_text_tokens() {
         let twin_segs = segs_of(&twin_text);
         let twin_ids = tokenize_segments(&tk, &twin_segs);
         let want = n_special(&tk, &twin_ids);
-        assert!(want >= 30, "{name}: the template's own control tokens were not counted ({want})");
+        assert_eq!(want, want_specials, "{name}: the template's own control tokens");
         assert_eq!(n_special(&tk, &ids), want, "{name}: a message literal became a control token");
 
         // parsing the whole prompt, as llama.cpp does, would have turned them into control tokens

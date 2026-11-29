@@ -171,15 +171,33 @@ fn effort_fixtures_print_the_expected_level() {
     }
 }
 
-#[test]
-fn repeated_id_fixtures_concatenate_tool_names() {
-    // syn-07: the second call and its result take the id of the first, in one turn.
+/// The tool-result headers (the text between `<|message_tool|>` and `<|content_text|>`) of a fixture, in order.
+fn tool_headers(name: &str) -> Vec<String> {
     let all = g1a_fixtures();
-    let d = &all.iter().find(|(n, _, _)| n == "syn-07-repeated-id-same-turn").unwrap().2;
-    let text = render_chat(&msgs_of(d), &[], None).unwrap();
-    // The shared id yields two names on each of the two results that carry it.
-    let headers: Vec<&str> = text.split("<|message_tool|>").skip(1).map(|p| p.split("<|content_text|>").next().unwrap()).collect();
-    assert_eq!(headers.len(), 3);
-    assert_eq!(headers[0], headers[1], "two results with one id share a header");
-    assert!(headers[0].len() > headers[2].len(), "a repeated id concatenates the names of both calls: {headers:?}");
+    let d = &all.iter().find(|(n, _, _)| n == name).unwrap_or_else(|| panic!("no fixture {name}")).2;
+    let text = render_chat(&msgs_of(d), &tools_of(d), None).unwrap();
+    text.split("<|message_tool|>").skip(1).map(|p| p.split("<|content_text|>").next().unwrap().to_string()).collect()
+}
+
+#[test]
+fn repeated_id_fixtures_concatenate_every_matching_tool_name_in_message_order() {
+    // syn-07: calls (run_shell_command, id X), (read_file, id X), (read_file, id Y); results for X, X, Y.
+    assert_eq!(tool_headers("syn-07-repeated-id-same-turn"), ["run_shell_commandread_file", "run_shell_commandread_file", "read_file"]);
+    // syn-08: id V on a run_shell_command call, again on a read_file call two turns later, and id F, G between and after.
+    assert_eq!(
+        tool_headers("syn-08-repeated-id-across-turns"),
+        ["run_shell_commandread_file", "read_file", "run_shell_commandread_file", "run_shell_command"]
+    );
+    // the same name twice is written twice (nothing deduplicates)
+    assert_eq!(tool_headers("syn-65-repeated-id-same-name-same-turn"), ["read_fileread_file", "read_fileread_file"]);
+    assert_eq!(tool_headers("syn-66-repeated-id-same-name-across-turns"), ["read_fileread_file", "read_fileread_file"]);
+}
+
+#[test]
+fn unmatched_missing_and_named_tool_results_have_the_header_t_gives_them() {
+    assert_eq!(tool_headers("syn-67-tool-call-id-unmatched"), ["read_file", ""]);
+    assert_eq!(tool_headers("syn-68-tool-call-id-empty-string"), ["read_file", ""]);
+    assert_eq!(tool_headers("syn-69-tool-call-id-missing"), [""]);
+    assert_eq!(tool_headers("syn-70-tool-call-id-null-array-content"), ["", ""]);
+    assert_eq!(tool_headers("syn-64-name-tool-wins-over-call-id"), ["explicit", "list_dir"]);
 }

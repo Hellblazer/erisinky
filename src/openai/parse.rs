@@ -885,8 +885,9 @@ mod tests {
             with_content += !content.is_empty() as usize;
             with_calls += !want.is_empty() as usize;
         }
-        // non-vacuity: the capture really exercises each shape
-        assert!(turns >= 20 && with_reasoning >= 5 && with_content >= 5 && with_calls >= 20, "{turns} {with_reasoning} {with_content} {with_calls}");
+        // non-vacuity: an independent count over the capture's last request (26 assistant turns, 14 with reasoning,
+        // 12 with content, 25 with tool calls) shows each shape was really parsed
+        assert_eq!((turns, with_reasoning, with_content, with_calls), (26, 14, 12, 25));
     }
 
     // ------------------------------------------------------------------- the real vocab (run with INKLING_GGUF set)

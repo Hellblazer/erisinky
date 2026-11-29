@@ -456,16 +456,21 @@ mod tests {
 
     #[test]
     fn fixture_tool_arguments_keep_the_client_text_and_key_order() {
-        let first = include_str!("../../tests/fixtures/qwen-code-0.15.6/run-1.jsonl").lines().last().unwrap();
-        let req = ok(body_of(first));
-        let tc = req.messages.iter().flat_map(|m| m.tool_calls.iter()).next().expect("a tool call");
-        let reparsed = parse_json(&tc.arguments_raw).unwrap();
-        match (&tc.arguments, &reparsed) {
-            (JVal::Obj(a), JVal::Obj(b)) => {
-                assert!(!a.is_empty());
-                let ka: Vec<&str> = a.iter().map(|(k, _)| k.as_str()).collect();
-                let kb: Vec<&str> = b.iter().map(|(k, _)| k.as_str()).collect();
-                assert_eq!(ka, kb);
+        // run-1's last request, the first `edit` call: qwen-code writes `file_path, old_string, new_string`, which is
+        // not sorted order, so a parser that sorted or reordered would show here. The expected values are literals.
+        let last = include_str!("../../tests/fixtures/qwen-code-0.15.6/run-1.jsonl").lines().last().unwrap();
+        let req = ok(body_of(last));
+        let tc = req.messages.iter().flat_map(|m| m.tool_calls.iter()).find(|tc| tc.name == "edit").expect("an edit call");
+        assert_eq!(
+            tc.arguments_raw,
+            r#"{"file_path":"/Volumes/data/tmp/gj36-capture-1/stats.py","old_string":"def mean(xs):\n    return sum(xs) / len(xs) + 1","new_string":"def mean(xs):\n    return sum(xs) / len(xs)"}"#
+        );
+        match &tc.arguments {
+            JVal::Obj(p) => {
+                assert_eq!(p.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["file_path", "old_string", "new_string"]);
+                assert_eq!(p[0].1.as_str(), Some("/Volumes/data/tmp/gj36-capture-1/stats.py"));
+                assert_eq!(p[1].1.as_str(), Some("def mean(xs):\n    return sum(xs) / len(xs) + 1"));
+                assert_eq!(p[2].1.as_str(), Some("def mean(xs):\n    return sum(xs) / len(xs)"));
             }
             _ => panic!("arguments must be an object"),
         }

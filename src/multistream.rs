@@ -2150,7 +2150,6 @@ mod tests {
         assert!(parse_json(r#""\udc00""#).is_err());
         assert!(parse_json(r#""\ud800x""#).is_err());
         assert!(parse_json(r#""\ud800A""#).is_err());
-        assert!(parse_json(r#""\ud800A""#).is_err());
         assert!(parse_json(r#""\ud800\ud800""#).is_err());
         assert!(parse_json(r#""\ude00\ud83d""#).is_err());
     }
@@ -2163,16 +2162,26 @@ mod tests {
 
     #[test]
     fn surrogate_pair_decodes() {
-        let v = parse_json(r#""😀""#).unwrap();
+        // real `\uXXXX` escapes (a raw string keeps the backslashes), not the characters themselves
+        let v = parse_json(r#""\ud83d\ude00""#).unwrap();
         assert_eq!(v.as_str(), Some("\u{1F600}"));
-        let v = parse_json("\"a\u{1F600}b\"").unwrap();
+        let v = parse_json(r#""a\ud83d\ude00b""#).unwrap();
         assert_eq!(v.as_str(), Some("a\u{1F600}b"));
+        // the ends of the pair range: U+10000 and U+10FFFF
+        assert_eq!(parse_json(r#""\ud800\udc00""#).unwrap().as_str(), Some("\u{10000}"));
+        assert_eq!(parse_json(r#""\udbff\udfff""#).unwrap().as_str(), Some("\u{10FFFF}"));
+        // the low half decides the low 10 bits and the high half the next 10
+        assert_eq!(parse_json(r#""\ud801\udc37""#).unwrap().as_str(), Some("\u{10437}"));
+        assert_eq!(parse_json(r#""\ud83e\udd80""#).unwrap().as_str(), Some("\u{1F980}"));
     }
 
     #[test]
     fn bmp_unicode_escape_decodes() {
-        let v = parse_json(r#""Aé中""#).unwrap();
+        let v = parse_json(r#""\u0041\u00e9\u4e2d""#).unwrap();
         assert_eq!(v.as_str(), Some("A\u{e9}\u{4e2d}"));
+        assert_eq!(parse_json(r#""\u0000\uffff\ud7ff\ue000""#).unwrap().as_str(), Some("\u{0}\u{ffff}\u{d7ff}\u{e000}"));
+        // escapes and literals side by side decode alike
+        assert_eq!(parse_json("\"\u{e9}\\u00e9\"").unwrap().as_str(), Some("\u{e9}\u{e9}"));
     }
 
     #[test]
