@@ -907,9 +907,12 @@ fn stream_reply(stream: &mut TcpStream, ctx: &Ctx, rx: &Receiver<Event>, include
 }
 
 /// A plain reply: wait for the job to end, then answer once. Nothing is written before that, so the only way to
-/// learn the client left is the peek.
+/// learn the client left is the peek. The peek runs on a timer (`disconnect_poll`), checked after every event as well
+/// as when the channel is quiet: during decode a delta arrives every few milliseconds, so a peek that waited for a
+/// quiet channel would never run (gj36.2.16 C1).
 fn plain_reply(stream: &mut TcpStream, ctx: &Ctx, rx: &Receiver<Event>) {
     let mut acc = Accum::default();
+    let mut last_peek = Instant::now();
     loop {
         match wait_for_event(rx, ctx.cfg.disconnect_poll) {
             Ok(Event::Delta(d)) => acc.push(d),
@@ -920,10 +923,12 @@ fn plain_reply(stream: &mut TcpStream, ctx: &Ctx, rx: &Receiver<Event>) {
             }
             Ok(Event::Failed(e)) => return write_api_error(stream, &e),
             Err(RecvTimeoutError::Disconnected) => return write_api_error(stream, &gone_error()),
-            Err(RecvTimeoutError::Timeout) => {
-                if peer_closed(stream) {
-                    return;
-                }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if last_peek.elapsed() >= ctx.cfg.disconnect_poll {
+            last_peek = Instant::now();
+            if peer_closed(stream) {
+                return;
             }
         }
     }
@@ -1747,6 +1752,28 @@ mod tests {
         drop(s);
         wait_for("the job to be cancelled", || engine.completed() == 1);
         assert_eq!(engine.cancelled_jobs(), 1);
+        srv.shutdown();
+    }
+
+    #[test]
+    fn a_non_streaming_client_that_leaves_during_decode_cancels_the_job() {
+        // Tokens arrive every 20 ms, faster than the 50 ms poll: a peek that runs only when the channel is quiet
+        // never runs, and the job decodes to the end for a client that is gone (gj36.2.16 C1).
+        let mut cfg = test_cfg();
+        cfg.disconnect_poll = ms(50);
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO));
+        engine.push_script(FakeScript::tokens(400, ms(20))); // 8 s if nobody stops it
+        let srv = start(cfg, true, engine.clone());
+        let mut s = TcpStream::connect(srv.local_addr()).unwrap();
+        s.write_all(&post_chat_raw(&plain_body("A"))).unwrap();
+        wait_for("3 tokens to flow", || engine.emitted() >= 3);
+        let at_close = engine.emitted();
+        drop(s);
+        wait_for("the job to be cancelled", || engine.completed() == 1);
+        assert_eq!(engine.cancelled_jobs(), 1);
+        let after = engine.emitted();
+        assert!(after < 400, "the engine ran to the end ({after} tokens)");
+        assert!(after - at_close <= 30, "{} tokens after the client closed", after - at_close);
         srv.shutdown();
     }
 
