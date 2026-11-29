@@ -4,43 +4,57 @@
 //! The context has two kinds of state. Full-attention K/V is indexed by position, so rewinding it is a change of
 //! `n_past`. The conv state and the sliding-window ring are recurrent: after position `p` they hold a function of
 //! everything before it, and no truncate rewinds them. So a context can go back to position `p` only by restoring a
-//! snapshot taken at exactly `p`. This module therefore keeps two:
-//! - `ck_prompt`, at the end of the last request's prompt;
-//! - `ck_gen`, at the end of that request's generation (the end of the committed list).
+//! snapshot taken at exactly `p`. A snapshot also carries the next-token logits at `p`, so a context restored from
+//! one can produce its first token without feeding anything (`EngineContext::first_token`).
 //!
-//! Per request (`PrefixCache::prepare`), with `lcp` the longest common prefix of the request and the committed list:
-//! - the request equals the committed list: nothing to prefill (`Same`);
-//! - the committed list is a prefix of the request (`lcp == committed.len()`): prefill the suffix (`Append`);
-//! - otherwise the request diverges inside the committed list. Restore the latest checkpoint at or before
-//!   `min(lcp, request.len() - 1)`, truncate to its position and prefill from there (`Rollback`, logged with its
-//!   depth, `committed.len() - pos`). The `- 1` is there because the logits are not part of a snapshot: a restore
-//!   needs at least one token to feed afterwards, so a checkpoint at the very end of the request cannot serve it;
-//! - with no such checkpoint, reset and prefill everything (`Full`, counted apart from rollbacks, residual z7dk).
-//!   The first request into an empty context is `Cold`: nothing was lost, so it is neither.
+//! # Checkpoints (Sam's decision of 2026-11-29, replacing the end-of-generation checkpoint)
+//! At most two are kept: the end of the current committed prompt (`cur`) and the end of the prompt before it
+//! (`prev`). A checkpoint's position is always the length of a request's prompt. A request is served as follows,
+//! with `lcp` the longest common prefix of the request and the committed list:
+//! - empty context: `Cold`, prefill everything (neither a rollback nor a re-prefill);
+//! - request equals the committed list: `Same`, prefill nothing (the live logits are those of the list's end);
+//! - the committed list is a prefix of the request: `Append`, prefill the suffix, no checkpoint needed;
+//! - otherwise the request leaves the committed list early. Restore the latest checkpoint at or before `lcp`
+//!   (`Rollback`, logged with depth `committed.len() - pos`), truncate to it and prefill `req[pos..]`. A checkpoint
+//!   at exactly the end of the request needs logits, since nothing is left to feed: an exact retry is then a restore
+//!   alone, `prefilled_tokens=0`, and the first token comes from the restored logits (`LogitsSource::Restored`). A
+//!   checkpoint without logits is usable only below the request's last token;
+//! - no usable checkpoint: `Full`, reset and prefill everything, counted apart from rollbacks (residual z7dk).
 //!
-//! `ck_gen` sits at the end of the committed list, so a request that diverges before that end cannot use it, and
-//! one that does not diverge needs no checkpoint. It is kept because the design asks for it and the choice rule
-//! is general; `plan` is tested with positions the single-context flow cannot produce.
+//! Lifecycle, per request, in this order:
+//! 1. Drop what the request makes untrue: after a `Rollback`, every checkpoint with `pos > lcp` (it describes tokens
+//!    that differ from the request's); after `Cold` or `Full`, all of them. After `Same` and `Append` none (all are
+//!    at or before the committed length). A restore the engine refuses drops that checkpoint and re-plans.
+//! 2. Prefill the suffix.
+//! 3. Promote. `prev` becomes the latest remaining checkpoint below the request's end (the old `cur`, or the old
+//!    `prev` when the old `cur` was dropped); every other old checkpoint is dropped, then `cur` is taken at the
+//!    request's end, or kept when a checkpoint with logits already stands exactly there (an exact retry). Promotion
+//!    relabels, it copies nothing, and the drops come before the new snapshot, so at most two snapshots are alive
+//!    at any moment and a third is never allocated.
+//! 4. `finish` records the generated tokens. No snapshot is taken: the end of the generation is not a checkpoint.
 //!
-//! Memory: a checkpoint is `Engine::snapshot()`, the conv state plus the sliding-window ring, about 164 MiB at a
-//! full window (smaller below 1024 tokens, when the ring is not yet at its full size). At most two live at once,
-//! so about 328 MiB on top of the model and the K/V. A new checkpoint is taken only after the ones it replaces are
-//! dropped, so there is no third.
+//! A checkpoint never describes overwritten tokens: it is dropped in step 1 as soon as a request differs from the
+//! tokens it covers, and the tokens before `lcp` are the same ones the prefill rewrites.
+//!
+//! Memory: a checkpoint is `Engine::snapshot()`, the conv state plus the sliding-window ring (about 164 MiB at a
+//! full window, smaller below 1024 tokens), plus the logits (`n_vocab` f32, about 0.8 MB at a 200k vocabulary). Two
+//! of them are about 329 MiB on top of the model and the K/V. One snapshot (a memcpy of that size) is taken per
+//! request, none at the end of a generation.
 //!
 //! The pure decisions (`common_prefix`, `plan`) need no engine. `PrefixCache` drives an `EngineContext`.
 
-use super::engine_api::{CtxError, EngineContext};
+use super::engine_api::{CtxError, EngineContext, SnapshotInfo};
 
 /// Length of the longest common prefix of `a` and `b`.
 pub fn common_prefix(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-/// Which checkpoint.
+/// What `plan` needs to know of a checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CkKind {
-    Prompt,
-    Gen,
+pub struct CkInfo {
+    pub pos: usize,
+    pub logits: bool,
 }
 
 /// What to do with one request.
@@ -52,15 +66,14 @@ pub enum Plan {
     Same,
     /// The committed list is a prefix of the request: prefill from `from`.
     Append { from: usize },
-    /// Restore the checkpoint at `pos`, truncate to it, prefill from there.
-    Rollback { ck: CkKind, pos: usize },
+    /// Restore the checkpoint at `pos`, truncate to it, prefill from there (nothing when `pos` is the request's end).
+    Rollback { pos: usize },
     /// Nothing usable: reset and prefill everything.
     Full,
 }
 
-/// The decision, from lengths alone. `lcp` is `common_prefix(committed, request)`; the checkpoint arguments are the
-/// positions of the checkpoints held, if any.
-pub fn plan(committed_len: usize, lcp: usize, req_len: usize, ck_prompt: Option<usize>, ck_gen: Option<usize>) -> Plan {
+/// The decision, from lengths alone. `lcp` is `common_prefix(committed, request)`.
+pub fn plan(committed_len: usize, lcp: usize, req_len: usize, cks: &[CkInfo]) -> Plan {
     if committed_len == 0 {
         return Plan::Cold;
     }
@@ -68,16 +81,22 @@ pub fn plan(committed_len: usize, lcp: usize, req_len: usize, ck_prompt: Option<
         // The context is at the end of what the request starts with: no rewind, so no checkpoint is needed.
         return if req_len == committed_len { Plan::Same } else { Plan::Append { from: committed_len } };
     }
-    // The request leaves the committed list before its end, so the recurrent state has to go back. A checkpoint at
-    // `limit` or earlier is the only way; `limit` stops one short of the request's end so that a token is left to feed.
-    let limit = lcp.min(req_len.saturating_sub(1));
-    let usable = |p: Option<usize>| p.filter(|&p| p <= limit);
-    match (usable(ck_prompt), usable(ck_gen)) {
-        (Some(p), Some(g)) if p > g => Plan::Rollback { ck: CkKind::Prompt, pos: p },
-        (_, Some(g)) => Plan::Rollback { ck: CkKind::Gen, pos: g },
-        (Some(p), None) => Plan::Rollback { ck: CkKind::Prompt, pos: p },
-        (None, None) => Plan::Full,
-    }
+    // The request leaves the committed list before its end, so the recurrent state has to go back to a checkpoint
+    // at `lcp` or earlier. One at the request's very end leaves no token to feed, so it must carry the logits.
+    cks.iter()
+        .filter(|c| c.pos <= lcp && (c.pos < req_len || c.logits))
+        .map(|c| c.pos)
+        .max()
+        .map_or(Plan::Full, |pos| Plan::Rollback { pos })
+}
+
+/// Where the logits of the request's last token are, for the first sampled token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogitsSource {
+    /// The engine computed them (a prefill, or the end of the last generation for an identical request).
+    Live,
+    /// Nothing was prefilled: they were put back from a checkpoint by `restore`.
+    Restored,
 }
 
 /// What `prepare` did, for the log line and for the caller's own reporting.
@@ -88,6 +107,7 @@ pub struct PrefixReport {
     /// Tokens of context given up, `committed.len() - pos`. `None` when no checkpoint was restored.
     pub rollback: Option<usize>,
     pub full_reprefill: bool,
+    pub logits: LogitsSource,
 }
 
 impl PrefixReport {
@@ -121,18 +141,18 @@ struct Checkpoint<S> {
 
 pub struct PrefixCache<S> {
     committed: Vec<u32>,
-    ck_prompt: Option<Checkpoint<S>>,
-    ck_gen: Option<Checkpoint<S>>,
+    /// At most two, ascending by position: `prev`, `cur`.
+    cks: Vec<Checkpoint<S>>,
     /// `Some(prompt length)` between `prepare` and `finish`.
     prompt_len: Option<usize>,
     stats: PrefixStats,
     log: Box<dyn FnMut(&str)>,
 }
 
-impl<S> PrefixCache<S> {
+impl<S: SnapshotInfo> PrefixCache<S> {
     /// `log` gets one line per request, without a prefix: `req=7 prompt_tokens=...`.
     pub fn new(log: impl FnMut(&str) + 'static) -> Self {
-        PrefixCache { committed: Vec::new(), ck_prompt: None, ck_gen: None, prompt_len: None, stats: PrefixStats::default(), log: Box::new(log) }
+        PrefixCache { committed: Vec::new(), cks: Vec::new(), prompt_len: None, stats: PrefixStats::default(), log: Box::new(log) }
     }
 
     /// A cache that writes its lines to stderr as `[inkling] <line>`.
@@ -149,22 +169,22 @@ impl<S> PrefixCache<S> {
         &self.committed
     }
 
-    /// Positions of the checkpoints held: (prompt, generation).
-    pub fn checkpoints(&self) -> (Option<usize>, Option<usize>) {
-        (self.ck_prompt.as_ref().map(|c| c.pos), self.ck_gen.as_ref().map(|c| c.pos))
+    /// Positions of the checkpoints held, ascending: the one before the current prompt (if any), then the current.
+    pub fn checkpoints(&self) -> Vec<usize> {
+        self.cks.iter().map(|c| c.pos).collect()
     }
 
     /// Forget everything. The engine state is unknown (an error, a cancelled prefill): the next request is cold.
     pub fn invalidate(&mut self) {
         self.committed.clear();
-        self.ck_prompt = None;
-        self.ck_gen = None;
+        self.cks.clear();
         self.prompt_len = None;
     }
 
-    /// Bring the context to `req` minus whatever it already holds. On `Ok` the context holds exactly `req` and the
-    /// logits are those of its last token. The caller generates, then calls `finish` (or `invalidate` when the
-    /// engine failed). On `Err` the cache has already invalidated itself.
+    /// Bring the context to `req` minus whatever it already holds. On `Ok` the context holds exactly `req`, and
+    /// `ctx.first_token()` and the engine's logits are those of its last token (`report.logits` says whether they
+    /// were computed or restored). The caller generates, then calls `finish` (or `invalidate` when the engine
+    /// failed). On `Err` the cache has already invalidated itself.
     pub fn prepare<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, req_id: &str, req: &[u32]) -> Result<PrefixReport, CtxError> {
         if req.is_empty() {
             return Err(CtxError::new("empty prompt"));
@@ -181,10 +201,11 @@ impl<S> PrefixCache<S> {
                     prompt_tokens: req.len(),
                     prefilled_tokens: req.len() - start,
                     rollback: match plan {
-                        Plan::Rollback { pos, .. } => Some(before - pos),
+                        Plan::Rollback { pos } => Some(before - pos),
                         _ => None,
                     },
                     full_reprefill: plan == Plan::Full,
+                    logits: if matches!(plan, Plan::Rollback { .. }) && start == req.len() { LogitsSource::Restored } else { LogitsSource::Live },
                 };
                 self.stats.requests += 1;
                 match plan {
@@ -195,7 +216,7 @@ impl<S> PrefixCache<S> {
                 }
                 self.committed.truncate(start);
                 self.committed.extend_from_slice(&req[start..]);
-                self.refresh_prompt_checkpoint(ctx);
+                self.promote(ctx);
                 self.prompt_len = Some(req.len());
                 (self.log)(&report.line(req_id));
                 Ok(report)
@@ -207,44 +228,32 @@ impl<S> PrefixCache<S> {
         }
     }
 
-    /// Carry out the plan on the context. Returns the position the prefill started at (the request length when
-    /// there was none) and the plan that was followed.
+    /// Lifecycle steps 1 and 2: drop what the request makes untrue, restore, prefill. Returns the position the
+    /// prefill started at (the request length when there was none) and the plan that was followed.
     fn apply<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, req: &[u32], lcp: usize) -> Result<(usize, Plan), CtxError> {
         loop {
-            let p = plan(self.committed.len(), lcp, req.len(), self.checkpoints().0, self.checkpoints().1);
+            let infos: Vec<CkInfo> = self.cks.iter().map(|c| CkInfo { pos: c.pos, logits: c.snap.has_logits() }).collect();
+            let p = plan(self.committed.len(), lcp, req.len(), &infos);
             let start = match p {
                 Plan::Same => req.len(),
                 Plan::Append { from } => from,
                 Plan::Cold | Plan::Full => {
                     ctx.reset();
-                    self.ck_prompt = None;
-                    self.ck_gen = None;
+                    self.cks.clear();
                     self.committed.clear();
                     0
                 }
-                Plan::Rollback { ck, pos } => {
-                    let held = match ck {
-                        CkKind::Prompt => self.ck_prompt.as_ref(),
-                        CkKind::Gen => self.ck_gen.as_ref(),
-                    };
-                    let restored = ctx.restore(&held.expect("planned checkpoint is held").snap);
-                    if restored.is_err() {
+                Plan::Rollback { pos } => {
+                    let i = self.cks.iter().position(|c| c.pos == pos).expect("planned checkpoint is held");
+                    if ctx.restore(&self.cks[i].snap).is_err() {
                         // All or nothing: the engine is as it was. Lose this checkpoint and plan again.
-                        match ck {
-                            CkKind::Prompt => self.ck_prompt = None,
-                            CkKind::Gen => self.ck_gen = None,
-                        }
+                        self.cks.remove(i);
                         continue;
                     }
                     // Recurrent state is now that of position `pos`; only now may the position go back to it.
                     ctx.truncate(pos);
-                    // Checkpoints after `pos` describe tokens that are about to be overwritten.
-                    if self.ck_prompt.as_ref().is_some_and(|c| c.pos > pos) {
-                        self.ck_prompt = None;
-                    }
-                    if self.ck_gen.as_ref().is_some_and(|c| c.pos > pos) {
-                        self.ck_gen = None;
-                    }
+                    // A checkpoint past `lcp` describes tokens the request does not have.
+                    self.cks.retain(|c| c.pos <= lcp);
                     pos
                 }
             };
@@ -255,21 +264,23 @@ impl<S> PrefixCache<S> {
         }
     }
 
-    /// The checkpoint at the end of the prompt just prepared. An existing one at that exact position (an identical
-    /// request) is kept; anything else is dropped first, so the cache never holds a third snapshot.
-    fn refresh_prompt_checkpoint<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C) {
+    /// Lifecycle step 3. `prev` is the latest checkpoint below the request's end; everything else is dropped before
+    /// the new snapshot is taken, so there are never three.
+    fn promote<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C) {
         let end = self.committed.len();
-        let keep = [self.ck_gen.take(), self.ck_prompt.take()].into_iter().flatten().find(|c| c.pos == end);
-        self.ck_prompt = match keep {
-            Some(c) => Some(c),
-            None => ctx.snapshot().ok().map(|snap| Checkpoint { pos: end, snap }),
-        };
+        let mut old = std::mem::take(&mut self.cks);
+        let cur = old.iter().position(|c| c.pos == end && c.snap.has_logits()).map(|i| old.remove(i));
+        old.retain(|c| c.pos < end);
+        let prev = old.pop(); // the latest; the rest drop here
+        drop(old);
+        let cur = cur.or_else(|| ctx.snapshot().ok().filter(|s| s.pos() == end).map(|snap| Checkpoint { pos: end, snap }));
+        self.cks = prev.into_iter().chain(cur).collect();
     }
 
-    /// Record the generation: `generated` are the tokens sampled, `n_past` the context length after it. Tokens the
+    /// Lifecycle step 4. `generated` are the tokens sampled, `n_past` the context length after it. Tokens the
     /// engine sampled but never fed (a pending token) are not in the context, so `n_past` can be less than
     /// `prompt + generated.len()`.
-    pub fn finish<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, generated: &[u32], n_past: usize) -> Result<(), CtxError> {
+    pub fn finish(&mut self, generated: &[u32], n_past: usize) -> Result<(), CtxError> {
         let Some(p) = self.prompt_len.take() else {
             self.invalidate();
             return Err(CtxError::new("finish without a prepared request"));
@@ -279,9 +290,6 @@ impl<S> PrefixCache<S> {
             return Err(CtxError::new(format!("generation ended at {n_past}, outside {p}..={}", p + generated.len())));
         }
         self.committed.extend_from_slice(&generated[..n_past - p]);
-        if n_past > p {
-            self.ck_gen = ctx.snapshot().ok().map(|snap| Checkpoint { pos: n_past, snap });
-        }
         Ok(())
     }
 }
@@ -311,14 +319,20 @@ mod tests {
             let r = self.cache.prepare(&mut self.ctx, id, req).expect("prepare");
             assert_eq!(self.ctx.kv(), req, "after prepare the context holds the request");
             assert!(self.ctx.coherent());
+            // Whatever way the request was served, the first token is the one a fresh context would produce.
+            assert_eq!(self.ctx.first_token(), Ok(FakeContext::expected_first_token(req)), "first token after {:?}", r);
             self.ctx.step(gen);
-            self.cache.finish(&mut self.ctx, gen, req.len() + gen.len()).expect("finish");
+            self.cache.finish(gen, req.len() + gen.len()).expect("finish");
             assert!(self.ctx.coherent());
             r
         }
 
         fn last_line(&self) -> String {
             self.lines.borrow().last().cloned().unwrap_or_default()
+        }
+
+        fn non_snapshot_calls(&self) -> Vec<CtxCall> {
+            self.ctx.calls().iter().filter(|c| !matches!(c, CtxCall::Snapshot)).cloned().collect()
         }
     }
 
@@ -328,6 +342,10 @@ mod tests {
 
     fn cat(parts: &[&[u32]]) -> Vec<u32> {
         parts.iter().flat_map(|p| p.iter().copied()).collect()
+    }
+
+    fn ck(pos: usize, logits: bool) -> CkInfo {
+        CkInfo { pos, logits }
     }
 
     #[test]
@@ -351,7 +369,8 @@ mod tests {
         assert_eq!(rep.prompt_tokens, 15);
         assert_eq!(rep.rollback, None);
         assert!(!rep.full_reprefill);
-        assert_eq!(r.ctx.calls(), &[], "no reset, restore, truncate, prefill or snapshot for an identical request");
+        assert_eq!(rep.logits, LogitsSource::Live);
+        assert_eq!(r.non_snapshot_calls(), vec![], "no reset, restore, truncate or prefill for an identical request");
         assert_eq!(r.cache.stats().rollbacks, 0);
         assert_eq!(r.cache.stats().full_reprefills, 0);
     }
@@ -369,8 +388,7 @@ mod tests {
         assert_eq!(rep.prompt_tokens, 19);
         assert_eq!(rep.rollback, None);
         assert!(!rep.full_reprefill);
-        let calls: Vec<_> = r.ctx.calls().iter().filter(|c| !matches!(c, CtxCall::Snapshot)).cloned().collect();
-        assert_eq!(calls, vec![CtxCall::Prefill { from: 15, len: 4 }], "one prefill from the end of the committed list");
+        assert_eq!(r.non_snapshot_calls(), vec![CtxCall::Prefill { from: 15, len: 4 }], "one prefill from the end of the committed list");
     }
 
     #[test]
@@ -381,16 +399,14 @@ mod tests {
         r.turn("1", &p, &g);
         // The client sends the generation back differently from the third token on, plus a new user turn.
         let g2 = cat(&[&g[..2], &[999, 998, 997]]);
-        let u = seq(300, 4);
-        let req = cat(&[&p, &g2, &u]);
+        let req = cat(&[&p, &g2, &seq(300, 4)]);
         r.ctx.clear_calls();
         let rep = r.turn("2", &req, &[]);
         assert_eq!(rep.rollback, Some(5), "committed 15, checkpoint at 10");
         assert!(!rep.full_reprefill);
         assert_eq!(rep.prefilled_tokens, req.len() - 10);
-        let calls: Vec<_> = r.ctx.calls().iter().filter(|c| !matches!(c, CtxCall::Snapshot)).cloned().collect();
         assert_eq!(
-            calls,
+            r.non_snapshot_calls(),
             vec![CtxCall::Restore { pos: 10 }, CtxCall::Truncate(10), CtxCall::Prefill { from: 10, len: req.len() - 10 }]
         );
         let s = r.cache.stats();
@@ -398,20 +414,19 @@ mod tests {
     }
 
     #[test]
-    fn divergence_before_both_checkpoints_is_a_full_reprefill_and_counted_as_one() {
+    fn divergence_before_every_checkpoint_is_a_full_reprefill_and_counted_as_one() {
         let mut r = Rig::new();
         let p = seq(100, 10);
         let g = seq(200, 5);
         r.turn("1", &p, &g);
-        // Diverges at position 6, inside the prompt: before both checkpoints (10 and 15).
+        // Diverges at position 6, inside the prompt: before the only checkpoint (10).
         let req = cat(&[&p[..6], &[555, 556, 557], &seq(300, 8)]);
         r.ctx.clear_calls();
         let rep = r.turn("2", &req, &[]);
         assert!(rep.full_reprefill);
         assert_eq!(rep.rollback, None);
         assert_eq!(rep.prefilled_tokens, req.len());
-        let calls: Vec<_> = r.ctx.calls().iter().filter(|c| !matches!(c, CtxCall::Snapshot)).cloned().collect();
-        assert_eq!(calls, vec![CtxCall::Reset, CtxCall::Prefill { from: 0, len: req.len() }]);
+        assert_eq!(r.non_snapshot_calls(), vec![CtxCall::Reset, CtxCall::Prefill { from: 0, len: req.len() }]);
         let s = r.cache.stats();
         assert_eq!((s.rollbacks, s.full_reprefills), (0, 1), "a full re-prefill is not a rollback");
     }
@@ -427,14 +442,17 @@ mod tests {
         // append
         r.turn("a2", &cat(&[&p, &g, &[300, 301]]), &seq(400, 3));
         assert_eq!(r.last_line(), "req=a2 prompt_tokens=17 prefilled_tokens=2 rollback=none full_reprefill=no");
-        // rollback: committed is 20 long, prompt checkpoint at 17, diverge at 18
+        // rollback: committed is 20 long, prompt checkpoints at 10 and 17, diverge at 18
         let req = cat(&[&p, &g, &[300, 301], &[400], &[777], &seq(500, 2)]);
         r.turn("a3", &req, &[]);
         assert_eq!(r.last_line(), "req=a3 prompt_tokens=21 prefilled_tokens=4 rollback=3 full_reprefill=no");
         // full re-prefill
-        r.turn("a4", &seq(900, 6), &[]);
+        r.turn("a4", &seq(900, 6), &seq(950, 2));
         assert_eq!(r.last_line(), "req=a4 prompt_tokens=6 prefilled_tokens=6 rollback=none full_reprefill=yes");
-        assert_eq!(r.lines.borrow().len(), 4, "one line per request");
+        // exact retry: a restore alone, two generated tokens given up
+        r.turn("a5", &seq(900, 6), &[]);
+        assert_eq!(r.last_line(), "req=a5 prompt_tokens=6 prefilled_tokens=0 rollback=2 full_reprefill=no");
+        assert_eq!(r.lines.borrow().len(), 5, "one line per request");
     }
 
     #[test]
@@ -457,30 +475,29 @@ mod tests {
 
     #[test]
     fn plan_takes_the_latest_checkpoint_at_or_before_the_divergence() {
-        // committed 30, prompt checkpoint at 20, gen checkpoint at 30 (the latest possible), request 40 long.
-        assert_eq!(plan(30, 30, 40, Some(20), Some(30)), Plan::Append { from: 30 });
-        assert_eq!(plan(30, 25, 40, Some(20), Some(30)), Plan::Rollback { ck: CkKind::Prompt, pos: 20 });
-        assert_eq!(plan(30, 20, 40, Some(20), Some(30)), Plan::Rollback { ck: CkKind::Prompt, pos: 20 });
-        assert_eq!(plan(30, 19, 40, Some(20), Some(30)), Plan::Full);
-        // Both usable: the later one wins, whichever it is.
-        assert_eq!(plan(30, 28, 40, Some(20), Some(25)), Plan::Rollback { ck: CkKind::Gen, pos: 25 });
-        assert_eq!(plan(30, 28, 40, Some(25), Some(20)), Plan::Rollback { ck: CkKind::Prompt, pos: 25 });
-        // Only one held.
-        assert_eq!(plan(30, 28, 40, None, Some(25)), Plan::Rollback { ck: CkKind::Gen, pos: 25 });
-        assert_eq!(plan(30, 28, 40, None, None), Plan::Full);
+        let cks = [ck(20, true), ck(25, true)];
+        assert_eq!(plan(30, 30, 40, &cks), Plan::Append { from: 30 });
+        assert_eq!(plan(30, 28, 40, &cks), Plan::Rollback { pos: 25 });
+        assert_eq!(plan(30, 25, 40, &cks), Plan::Rollback { pos: 25 });
+        assert_eq!(plan(30, 24, 40, &cks), Plan::Rollback { pos: 20 });
+        assert_eq!(plan(30, 19, 40, &cks), Plan::Full);
+        assert_eq!(plan(30, 28, 40, &[ck(25, true)]), Plan::Rollback { pos: 25 });
+        assert_eq!(plan(30, 28, 40, &[]), Plan::Full);
         // Empty context, identical request.
-        assert_eq!(plan(0, 0, 5, None, None), Plan::Cold);
-        assert_eq!(plan(30, 30, 30, Some(20), Some(30)), Plan::Same);
+        assert_eq!(plan(0, 0, 5, &[]), Plan::Cold);
+        assert_eq!(plan(30, 30, 30, &cks), Plan::Same);
     }
 
     #[test]
-    fn a_checkpoint_at_the_very_end_of_the_request_cannot_serve_it() {
-        // The request is the last prompt again (a retry): committed 15, request 10, checkpoint at 10. The snapshot has
-        // no logits, so restoring it would leave nothing to feed. It must not be used.
-        assert_eq!(plan(15, 10, 10, Some(10), Some(15)), Plan::Full);
-        // With an earlier checkpoint it rolls back to that one.
-        assert_eq!(plan(15, 10, 10, Some(4), Some(15)), Plan::Rollback { ck: CkKind::Prompt, pos: 4 });
+    fn a_checkpoint_at_the_end_of_the_request_needs_logits() {
+        // An exact retry: committed 15, request 10, checkpoint at 10.
+        assert_eq!(plan(15, 10, 10, &[ck(10, true)]), Plan::Rollback { pos: 10 });
+        assert_eq!(plan(15, 10, 10, &[ck(10, false)]), Plan::Full, "no logits, nothing to feed");
+        // Without logits it falls back to an earlier checkpoint, which is below the last token.
+        assert_eq!(plan(15, 10, 10, &[ck(4, false), ck(10, false)]), Plan::Rollback { pos: 4 });
+        // End to end with a context whose snapshots carry no logits.
         let mut r = Rig::new();
+        r.ctx.snapshots_carry_logits(false);
         let p = seq(100, 10);
         r.turn("1", &p, &seq(200, 5));
         r.ctx.clear_calls();
@@ -491,11 +508,106 @@ mod tests {
     }
 
     #[test]
+    fn an_exact_retry_is_a_restore_alone_and_samples_from_the_restored_logits() {
+        let mut r = Rig::new();
+        let p = seq(100, 10);
+        r.turn("1", &p, &seq(200, 5));
+        r.ctx.clear_calls();
+        let rep = r.turn("2", &p, &seq(300, 3));
+        assert_eq!(rep.prefilled_tokens, 0);
+        assert_eq!(rep.rollback, Some(5));
+        assert!(!rep.full_reprefill);
+        assert_eq!(rep.logits, LogitsSource::Restored);
+        assert_eq!(r.non_snapshot_calls(), vec![CtxCall::Restore { pos: 10 }, CtxCall::Truncate(10)], "no prefill, no reset");
+        // The checkpoint just used stays as the current one: a second retry is served the same way.
+        r.ctx.clear_calls();
+        let rep = r.turn("3", &p, &[]);
+        assert_eq!((rep.prefilled_tokens, rep.logits), (0, LogitsSource::Restored));
+        assert_eq!(r.non_snapshot_calls(), vec![CtxCall::Restore { pos: 10 }, CtxCall::Truncate(10)]);
+        let s = r.cache.stats();
+        assert_eq!((s.rollbacks, s.full_reprefills), (2, 0));
+    }
+
+    #[test]
+    fn a_context_restored_without_logits_cannot_produce_a_first_token() {
+        let mut src = FakeContext::new();
+        src.snapshots_carry_logits(false);
+        src.prefill(&seq(1, 6), 0).unwrap();
+        let snap = src.snapshot().unwrap();
+        assert!(!snap.has_logits());
+        let mut ctx = FakeContext::new();
+        ctx.snapshots_carry_logits(false);
+        ctx.prefill(&seq(1, 10), 0).unwrap();
+        ctx.restore(&snap).unwrap();
+        ctx.truncate(6);
+        assert!(ctx.coherent(), "the recurrent state is right");
+        assert!(ctx.first_token().is_err(), "but the logits are those of position 10");
+        // With logits in the snapshot the same sequence works.
+        let mut src = FakeContext::new();
+        src.prefill(&seq(1, 6), 0).unwrap();
+        let snap = src.snapshot().unwrap();
+        assert!(snap.has_logits());
+        let mut ctx = FakeContext::new();
+        ctx.prefill(&seq(1, 10), 0).unwrap();
+        ctx.restore(&snap).unwrap();
+        ctx.truncate(6);
+        assert_eq!(ctx.first_token(), Ok(FakeContext::expected_first_token(&seq(1, 6))));
+    }
+
+    #[test]
+    fn checkpoints_are_the_current_prompt_and_the_one_before_and_move_as_documented() {
+        let mut r = Rig::new();
+        // Prompts 10, 17, 24 (appends), generations of 3 tokens each.
+        let p1 = seq(100, 10);
+        let t1_end = cat(&[&p1, &[1, 2, 3]]);
+        let p2 = cat(&[&t1_end, &[50, 51, 52, 53]]);
+        let t2_end = cat(&[&p2, &[4, 5, 6]]);
+        let p3 = cat(&[&t2_end, &[60, 61, 62, 63]]);
+        r.turn("1", &p1, &[1, 2, 3]);
+        assert_eq!(r.cache.checkpoints(), vec![10], "cold: only the current prompt");
+        r.turn("2", &p2, &[4, 5, 6]);
+        assert_eq!(r.cache.checkpoints(), vec![10, 17], "append: the old current becomes the previous");
+        r.turn("3", &p3, &[7, 8, 9]);
+        assert_eq!(r.cache.checkpoints(), vec![17, 24], "append: the oldest is dropped");
+        // Diverges inside the last generation: restore 24, which becomes the previous; 17 is dropped.
+        let p4 = cat(&[&p3, &[7, 8], &[999], &[70]]);
+        r.turn("4", &p4, &[10]);
+        assert_eq!(r.cache.checkpoints(), vec![24, 28]);
+        // Diverges inside the last user message (after 24, so the previous 24 serves): 28 is dropped.
+        let p5 = cat(&[&p3, &[7, 8, 999], &[71]]);
+        let rep = r.turn("5", &p5, &[]);
+        assert_eq!(rep.rollback, Some(29 - 24), "committed 29, restored 24");
+        assert_eq!(r.cache.checkpoints(), vec![24, 28]);
+        // Diverges before 24, inside the user message of the previous prompt (after 17 is gone): full re-prefill.
+        r.turn("6", &cat(&[&t2_end, &[60, 777]]), &[]);
+        assert_eq!(r.cache.checkpoints(), vec![22], "full re-prefill: one checkpoint, the new prompt");
+    }
+
+    #[test]
+    fn a_checkpoint_never_describes_tokens_the_context_no_longer_has() {
+        let mut r = Rig::new();
+        let p1 = seq(100, 10);
+        let p2 = cat(&[&p1, &seq(200, 3), &seq(300, 4)]);
+        r.turn("1", &p1, &seq(200, 3));
+        r.turn("2", &p2, &seq(400, 3));
+        assert_eq!(r.cache.checkpoints(), vec![10, 17]);
+        // Diverges at 12, inside the first generation: the checkpoint at 17 describes tokens 12..17 that are gone.
+        let p3 = cat(&[&p1, &seq(200, 2), &[999], &seq(500, 4)]);
+        assert_eq!(p3.len(), 17, "the new prompt ends exactly where the stale checkpoint stood");
+        r.turn("3", &p3, &seq(600, 2));
+        assert_eq!(r.cache.checkpoints(), vec![10, 17]);
+        // The checkpoint at 17 must be the new one. A retry restores it: the stale one would put back the recurrent
+        // state of the old tokens, and `turn` checks the context and its first token against the request.
+        let rep = r.turn("4", &p3, &[]);
+        assert_eq!((rep.prefilled_tokens, rep.logits), (0, LogitsSource::Restored));
+    }
+
+    #[test]
     fn never_rewinds_past_a_point_without_restoring_a_checkpoint_at_or_before_it() {
         let mut r = Rig::new();
         let p = seq(100, 12);
         let g = seq(200, 6);
-        // cold, append, rollback inside the generation, rollback again, full re-prefill, same, append.
+        // cold, append, rollback inside the generation, rollback again, full re-prefill, rollback to the first prompt.
         let t2 = cat(&[&p, &g, &[1, 2]]);
         let t3 = cat(&[&t2, &[300], &[9]]);
         let t4 = cat(&[&t3, &[400], &[8]]);
@@ -538,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn at_most_two_snapshots_are_alive_at_once() {
+    fn at_most_two_snapshots_are_alive_at_once_including_during_promotion() {
         let mut r = Rig::new();
         let p = seq(100, 10);
         let g = seq(200, 5);
@@ -546,10 +658,11 @@ mod tests {
         r.turn("2", &cat(&[&p, &g, &[1]]), &seq(300, 2));
         r.turn("3", &cat(&[&p, &g, &[1], &[300], &[5]]), &[]);
         r.turn("4", &seq(900, 4), &seq(950, 3));
-        r.turn("5", &cat(&[&seq(900, 4), &seq(950, 3)]), &[]);
+        r.turn("5", &seq(900, 4), &[]);
+        r.turn("6", &cat(&[&seq(900, 4), &seq(950, 3), &[1]]), &[]);
         assert!(r.ctx.peak_snapshots() <= 2, "peak {}", r.ctx.peak_snapshots());
         assert!(r.ctx.live_snapshots() <= 2);
-        assert!(r.ctx.peak_snapshots() >= 2, "the run did hold two");
+        assert_eq!(r.ctx.peak_snapshots(), 2, "the run did hold two");
     }
 
     #[test]
@@ -575,7 +688,7 @@ mod tests {
         r.ctx.fail_prefill(true);
         assert!(r.cache.prepare(&mut r.ctx, "2", &cat(&[&p, &[1]])).is_err());
         assert!(r.cache.committed().is_empty());
-        assert_eq!(r.cache.checkpoints(), (None, None));
+        assert_eq!(r.cache.checkpoints(), Vec::<usize>::new());
         r.ctx.fail_prefill(false);
         let req = cat(&[&p, &seq(200, 5), &[1]]);
         let rep = r.turn("3", &req, &[]);
@@ -593,9 +706,9 @@ mod tests {
         let rep = r.cache.prepare(&mut r.ctx, "1", &p).unwrap();
         assert_eq!(rep.prefilled_tokens, 10);
         r.ctx.step(&g[..4]);
-        r.cache.finish(&mut r.ctx, &g, 14).unwrap();
+        r.cache.finish(&g, 14).unwrap();
         assert_eq!(r.cache.committed().len(), 14);
-        assert_eq!(r.cache.checkpoints(), (Some(10), Some(14)));
+        assert_eq!(r.cache.checkpoints(), vec![10]);
         r.ctx.clear_calls();
         let rep = r.turn("2", &cat(&[&p, &g, &[300]]), &[]);
         assert_eq!(rep.prefilled_tokens, 2, "the pending token and the new one");
@@ -620,10 +733,10 @@ mod tests {
         let mut r = Rig::new();
         let p = seq(100, 10);
         r.cache.prepare(&mut r.ctx, "1", &p).unwrap();
-        assert!(r.cache.finish(&mut r.ctx, &[1, 2], 13).is_err());
+        assert!(r.cache.finish(&[1, 2], 13).is_err());
         assert!(r.cache.committed().is_empty(), "a bad finish invalidates");
         r.cache.prepare(&mut r.ctx, "2", &p).unwrap();
-        assert!(r.cache.finish(&mut r.ctx, &[1, 2], 9).is_err());
+        assert!(r.cache.finish(&[1, 2], 9).is_err());
     }
 
     #[test]
@@ -636,11 +749,82 @@ mod tests {
     }
 
     #[test]
-    fn generation_that_fed_nothing_leaves_only_the_prompt_checkpoint() {
+    fn the_end_of_a_generation_is_not_checkpointed() {
         let mut r = Rig::new();
         let p = seq(100, 10);
-        r.turn("1", &p, &[]);
-        assert_eq!(r.cache.checkpoints(), (Some(10), None));
-        assert_eq!(r.ctx.peak_snapshots(), 1);
+        r.turn("1", &p, &seq(200, 5));
+        assert_eq!(r.cache.checkpoints(), vec![10]);
+        assert_eq!(r.ctx.calls().iter().filter(|c| matches!(c, CtxCall::Snapshot)).count(), 1, "one snapshot for the whole request");
+    }
+
+    // ---- why this design (Sam's decision of 2026-11-29): old design against new, on the same requests ----
+    //
+    // The old design kept the end of the last prompt and the end of the last generation, with snapshots that carried
+    // no logits. `plan` with exactly those checkpoints is that design, so the old numbers are computed here, and were
+    // also taken from the old code (commit 228b094) run on the same requests.
+
+    /// (prefilled tokens, full re-prefill) of one request under the old design.
+    fn old_design(committed: &[u32], last_prompt_len: usize, req: &[u32]) -> (usize, bool) {
+        let cks = [ck(last_prompt_len, false), ck(committed.len(), false)];
+        match plan(committed.len(), common_prefix(committed, req), req.len(), &cks) {
+            Plan::Cold | Plan::Full => (req.len(), matches!(plan(committed.len(), common_prefix(committed, req), req.len(), &cks), Plan::Full)),
+            Plan::Same => (0, false),
+            Plan::Append { from } => (req.len() - from, false),
+            Plan::Rollback { pos } => (req.len() - pos, false),
+        }
+    }
+
+    /// Run `reqs` through the new design; return (prefilled, full re-prefill) of the last request, and the committed
+    /// list and last prompt length the old design would hold before it.
+    fn compare(reqs: &[(&[u32], &[u32])], last: &[u32]) -> ((usize, bool), (usize, bool)) {
+        let mut r = Rig::new();
+        for (i, (req, gen)) in reqs.iter().enumerate() {
+            r.turn(&i.to_string(), req, gen);
+        }
+        let (lp, lg) = reqs.last().unwrap();
+        let committed = cat(&[lp, lg]);
+        let old = old_design(&committed, lp.len(), last);
+        let rep = r.turn("last", last, &[]);
+        ((rep.prefilled_tokens, rep.full_reprefill), old)
+    }
+
+    #[test]
+    fn comparison_old_design_against_new() {
+        let p1 = seq(1000, 1000);
+        let g1 = seq(5000, 200);
+        let u2 = seq(7000, 50);
+        let g2 = seq(5300, 200);
+        let u3 = seq(7100, 50);
+        let m2 = cat(&[&p1, &g1, &u2]);
+        let side = seq(9000, 300);
+        let side_gen = seq(9500, 50);
+
+        // 1. qwen-code: main conversation, an unrelated side request, back to main. Both designs re-prefill in full
+        // at the side request (300) and again on return (1250): the side request leaves nothing of main to reuse.
+        let ((n, full), (o, ofull)) = compare(&[(&p1, &g1)], &side);
+        assert_eq!(((n, full), (o, ofull)), ((300, true), (300, true)));
+        let ((n, full), (o, ofull)) = compare(&[(&p1, &g1), (&side, &side_gen)], &m2);
+        assert_eq!(((n, full), (o, ofull)), ((1250, true), (1250, true)));
+
+        // 2. Exact retry of the last request: old design re-prefills it all, new one restores and prefills nothing.
+        let ((n, full), (o, ofull)) = compare(&[(&p1, &g1)], &p1);
+        assert_eq!(((n, full), (o, ofull)), ((0, false), (1000, true)));
+
+        // 3. Divergence inside the last generation (thinking dropped from the client's copy of it): same in both,
+        // the checkpoint at the end of the last prompt (1250) serves it.
+        let m3 = cat(&[&m2, &g2[..10], &[999, 998], &u3]);
+        let ((n, full), (o, ofull)) = compare(&[(&p1, &g1), (&m2, &g2)], &m3);
+        assert_eq!(((n, full), (o, ofull)), ((62, false), (62, false)));
+
+        // 4. Divergence inside the last user message, after the previous prompt ended (1000) and before the last
+        // one did (1250): the old design has nothing at or before it, the new one has the previous prompt.
+        let m4 = cat(&[&p1, &g1, &u2[..20], &[888], &u3]);
+        let ((n, full), (o, ofull)) = compare(&[(&p1, &g1), (&m2, &g2)], &m4);
+        assert_eq!(((n, full), (o, ofull)), ((271, false), (1271, true)));
+
+        // 5. Divergence before the previous prompt ended: both re-prefill in full.
+        let m5 = cat(&[&p1[..500], &[777], &u3]);
+        let ((n, full), (o, ofull)) = compare(&[(&p1, &g1), (&m2, &g2)], &m5);
+        assert_eq!(((n, full), (o, ofull)), ((551, true), (551, true)));
     }
 }

@@ -319,6 +319,15 @@ impl std::fmt::Display for CtxError {
     }
 }
 
+/// What a snapshot says about itself.
+pub trait SnapshotInfo {
+    /// The position it was taken at: the number of tokens of context it describes.
+    fn pos(&self) -> usize;
+    /// True when it holds a copy of the next-token logits at that position, so a context restored from it can
+    /// produce its first token with nothing prefilled.
+    fn has_logits(&self) -> bool;
+}
+
 /// What prefix reuse asks of the engine. The state it manages is the full-attention K/V (indexed by position, so
 /// `truncate` rewinds it by itself) plus the recurrent state (conv state and the sliding-window ring), which no
 /// truncate can rewind: only `restore` of a snapshot taken at that exact position does. The real implementation
@@ -326,24 +335,32 @@ impl std::fmt::Display for CtxError {
 /// - `reset`: `Engine::reset()` (zeroes the conv state). `prefill(.., 0)` follows, as `Session::new` does.
 /// - `prefill(toks, from)`: `Session::resume(eng, tk, from)` then `Session::prefill(toks)`. `toks` is never empty and
 ///   `from` equals the context's `n_past`. The next-token logits are those of the last prefilled token.
-/// - `snapshot`: `Engine::snapshot()`, about 164 MiB at a full window.
-/// - `restore`: `Engine::restore()` after checking that both buffers have the snapshot's lengths (`restore` itself
-///   copies the snapshot's length without checking). On a mismatch, return `Err` and leave the engine untouched.
-///   It restores the recurrent state only: no logits, no `n_past`.
+/// - `snapshot`: `Engine::snapshot()` (about 164 MiB at a full window) plus a copy of `eng.logits()` (`n_vocab` f32,
+///   under 1 MB) and the position. `Engine::snapshot` alone has neither.
+/// - `restore`: check that both buffers have the snapshot's lengths (`Engine::restore` copies the snapshot's length
+///   without checking), then `Engine::restore()`, then write the stored logits back into the engine's logits
+///   buffer. On a mismatch, return `Err` and leave the engine untouched. After `restore` and `truncate(pos)`,
+///   `eng.logits()` are the logits at `pos`, which is what sampled mode reads.
+/// - `first_token`: what `Session::prefill` returns, the greedy token for the current logits (`argmax` of
+///   `eng.logits()`). It is the `first` argument of `Session::generate`. It fails when the logits are not those of
+///   the current position, for instance after a `truncate` that no snapshot with logits stands behind.
 /// - `truncate(n)`: set the context's `n_past` to `n` (the next `Session::resume` takes it). Valid only right after a
 ///   `restore` of the snapshot taken at `n`, or at the current `n_past`.
 pub trait EngineContext {
-    type Snapshot;
+    type Snapshot: SnapshotInfo;
     /// Forget everything: the next `prefill` starts at position 0.
     fn reset(&mut self);
     /// Feed `toks` (at least one) at positions `from..from + toks.len()`. `from` is the context's current `n_past`.
     fn prefill(&mut self, toks: &[u32], from: usize) -> Result<(), CtxError>;
-    /// Copy the recurrent state at the current position.
+    /// Copy the recurrent state and the logits at the current position.
     fn snapshot(&mut self) -> Result<Self::Snapshot, CtxError>;
-    /// Put the recurrent state back as it was when `s` was taken. All or nothing.
+    /// Put the recurrent state (and, when the snapshot has them, the logits) back as they were when `s` was taken.
+    /// All or nothing.
     fn restore(&mut self, s: &Self::Snapshot) -> Result<(), CtxError>;
     /// Move the context position back to `n_past`.
     fn truncate(&mut self, n_past: usize);
+    /// The greedy next token of the context as it stands. Err when its logits are not those of its position.
+    fn first_token(&self) -> Result<u32, CtxError>;
 }
 
 /// One call a `FakeContext` received.
@@ -368,12 +385,17 @@ struct SnapCount {
 pub struct FakeSnapshot {
     pos: usize,
     rec: u64,
+    /// The logits tag at the snapshot's position (see `FakeContext`), when the context was set to carry them.
+    logits: Option<(usize, u64)>,
     count: std::rc::Rc<SnapCount>,
 }
 
-impl FakeSnapshot {
-    pub fn pos(&self) -> usize {
+impl SnapshotInfo for FakeSnapshot {
+    fn pos(&self) -> usize {
         self.pos
+    }
+    fn has_logits(&self) -> bool {
+        self.logits.is_some()
     }
 }
 
@@ -387,9 +409,15 @@ impl Drop for FakeSnapshot {
 /// list (positions rewind by themselves), the recurrent state is an order-dependent hash of every token fed, which
 /// no `truncate` can undo. `prefill` refuses to run unless the hash is that of the tokens in the context, so a
 /// rewind without a matching `restore` fails the way it would corrupt the real model, loudly.
+///
+/// The logits are a tag `(position, recurrent hash)` set by every prefill and decode step. `first_token` answers
+/// only when the tag is that of the context's current position and state, so a context that was rewound and
+/// restored from a snapshot without logits cannot produce a token.
 pub struct FakeContext {
     kv: Vec<u32>,
     rec: u64,
+    logits: Option<(usize, u64)>,
+    carry_logits: bool,
     calls: Vec<CtxCall>,
     count: std::rc::Rc<SnapCount>,
     refuse_restore: bool,
@@ -409,6 +437,8 @@ impl FakeContext {
         FakeContext {
             kv: Vec::new(),
             rec: 0,
+            logits: None,
+            carry_logits: true,
             calls: Vec::new(),
             count: Default::default(),
             refuse_restore: false,
@@ -448,6 +478,24 @@ impl FakeContext {
         self.count.peak.get()
     }
 
+    /// Whether `snapshot` copies the logits (default yes, as the real one will).
+    pub fn snapshots_carry_logits(&mut self, yes: bool) {
+        self.carry_logits = yes;
+    }
+
+    /// The first token a context holding exactly `toks` produces.
+    pub fn expected_first_token(toks: &[u32]) -> u32 {
+        Self::token_of(fold_all(toks))
+    }
+
+    fn token_of(rec: u64) -> u32 {
+        ((rec >> 33) % 100_000) as u32
+    }
+
+    fn logits_valid(&self) -> bool {
+        self.coherent() && self.logits == Some((self.kv.len(), self.rec))
+    }
+
     /// Make every `restore` fail (all or nothing, nothing changes), as a length mismatch would.
     pub fn refuse_restore(&mut self, yes: bool) {
         self.refuse_restore = yes;
@@ -465,6 +513,7 @@ impl FakeContext {
             self.kv.push(t);
             self.rec = fold_token(self.rec, t);
         }
+        self.logits = Some((self.kv.len(), self.rec));
     }
 }
 
@@ -481,6 +530,7 @@ impl EngineContext for FakeContext {
         self.calls.push(CtxCall::Reset);
         self.kv.clear();
         self.rec = 0;
+        self.logits = None;
     }
 
     fn prefill(&mut self, toks: &[u32], from: usize) -> Result<(), CtxError> {
@@ -506,7 +556,8 @@ impl EngineContext for FakeContext {
         let live = self.count.live.get() + 1;
         self.count.live.set(live);
         self.count.peak.set(self.count.peak.get().max(live));
-        Ok(FakeSnapshot { pos: self.kv.len(), rec: self.rec, count: self.count.clone() })
+        let logits = if self.carry_logits && self.logits_valid() { self.logits } else { None };
+        Ok(FakeSnapshot { pos: self.kv.len(), rec: self.rec, logits, count: self.count.clone() })
     }
 
     fn restore(&mut self, s: &FakeSnapshot) -> Result<(), CtxError> {
@@ -515,11 +566,22 @@ impl EngineContext for FakeContext {
             return Err(CtxError::new("snapshot does not fit the live buffers"));
         }
         self.rec = s.rec;
+        if s.logits.is_some() {
+            self.logits = s.logits;
+        }
         Ok(())
     }
 
     fn truncate(&mut self, n_past: usize) {
         self.calls.push(CtxCall::Truncate(n_past));
         self.kv.truncate(n_past);
+    }
+
+    fn first_token(&self) -> Result<u32, CtxError> {
+        if self.logits_valid() {
+            Ok(Self::token_of(self.rec))
+        } else {
+            Err(CtxError::new("the logits are not those of the context's position"))
+        }
     }
 }
