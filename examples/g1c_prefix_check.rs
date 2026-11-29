@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! g1c_prefix_check -m MODEL.gguf [--run tests/fixtures/qwen-code-0.15.6/run-2.jsonl] [--n 64] [--edit-before 6]
-//!                  [--ctx 131072] [--effort 0.9] [--self | --control]
+//!                  [--ctx 131072] [--effort 0.9] [--self | --control | --swap | --swap-control]
 //! ```
 //!
 //! One engine is loaded, once, and both paths run on it one after the other.
@@ -33,6 +33,15 @@
 //! pass). `--control` is the default run with `restore` turned into a no-op, so a rollback keeps the recurrent state
 //! of the longer prompt: a corrupted path A that the comparison has to see.
 //!
+//! Swap arm (bead gj36.3.1, `--swap`, with `--swap-control` as its control): the same capture through a cache that
+//! parks (`PrefixCache::with_parking`). Reference X replays the capture with the conversation never leaving the live
+//! slot. Each arm Y replays it again but runs a decoy conversation (2,000+ tokens, unrelated) just before one request,
+//! which parks the capture's context, and the request then swaps it back in: an append (the last request) and a
+//! rollback (the forced-edit request). Y's final state is decoded with X's greedy tokens forced and compared with X's
+//! logits: the criterion is every argmax equal and KL 0, as for G1c. The capture's contexts are 45K tokens or more,
+//! the size of a qwen-code session. `--swap-control` does the same with `restore` turned into a no-op, so the swapped-in
+//! context keeps the decoy's conv state and ring: the comparison must see that.
+//!
 //! Exit status: 0 when the run's expectation holds (default: the forced rollback happened and the G1c criterion is
 //! met; `--self`: identical; `--control`: the corruption was seen), else 1. A default run is not the gate: the gate is
 //! bead gj36.2.20.
@@ -45,6 +54,7 @@ use inkling::engine::{Engine, EXT};
 use inkling::openai::convert::prompt_tokens_with;
 use inkling::openai::engine_api::{argmax, CtxError, EngineContext, EngineCtx, KvCopy, RealSnapshot, SharedTokenizer};
 use inkling::openai::logit_compare::{argmax_capped, compare, Comparison, G1C_MAX_DISAGREE, G1C_MAX_WORST_KL};
+use inkling::openai::parked::MIN_PARK_TOKENS;
 use inkling::openai::prefix::{common_prefix, PrefixCache, PrefixReport, PrefixStats};
 use inkling::openai::request::{parse_chat_request, ChatRequest, Content, Role};
 use inkling::tokenizer::Tokenizer;
@@ -61,6 +71,8 @@ enum Mode {
     Normal,
     SelfCheck,
     Control,
+    Swap,
+    SwapControl,
 }
 
 struct Opts {
@@ -74,7 +86,7 @@ struct Opts {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: g1c_prefix_check -m MODEL.gguf [--run FILE.jsonl] [--n 64] [--edit-before 6] [--ctx 131072] [--effort 0.9] [--self | --control]");
+    eprintln!("usage: g1c_prefix_check -m MODEL.gguf [--run FILE.jsonl] [--n 64] [--edit-before 6] [--ctx 131072] [--effort 0.9] [--self | --control | --swap | --swap-control]");
     std::process::exit(2)
 }
 
@@ -100,6 +112,8 @@ fn parse_opts() -> Opts {
             "--effort" => o.effort = val(&mut a).parse().unwrap_or_else(|_| usage()),
             "--self" => o.mode = Mode::SelfCheck,
             "--control" => o.mode = Mode::Control,
+            "--swap" => o.mode = Mode::Swap,
+            "--swap-control" => o.mode = Mode::SwapControl,
             _ => usage(),
         }
     }
@@ -236,6 +250,139 @@ fn replay<C: EngineContext<Snapshot = RealSnapshot>>(ctx: &mut C, ids: &[Vec<u32
     Ok(Replay { reports, lines, stats: cache.stats(), committed: cache.committed().to_vec() })
 }
 
+/// What a replay through a parking cache leaves behind.
+struct ParkRun {
+    reports: Vec<PrefixReport>,
+    events: Vec<String>,
+    stats: PrefixStats,
+    committed: Vec<u32>,
+}
+
+/// The cap the swap arm parks under: `serve-openai`'s default.
+const PARK_CAP: usize = 4 << 30;
+
+/// `replay` through a cache that parks. `decoy = Some((k, ids))` runs the decoy conversation just before request `k`
+/// (0-based): the live context, the capture's, is parked by it and the request that follows swaps it back in.
+fn replay_parking<C: EngineContext<Snapshot = RealSnapshot>>(ctx: &mut C, ids: &[Vec<u32>], decoy: Option<(usize, &[u32])>) -> Result<ParkRun, String> {
+    let events = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = events.clone();
+    let mut cache = PrefixCache::<RealSnapshot>::new(|_| {}).with_parking(PARK_CAP, move |l| sink.borrow_mut().push(l.to_string()));
+    let mut reports = Vec::new();
+    for (i, req) in ids.iter().enumerate() {
+        if let Some((k, d)) = decoy.filter(|(k, _)| *k == i) {
+            cache.prepare(ctx, "decoy", d).map_err(|e| format!("decoy before request {}: prepare: {e}", k + 1))?;
+            ctx.first_token().map_err(|e| format!("decoy: first_token: {e}"))?;
+            cache.finish(&[], d.len()).map_err(|e| format!("decoy: finish: {e}"))?;
+        }
+        let id = (i + 1).to_string();
+        let r = cache.prepare(ctx, &id, req).map_err(|e| format!("request {id}: prepare: {e}"))?;
+        ctx.first_token().map_err(|e| format!("request {id}: first_token: {e}"))?;
+        cache.finish(&[], req.len()).map_err(|e| format!("request {id}: finish: {e}"))?;
+        reports.push(r);
+    }
+    let events = events.borrow().clone();
+    Ok(ParkRun { reports, events, stats: cache.stats(), committed: cache.committed().to_vec() })
+}
+
+/// An unrelated conversation of more than `MIN_PARK_TOKENS` tokens, to put in the live slot.
+fn decoy_ids(tk: &Tokenizer, effort: f64) -> Vec<u32> {
+    let text: String = (0..130).map(|i| format!("Decoy item {i}: unrelated words about gardens and rivers, number {}. ", i * 31 + 7)).collect();
+    let body = format!(r#"{{"model":"m","messages":[{{"role":"user","content":"{text}"}}]}}"#);
+    let req = parse_chat_request(body.as_bytes()).expect("the decoy request parses");
+    let ids = prompt_tokens_with(tk, &req, Some(effort)).expect("the decoy tokenizes");
+    assert!(ids.len() > MIN_PARK_TOKENS, "the decoy has {} tokens", ids.len());
+    ids
+}
+
+/// The swap arm (module doc). Returns the exit code.
+fn run_swap(o: &Opts, ctx: &mut EngineCtx, ids: &[Vec<u32>], tkr: &Tokenizer, cap: f32) -> ExitCode {
+    let control = o.mode == Mode::SwapControl;
+    let fin = ids.last().unwrap().clone();
+    let decoy = decoy_ids(tkr, o.effort);
+    let (last, edit) = (ids.len() - 1, o.edit_before - 1);
+    println!("swap arm{}: decoy of {} tokens, the capture's contexts are {} to {} tokens", if control { " (CONTROL: restore is a no-op)" } else { "" }, decoy.len(), ids[edit - 1].len(), fin.len());
+
+    // X: the conversation never leaves the live slot. Its greedy tokens are what every arm forces.
+    let t0 = Instant::now();
+    ctx.reset();
+    let x = match replay_parking(ctx, ids, None) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("reference replay failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (toks, lx) = positions(ctx.engine(), fin.len(), o.n, None);
+    eprintln!("[g1c] swap X: replay of {} requests + {} greedy steps in {:.1}s", ids.len(), o.n, t0.elapsed().as_secs_f64());
+    println!("X greedy continuation ({} tokens): {:?}", toks.len(), lossy(tkr, &toks));
+    println!("X stats: parks={} swaps={} evictions={} park_skips={}", x.stats.parks, x.stats.swaps, x.stats.evictions, x.stats.park_skips);
+    if x.committed != fin || x.stats.swaps != 0 || x.stats.parks != 0 {
+        println!("harness invalid: the reference run must park and swap nothing and end at the final prompt");
+        return ExitCode::FAILURE;
+    }
+
+    let mut all_ok = true;
+    for (arm, k) in [("append", last), ("rollback", edit)] {
+        let t0 = Instant::now();
+        ctx.reset();
+        let run = if control { replay_parking(&mut NoRestore(ctx), ids, Some((k, &decoy))) } else { replay_parking(ctx, ids, Some((k, &decoy))) };
+        let y = match run {
+            Ok(r) => r,
+            Err(e) => {
+                println!("swap {arm}: the replay failed: {e}");
+                if control {
+                    println!("swap {arm}: control: corruption SEEN (the run failed)");
+                } else {
+                    all_ok = false;
+                }
+                continue;
+            }
+        };
+        let (_, ly) = positions(ctx.engine(), fin.len(), o.n, Some(&toks));
+        eprintln!("[g1c] swap {arm}: replay + {} forced steps in {:.1}s", o.n, t0.elapsed().as_secs_f64());
+        for l in y.events.iter().filter(|l| l.starts_with("swap ") || l.starts_with("park ") || l.starts_with("park_skip ")) {
+            println!("[park] {l}");
+        }
+        let (rx, ry) = (&x.reports[k], &y.reports[k]);
+        println!("swap {arm}: request {} of {}: X {} | Y {}", k + 1, ids.len(), rx.line("x"), ry.line("y"));
+        // the arm must be the arm: the request swapped, at the size of a qwen-code session, and was served the way X's
+        // was (the same suffix, the same rollback), so the comparison below is of one thing and not another
+        let shape_ok = y.stats.swaps == 1
+            && ry.swapped
+            && !rx.swapped
+            && ry.committed >= 45_000
+            && ry.prefilled_tokens == rx.prefilled_tokens
+            && ry.rollback == rx.rollback
+            && !ry.full_reprefill
+            && (arm == "rollback") == ry.rollback.is_some()
+            && y.committed == fin;
+        println!("swap {arm}: swapped context {} tokens, swaps={} parks={} evictions={} park_skips={}, shape {}", ry.committed, y.stats.swaps, y.stats.parks, y.stats.evictions, y.stats.park_skips, if shape_ok { "ok" } else { "WRONG" });
+        let c = compare(&lx, &ly, cap);
+        show(&format!("swap {arm} X vs Y"), &c);
+        for (i, p) in c.per_pos.iter().enumerate().filter(|(_, p)| p.ref_argmax != p.other_argmax) {
+            println!("  disagree at pos {i}: X {} ({:?}) Y {} ({:?}) KL {:.3e}", p.ref_argmax, lossy(tkr, &[p.ref_argmax]), p.other_argmax, lossy(tkr, &[p.other_argmax]), p.kl);
+        }
+        let same = c.agree() == o.n && c.identical();
+        if control {
+            println!("swap {arm}: control: corruption {}", if !same { "SEEN" } else { "NOT SEEN" });
+            all_ok &= !same && shape_ok;
+        } else {
+            println!("swap {arm}: criterion (every argmax equal, KL 0, over {}): {}", o.n, if same && shape_ok { "MET" } else { "NOT MET" });
+            all_ok &= same && shape_ok;
+        }
+    }
+    if control {
+        println!("swap control: {}", if all_ok { "both arms show the corruption" } else { "an arm did not show it" });
+    } else {
+        println!("swap: {}", if all_ok { "MET in both arms" } else { "NOT MET" });
+    }
+    if all_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn show(label: &str, c: &Comparison) {
     for l in c.report().lines() {
         println!("{label}: {l}");
@@ -308,6 +455,12 @@ fn main() -> ExitCode {
         o.edit_before - 2,
         before.len()
     );
+
+    if matches!(o.mode, Mode::Swap | Mode::SwapControl) {
+        let code = run_swap(&o, &mut ctx, &ids, tkr, cap);
+        eprintln!("[g1c] done in {:.1}s", t_all.elapsed().as_secs_f64());
+        return code;
+    }
 
     // Path B, first pass: greedy decode on a cold engine.
     let t0 = Instant::now();
