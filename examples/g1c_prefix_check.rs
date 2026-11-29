@@ -27,7 +27,8 @@
 //!   the state right after the prompt, position `i` the state after `i` forced tokens. KL is KL(B || A) on the
 //!   softcapped logits (`logit_compare`, the formula of `inkling check --ref`).
 //!
-//! Modes: default runs B, B', A and compares B' with A. `--self` runs only B and B' and requires 64/64 and KL 0
+//! Modes: default runs B, B', A and compares B' with A; it stops with exit 1 first when B and B' are not identical,
+//! since a cold prefill that does not reproduce cannot be the reference. `--self` runs only B and B' and requires 64/64 and KL 0
 //! (the comparison cannot pass vacuously: it first compares B with the same array, then with a second, independent
 //! pass). `--control` is the default run with `restore` turned into a no-op, so a rollback keeps the recurrent state
 //! of the longer prompt: a corrupted path A that the comparison has to see.
@@ -322,6 +323,14 @@ fn main() -> ExitCode {
         return if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
 
+    // B and B' are the same cold prefill twice, with other work on the engine in between: they must agree exactly, or
+    // `reset` plus a prefill from 0 leaves old state behind and B is not a reference. The default and control runs
+    // stop here when they do not, instead of comparing A with a reference that moves.
+    if !bb.identical_over(o.n) {
+        println!("harness invalid: B and B' differ ({} of {} argmax equal, worst KL {:.3e}); a cold prefill is not reproducible, so it cannot be the reference", bb.agree(), o.n, bb.kl_worst().0);
+        return ExitCode::FAILURE;
+    }
+
     // Path A: the capture through the prefix cache, from a cold context, then the same tokens forced from A's own
     // state. Nothing is prefilled again after the replay.
     let t0 = Instant::now();
@@ -340,7 +349,7 @@ fn main() -> ExitCode {
         println!("[prefix] {l}");
     }
     let s = rep.stats;
-    println!("prefix stats: requests={} cold_starts={} rollbacks={} full_reprefills={}", s.requests, s.cold_starts, s.rollbacks, s.full_reprefills);
+    println!("prefix stats: requests={} cold_starts={} rollbacks={} exact_restores={} full_reprefills={}", s.requests, s.cold_starts, s.rollbacks, s.exact_restores, s.full_reprefills);
     assert_eq!(rep.committed, fin, "A's committed list is not the final prompt");
     let forced_rb = rep.reports[o.edit_before - 1].rollback;
     let rollback_ok = forced_rb.is_some() && s.rollbacks == 1 && s.full_reprefills == 0 && rep.reports.iter().enumerate().all(|(i, r)| (i == o.edit_before - 1) == r.rollback.is_some());

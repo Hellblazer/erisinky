@@ -12,6 +12,9 @@ use super::engine_api::argmax;
 /// G1c (RDR-017 §P1): at most one disagreeing position in 64, worst KL at most 0.01.
 pub const G1C_MAX_DISAGREE: usize = 1;
 pub const G1C_MAX_WORST_KL: f64 = 0.01;
+/// A KL is a sum of f64 terms that is zero or positive in exact arithmetic; the sum of two nearly equal distributions
+/// can come out a few ulps below zero. Anything lower than this is not rounding.
+pub const KL_ROUNDING: f64 = 1e-9;
 
 /// `c * tanh(x / c)`; `c <= 0` is the identity (the engine's own rule).
 pub fn softcap(x: f32, c: f32) -> f32 {
@@ -108,9 +111,21 @@ impl Comparison {
         self.agree() == self.n() && self.per_pos.iter().all(|p| p.kl == 0.0)
     }
 
+    /// Exactly `n` positions, and identical at every one of them: the test a harness applies to two runs that must be
+    /// the same (a cold prefill done twice). A comparison of the wrong length or of nothing is not identical.
+    pub fn identical_over(&self, n: usize) -> bool {
+        n > 0 && self.n() == n && self.identical()
+    }
+
     /// G1c's criterion: at most `G1C_MAX_DISAGREE` positions disagree and the worst KL is at most `G1C_MAX_WORST_KL`.
+    /// It cannot pass on nothing: it needs at least one position, and every KL finite and not below zero (beyond
+    /// rounding, `KL_ROUNDING`). A NaN logit makes a NaN KL, which `kl_worst` skips (`NaN > x` is false) and an
+    /// argmax compare cannot see, so the check looks at every position's KL itself.
     pub fn meets_g1c(&self) -> bool {
-        self.n() - self.agree() <= G1C_MAX_DISAGREE && self.kl_worst().0 <= G1C_MAX_WORST_KL
+        self.n() > 0
+            && self.per_pos.iter().all(|p| p.kl.is_finite() && p.kl >= -KL_ROUNDING)
+            && self.n() - self.agree() <= G1C_MAX_DISAGREE
+            && self.kl_worst().0 <= G1C_MAX_WORST_KL
     }
 
     /// `argmax 64/64`, `KL mean ...`, `KL worst ... (at pos N)`: one line each.
@@ -179,6 +194,56 @@ mod tests {
         assert!(!mk(0, 1.0).meets_g1c(), "worst KL over 0.01");
         assert_eq!(mk(2, 0.0).agree(), 62);
         assert!(!mk(2, 0.0).meets_g1c());
+    }
+
+    #[test]
+    fn g1c_is_not_met_by_nothing_or_by_nan() {
+        // no positions: 0 disagreements and a worst KL of 0, which is not evidence of anything
+        let none = compare(&[], &[], 0.0);
+        assert_eq!(none.n(), 0);
+        assert!(!none.meets_g1c(), "an empty comparison passed");
+        // a NaN in the other run: its KL is NaN, `kl_worst` skips it and the argmax may still agree
+        let r: Vec<Vec<f32>> = (0..64).map(|_| vec![4.0, 0.0, 0.0]).collect();
+        let mut o = r.clone();
+        o[10][1] = f32::NAN;
+        let c = compare(&r, &o, 0.0);
+        assert!(c.per_pos[10].kl.is_nan());
+        assert_eq!(c.agree(), 64, "the argmax alone does not see the NaN");
+        assert!(c.kl_worst().0 <= G1C_MAX_WORST_KL, "nor does the worst-KL scan");
+        assert!(!c.meets_g1c(), "NaN logits passed G1c");
+        // a NaN in the reference too, and an infinity
+        let mut r2 = r.clone();
+        r2[3][0] = f32::NAN;
+        assert!(!compare(&r2, &r, 0.0).meets_g1c());
+        let mut inf = r.clone();
+        inf[5][2] = f32::INFINITY;
+        assert!(!compare(&r, &inf, 0.0).meets_g1c());
+        // control: the same shapes without the NaN pass
+        assert!(compare(&r, &r.clone(), 0.0).meets_g1c());
+    }
+
+    #[test]
+    fn identical_over_needs_the_right_length_and_exact_equality() {
+        let r: Vec<Vec<f32>> = (0..8).map(|i| vec![i as f32, 1.0, 0.0]).collect();
+        let same = compare(&r, &r.clone(), 0.0);
+        assert!(same.identical_over(8));
+        assert!(!same.identical_over(7) && !same.identical_over(9), "the length is part of the claim");
+        assert!(!compare(&[], &[], 0.0).identical_over(0), "nothing compared is not identical");
+        let mut o = r.clone();
+        o[2][1] += 1e-3; // same argmax everywhere, KL tiny but not 0
+        let c = compare(&r, &o, 0.0);
+        assert_eq!(c.agree(), 8);
+        assert!(c.meets_g1c() && !c.identical_over(8), "G1c-passing is not the same as identical");
+    }
+
+    #[test]
+    fn a_kl_below_zero_beyond_rounding_is_not_a_pass_but_rounding_is() {
+        let ok = |kl: f64| Comparison { per_pos: vec![PosCmp { ref_argmax: 1, other_argmax: 1, kl }; 4] }.meets_g1c();
+        assert!(ok(0.0));
+        assert!(ok(-1e-12), "a few ulps below zero is rounding");
+        assert!(!ok(-1e-3), "a negative KL is a bug in the sum");
+        assert!(ok(G1C_MAX_WORST_KL));
+        assert!(!ok(G1C_MAX_WORST_KL * 1.01));
     }
 
     #[test]
