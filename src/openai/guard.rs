@@ -25,17 +25,65 @@
 //! `Session::generate` also stops on its own when `ctx_left()` runs low (two or three positions before the end),
 //! so a request exactly at the limit can end up to two tokens short of `max_tokens`. That is a graceful stop
 //! (the engine wiring, gj36.2.14, reports it as `finish_reason: length`), not an abort.
+//!
+//! # The budget when the client names none
+//! A request with neither `max_tokens` nor `max_completion_tokens` has no output budget of its own. Its budget is
+//! `min(default_max_tokens, room)`, where `room = max_ctx - prompt` is what the context has left after the prompt,
+//! so a long prompt is served with whatever room remains instead of being refused for a budget the client never
+//! asked for. Only a prompt that leaves no room for even one token (`prompt + 1 > max_ctx`) is a 400. This is the
+//! same as OpenAI's behaviour with `max_tokens` absent: the output is limited by the context left.
+//! A `max_tokens` the client did name is never clamped: `prompt + max_tokens > max_ctx` is a 400, as above.
+//!
+//! The clamp is applied twice, like the check: on the connection thread (`Prompt::for_request`, against the
+//! server's context) and again on the engine thread (`Prompt::fit`, against the engine's real position and
+//! context). `Prompt::clamp` carries which of the two kinds of budget the job has.
 
 use super::request::{ApiError, ChatRequest};
 use crate::tokenizer::Tokenizer;
 
 /// What a job carries to the engine thread: the prompt already tokenized on the connection thread, and the output
-/// budget the guard checked it against (`max_tokens` of the request, or the server default when it sent none).
-/// `max_tokens` counts thinking tokens.
+/// budget the guard checked it against. `max_tokens` counts thinking tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
     pub ids: Vec<u32>,
+    /// The request's `max_tokens` when it named one; otherwise `min(server default, room left after the prompt)`.
     pub max_tokens: usize,
+    /// True when the client named no budget: the engine may lower `max_tokens` to the room it has itself (`fit`).
+    /// False when the client named one: it is checked as it stands and never lowered.
+    pub clamp: bool,
+}
+
+impl Prompt {
+    /// The connection thread's check, against the server's context `max_ctx` (module doc, "The budget when the
+    /// client names none"). `default` is `ServerConfig::default_max_tokens`.
+    pub fn for_request(req: &ChatRequest, ids: Vec<u32>, default: usize, max_ctx: usize) -> Result<Prompt, ApiError> {
+        let mut p = Prompt { ids, max_tokens: 0, clamp: req.max_tokens.is_none() };
+        p.max_tokens = match req.max_tokens {
+            Some(m) => usize::try_from(m).unwrap_or(usize::MAX),
+            None => default,
+        };
+        p.max_tokens = p.fit(0, p.ids.len(), max_ctx)?;
+        Ok(p)
+    }
+
+    /// The engine's check, right before prefill: `n_past` tokens are in the context and `new_tokens` more are about
+    /// to be fed (what prefix reuse leaves to prefill, not the whole prompt; `new_tokens` may be 0). Returns the
+    /// budget to generate under. A client-named budget is returned unchanged or refused (`check_fit`); a defaulted
+    /// one is lowered to the room left, and refused only when there is none (`room < 1`).
+    pub fn fit(&self, n_past: usize, new_tokens: usize, max_ctx: usize) -> Result<usize, ApiError> {
+        if !self.clamp {
+            return check_fit(n_past, new_tokens, self.max_tokens, max_ctx).map(|()| self.max_tokens);
+        }
+        let prompt = n_past.checked_add(new_tokens);
+        match prompt {
+            Some(p) if p < max_ctx => Ok(self.max_tokens.min(max_ctx - p)),
+            _ => Err(ApiError::context_length_exceeded(format!(
+                "This model's maximum context length is {max_ctx} tokens. However, the prompt is {} tokens, which leaves no room \
+                 for a reply. Reduce the length of the messages.",
+                prompt.map_or_else(|| "more than usize::MAX".to_string(), |p| p.to_string()),
+            ))),
+        }
+    }
 }
 
 /// Renders and tokenizes a request exactly as the engine will prefill it. The server calls it from many
@@ -67,15 +115,6 @@ pub struct ByteTokens;
 impl PromptTokens for ByteTokens {
     fn tokens(&self, req: &ChatRequest) -> Result<Vec<u32>, ApiError> {
         super::convert::render_prompt(req).map(|s| (0..s.len() as u32).collect())
-    }
-}
-
-/// The output budget of a request: its `max_tokens` (or `max_completion_tokens`), else the server default.
-/// Saturates instead of wrapping on a 32-bit `usize`.
-pub fn effective_max_tokens(req: &ChatRequest, default: usize) -> usize {
-    match req.max_tokens {
-        Some(m) => usize::try_from(m).unwrap_or(usize::MAX),
-        None => default,
     }
 }
 
@@ -138,12 +177,63 @@ mod tests {
         assert!(check_fit(0, usize::MAX, 0, usize::MAX).is_err());
     }
 
+    fn prompt_of(extra: &str, len: usize, default: usize, max_ctx: usize) -> Result<Prompt, ApiError> {
+        Prompt::for_request(&req(extra), vec![0; len], default, max_ctx)
+    }
+
     #[test]
-    fn the_budget_is_the_request_s_or_the_server_default() {
-        assert_eq!(effective_max_tokens(&req(""), 777), 777);
-        assert_eq!(effective_max_tokens(&req(r#", "max_tokens": 5"#), 777), 5);
-        assert_eq!(effective_max_tokens(&req(r#", "max_tokens": 0"#), 777), 0, "an explicit zero is not 'absent'");
-        assert_eq!(effective_max_tokens(&req(r#", "max_completion_tokens": 9, "max_tokens": 5"#), 777), 9);
+    fn a_client_named_budget_is_kept_and_checked_as_it_stands() {
+        let p = prompt_of(r#", "max_tokens": 5"#, 100, 777, 128).unwrap();
+        assert_eq!((p.max_tokens, p.clamp), (5, false));
+        let p = prompt_of(r#", "max_tokens": 0"#, 100, 777, 128).unwrap();
+        assert_eq!((p.max_tokens, p.clamp), (0, false), "an explicit zero is not 'absent'");
+        let p = prompt_of(r#", "max_completion_tokens": 9, "max_tokens": 5"#, 100, 777, 128).unwrap();
+        assert_eq!(p.max_tokens, 9);
+        // OpenAI's rule: prompt + max_tokens over the context is an error, never a clamp
+        assert!(prompt_of(r#", "max_tokens": 28"#, 100, 777, 128).is_ok());
+        let e = prompt_of(r#", "max_tokens": 29"#, 100, 777, 128).unwrap_err();
+        assert_eq!((e.status, e.code), (400, Some("context_length_exceeded")));
+        assert!(prompt_of(r#", "max_completion_tokens": 29"#, 100, 777, 128).is_err());
+        assert!(prompt_of(r#", "max_tokens": 1"#, 128, 777, 128).is_err());
+    }
+
+    #[test]
+    fn with_no_budget_named_the_default_is_lowered_to_the_room_the_prompt_leaves() {
+        // default fits: untouched
+        let p = prompt_of("", 100, 20, 128).unwrap();
+        assert_eq!((p.max_tokens, p.clamp), (20, true));
+        // default is more than the room: the room (128 - 100 = 28), not a 400
+        let p = prompt_of("", 100, 777, 128).unwrap();
+        assert_eq!(p.max_tokens, 28);
+        // the room is exactly the default: the same number
+        assert_eq!(prompt_of("", 100, 28, 128).unwrap().max_tokens, 28);
+        // one token of room is enough, and a null budget is no budget
+        assert_eq!(prompt_of(r#", "max_tokens": null"#, 127, 777, 128).unwrap().max_tokens, 1);
+    }
+
+    #[test]
+    fn with_no_budget_named_only_a_prompt_with_no_room_at_all_is_refused() {
+        for len in [128, 129, 5000] {
+            let e = prompt_of("", len, 777, 128).unwrap_err();
+            assert_eq!((e.status, e.error_type, e.code), (400, "invalid_request_error", Some("context_length_exceeded")), "len {len}");
+            assert!(e.message.contains("maximum context length is 128") && e.message.contains(&len.to_string()), "{}", e.message);
+            assert!(!e.message.contains("output tokens"), "the client asked for none: {}", e.message);
+        }
+        assert!(prompt_of("", 127, 777, 128).is_ok());
+    }
+
+    #[test]
+    fn the_engine_lowers_a_defaulted_budget_to_its_own_room_and_leaves_a_named_one_alone() {
+        let defaulted = Prompt { ids: vec![], max_tokens: 50, clamp: true };
+        assert_eq!(defaulted.fit(60, 20, 128), Ok(48), "128 - 80 = 48 left, less than the 50 the server allowed");
+        assert_eq!(defaulted.fit(60, 0, 128), Ok(50), "an empty suffix still has to leave room");
+        assert_eq!(defaulted.fit(100, 27, 128), Ok(1));
+        assert!(defaulted.fit(100, 28, 128).is_err());
+        assert!(defaulted.fit(usize::MAX, 10, 128).is_err());
+        let named = Prompt { ids: vec![], max_tokens: 50, clamp: false };
+        assert_eq!(named.fit(60, 18, 128), Ok(50));
+        assert!(named.fit(60, 19, 128).is_err(), "a named budget is refused, not lowered");
+        assert!(named.fit(128, 0, 128).is_err());
     }
 
     #[test]

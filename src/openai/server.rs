@@ -8,7 +8,8 @@
 //! engine, through a FIFO queue:
 //! - after a request parses, its connection thread renders and tokenizes the prompt (`PromptTokens`, one read-only
 //!   `Arc<Tokenizer>` shared by every connection) and checks that prompt plus `max_tokens` fits the context
-//!   (`guard.rs`); a request that does not fit is answered `400 context_length_exceeded` there, before any `200`
+//!   (`guard.rs`; with no `max_tokens` the budget is the server default lowered to the room left, and only a prompt
+//!   with no room is refused); a request that does not fit is answered `400 context_length_exceeded` there, before any `200`
 //!   or SSE header, and is never queued;
 //! - then it admits a `Job` (the request and its token ids) to the queue (503 with `Retry-After` when the
 //!   queue is full) and then waits on the job's event channel;
@@ -33,7 +34,7 @@
 //!   also wants, so at most `max_parses` of the parse-render-tokenize step run at once.
 
 use super::engine_api::{EngineApi, GenSummary, JobSink};
-use super::guard::{check_fit, effective_max_tokens, Prompt, PromptTokens};
+use super::guard::{Prompt, PromptTokens};
 use super::parse::{json_string, Delta};
 use super::request::{parse_chat_request, ApiError, ChatRequest, MAX_BODY_BYTES};
 use super::sse::{self, Accum, ChunkMeta, Usage};
@@ -96,8 +97,10 @@ pub struct ServerConfig {
     /// several sessions deep.
     pub max_queue: usize,
     /// The output budget for a request that names none (16384, the battery's `max_output_tokens`; qwen-code's own
-    /// default is min(model limit, 8K)). The guard checks `prompt + this` against the context, and the engine gets
-    /// it as `Prompt::max_tokens`, so it must also be the cap the engine generates under. It counts thinking tokens.
+    /// default is min(model limit, 8K)). The budget such a request gets is `min(this, room left in the context after
+    /// the prompt)`; only a prompt with no room at all is refused (`guard.rs`). A budget the client names is checked
+    /// as it stands. The engine gets the result as `Prompt::max_tokens`, so it must also be the cap the engine
+    /// generates under. It counts thinking tokens.
     pub default_max_tokens: usize,
 }
 
@@ -779,11 +782,10 @@ fn chat(stream: &mut TcpStream, head: &mut Head, ctx: &Ctx) {
         Err(e) => return write_api_error(stream, &e),
     };
     // The guard: before a single response byte, so an overflow is a 400 and not an error inside an open stream.
-    let max_tokens = effective_max_tokens(&req, ctx.cfg.default_max_tokens);
-    if let Err(e) = check_fit(0, ids.len(), max_tokens, ctx.state.n_ctx) {
-        return write_api_error(stream, &e);
-    }
-    let prompt = Prompt { ids, max_tokens };
+    let prompt = match Prompt::for_request(&req, ids, ctx.cfg.default_max_tokens, ctx.state.n_ctx) {
+        Ok(p) => p,
+        Err(e) => return write_api_error(stream, &e),
+    };
     let streaming = req.stream;
     let include_usage = req.stream_options.include_usage;
     let cancel = Arc::new(AtomicBool::new(false));
@@ -2094,21 +2096,60 @@ mod tests {
     }
 
     #[test]
-    fn a_request_without_max_tokens_is_checked_and_served_with_the_server_default() {
+    fn a_request_without_max_tokens_gets_the_server_default_lowered_to_the_room_left() {
         let p = guarded_len();
         let cfg = ServerConfig { default_max_tokens: 50, ..test_cfg() };
+        // room for the whole default: the engine is told 50
         let engine = quick_engine();
         let fits = start_ctx(p + 50, cfg.clone(), engine.clone());
         let r = exchange(fits.local_addr(), &post_chat_raw(&guarded_body(false, None)), secs(2));
         assert_eq!(r.status, 200, "{}", r.body);
         assert_eq!(engine.jobs().iter().map(|j| j.1).collect::<Vec<_>>(), [50], "the engine is told the cap the guard assumed");
         fits.shutdown();
+        // less room than the default: served, with the room as the budget
         let engine = quick_engine();
-        let tight = start_ctx(p + 49, cfg, engine.clone());
+        let tight = start_ctx(p + 49, cfg.clone(), engine.clone());
         let r = exchange(tight.local_addr(), &post_chat_raw(&guarded_body(false, None)), secs(2));
-        assert_context_error(&r);
-        assert_eq!(engine.entered(), 0);
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(engine.jobs().iter().map(|j| j.1).collect::<Vec<_>>(), [49]);
         tight.shutdown();
+        // one token of room is enough; streaming takes the same path
+        let engine = quick_engine();
+        let one = start_ctx(p + 1, cfg.clone(), engine.clone());
+        let mut s = open_stream(one.local_addr(), &guarded_body(true, None), secs(2));
+        assert_eq!(s.status, 200, "{}", s.head);
+        s.all(secs(5));
+        assert_eq!(engine.jobs().iter().map(|j| j.1).collect::<Vec<_>>(), [1]);
+        one.shutdown();
+        // no room at all: the prompt alone does not fit, a 400 before any header and nothing queued
+        let engine = quick_engine();
+        let none = start_ctx(p, cfg, engine.clone());
+        let r = exchange(none.local_addr(), &post_chat_raw(&guarded_body(false, None)), secs(2));
+        assert_context_error(&r);
+        assert!(!r.body.contains("output tokens"), "{}", r.body);
+        assert_eq!(engine.entered(), 0);
+        none.shutdown();
+    }
+
+    #[test]
+    fn a_named_max_tokens_that_does_not_fit_is_still_a_400_and_is_never_lowered() {
+        let p = guarded_len();
+        let engine = quick_engine();
+        let srv = start_ctx(p + 10, test_cfg(), engine.clone());
+        for (body, why) in [
+            (r#","max_tokens":11"#, "max_tokens"),
+            (r#","max_completion_tokens":11"#, "max_completion_tokens"),
+        ] {
+            let b = format!(r#"{{"model":"m","stream":false{body},"messages":[{{"role":"user","content":"count me"}}]}}"#);
+            let r = exchange(srv.local_addr(), &post_chat_raw(&b), secs(2));
+            assert_context_error(&r);
+            assert!(r.body.contains("output tokens"), "{why}: {}", r.body);
+        }
+        assert_eq!(engine.entered(), 0);
+        let r = exchange(srv.local_addr(), &post_chat_raw(&guarded_body(false, Some(10))), secs(2));
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(engine.jobs().iter().map(|j| j.1).collect::<Vec<_>>(), [10]);
+        srv.shutdown();
     }
 
     #[test]

@@ -6,10 +6,14 @@
 //! three static routes (`/health`, `/v1/models`, `/props`) never reach this trait: they read `StaticState` only.
 //!
 //! The prompt arrives tokenized (`Prompt`, built on the connection thread, gj36.2.12) so the engine does not render or
-//! tokenize again. Just before prefill the engine must call `guard::check_fit(n_past + pending, new_tokens,
-//! prompt.max_tokens, max_ctx)` with its real state and return the error from `generate` when it fails: the server
-//! already checked the prompt against the static context, but only the engine knows what prefix reuse kept, and
-//! `Session::prefill` aborts the whole process (`panic = "abort"`) on a prompt that does not fit.
+//! tokenize again. Just before prefill the engine must call `prompt.fit(n_past, new_tokens, max_ctx)` with its real
+//! state and return the error from `generate` when it fails: the server already checked the prompt against the
+//! static context, but only the engine knows its own context, and `Session::prefill` aborts the whole process
+//! (`panic = "abort"`) on a prompt that does not fit. `n_past` and `new_tokens` are what prefix reuse leaves: the
+//! position the context is at once the plan is applied and the suffix after it, not the whole prompt, and the
+//! suffix may be empty (`prefix::PrefixCache::prepare_guarded` makes this call at the right moment, before the
+//! engine is touched). `fit` returns the budget to generate under: the client's `max_tokens` unchanged, or, when it
+//! named none, the server default lowered to the room left.
 //!
 //! The real engine (bead gj36.2.14) implements `EngineApi` over `Engine`, `Tokenizer` and `Session`:
 //! - `generate` takes the ids from `prompt`, prefills with `Session::resume`, then calls `Session::generate`, whose
@@ -23,7 +27,7 @@
 //! - Prefill is one call into the engine and is not interruptible; a client that leaves during prefill is noticed
 //!   at the first `cancelled()` check, which is the first token.
 
-use super::guard::{check_fit, Prompt};
+use super::guard::Prompt;
 use super::parse::{Delta, FinishReason};
 use super::request::{ApiError, ChatRequest};
 use std::collections::VecDeque;
@@ -171,8 +175,8 @@ impl FakeEngine {
         }
     }
 
-    /// The fake's own state for the engine-side re-check: `n_past` committed tokens in a context of `max_ctx`. Without
-    /// it the fake accepts any prompt.
+    /// The fake's own state for the engine-side re-check: `n_past` committed tokens that come before the prompt, in a
+    /// context of `max_ctx`. Without it the fake accepts any prompt. It does not model prefix reuse.
     pub fn with_context(mut self, max_ctx: usize, n_past: usize) -> Self {
         self.inner.max_ctx = max_ctx;
         self.inner.n_past = n_past;
@@ -270,8 +274,10 @@ impl FakeEngine {
         inner.log.lock().unwrap().started.push(label.clone());
         inner.jobs.lock().unwrap().push((prompt.ids.clone(), prompt.max_tokens));
 
-        // The re-check the real engine makes before prefill, against its own state.
-        if let Err(e) = check_fit(inner.n_past, prompt.ids.len(), prompt.max_tokens, inner.max_ctx) {
+        // The re-check the real engine makes before prefill, against its own state. This fake has no prefix reuse:
+        // `n_past` tokens sit in front of the prompt and the whole prompt is new. The composition with prefix reuse
+        // (the suffix after a restore or a cold start) is `prefix::composed` in the tests.
+        if let Err(e) = prompt.fit(inner.n_past, prompt.ids.len(), inner.max_ctx) {
             inner.log.lock().unwrap().ended.push(label);
             inner.running.fetch_sub(1, Ordering::SeqCst);
             inner.completed.fetch_add(1, Ordering::SeqCst);

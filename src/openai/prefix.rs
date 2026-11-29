@@ -41,13 +41,34 @@
 //! of them are about 329 MiB on top of the model and the K/V. One snapshot (a memcpy of that size) is taken per
 //! request, none at the end of a generation.
 //!
+//! # The engine-side context guard (gj36.2.12 and gj36.2.13 together)
+//! The check `Prompt::fit(n_past, new_tokens, max_ctx)` the engine makes before prefill counts what the plan will
+//! feed, not the whole prompt: `n_past` is the position the context is at once the plan is applied (the checkpoint's
+//! position after a rollback, 0 after `Cold` or `Full`, the committed length for `Same` and `Append`) and
+//! `new_tokens` is the suffix after it. `prepare_guarded` calls it with exactly those two numbers after the plan is
+//! chosen and before the engine is touched (no reset, restore, truncate or prefill has run), so a refusal leaves the
+//! context and the cache as they were. The suffix can be empty (`Same`, or an exact retry restored with its logits):
+//! the check still runs, since the first token has to fit, and `EngineContext::prefill` is never called with no
+//! tokens (`Session::prefill` asserts on that). A restore the engine refuses re-plans with a longer suffix and the
+//! check runs again with the new numbers.
+//!
 //! The pure decisions (`common_prefix`, `plan`) need no engine. `PrefixCache` drives an `EngineContext`.
 
 use super::engine_api::{CtxError, EngineContext, SnapshotInfo};
+use super::request::ApiError;
 
 /// Length of the longest common prefix of `a` and `b`.
 pub fn common_prefix(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// Why `prepare_guarded` stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrepareError {
+    /// The context guard refused before the engine was touched. The cache and the context are as they were.
+    Guard(ApiError),
+    /// The engine failed. The cache has invalidated itself.
+    Ctx(CtxError),
 }
 
 /// What `plan` needs to know of a checkpoint.
@@ -186,8 +207,24 @@ impl<S: SnapshotInfo> PrefixCache<S> {
     /// were computed or restored). The caller generates, then calls `finish` (or `invalidate` when the engine
     /// failed). On `Err` the cache has already invalidated itself.
     pub fn prepare<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, req_id: &str, req: &[u32]) -> Result<PrefixReport, CtxError> {
+        self.prepare_guarded(ctx, req_id, req, &mut |_, _| Ok(())).map_err(|e| match e {
+            PrepareError::Ctx(e) => e,
+            PrepareError::Guard(e) => CtxError::new(e.message),
+        })
+    }
+
+    /// `prepare` with the engine-side context guard. `fit(n_past, new_tokens)` is called once the plan is chosen, with
+    /// the position the context will be at and the suffix that will be prefilled after it (module doc), before any
+    /// engine call. An `Err` from it ends the call as `PrepareError::Guard` and leaves everything untouched.
+    pub fn prepare_guarded<C: EngineContext<Snapshot = S>>(
+        &mut self,
+        ctx: &mut C,
+        req_id: &str,
+        req: &[u32],
+        fit: &mut dyn FnMut(usize, usize) -> Result<(), ApiError>,
+    ) -> Result<PrefixReport, PrepareError> {
         if req.is_empty() {
-            return Err(CtxError::new("empty prompt"));
+            return Err(PrepareError::Ctx(CtxError::new("empty prompt")));
         }
         if self.prompt_len.is_some() {
             // The last request was never finished: the engine may be anywhere past its prompt.
@@ -195,7 +232,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         }
         let before = self.committed.len();
         let lcp = common_prefix(&self.committed, req);
-        match self.apply(ctx, req, lcp) {
+        match self.apply(ctx, req, lcp, fit) {
             Ok((start, plan)) => {
                 let report = PrefixReport {
                     prompt_tokens: req.len(),
@@ -221,6 +258,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
                 (self.log)(&report.line(req_id));
                 Ok(report)
             }
+            Err(PrepareError::Guard(e)) => Err(PrepareError::Guard(e)),
             Err(e) => {
                 self.invalidate();
                 Err(e)
@@ -230,10 +268,24 @@ impl<S: SnapshotInfo> PrefixCache<S> {
 
     /// Lifecycle steps 1 and 2: drop what the request makes untrue, restore, prefill. Returns the position the
     /// prefill started at (the request length when there was none) and the plan that was followed.
-    fn apply<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, req: &[u32], lcp: usize) -> Result<(usize, Plan), CtxError> {
+    fn apply<C: EngineContext<Snapshot = S>>(
+        &mut self,
+        ctx: &mut C,
+        req: &[u32],
+        lcp: usize,
+        fit: &mut dyn FnMut(usize, usize) -> Result<(), ApiError>,
+    ) -> Result<(usize, Plan), PrepareError> {
         loop {
             let infos: Vec<CkInfo> = self.cks.iter().map(|c| CkInfo { pos: c.pos, logits: c.snap.has_logits() }).collect();
             let p = plan(self.committed.len(), lcp, req.len(), &infos);
+            // Where the context will be once the plan is applied, so what the guard counts is the suffix after it.
+            let at = match p {
+                Plan::Same => req.len(),
+                Plan::Append { from } => from,
+                Plan::Cold | Plan::Full => 0,
+                Plan::Rollback { pos } => pos,
+            };
+            fit(at, req.len() - at).map_err(PrepareError::Guard)?;
             let start = match p {
                 Plan::Same => req.len(),
                 Plan::Append { from } => from,
@@ -258,7 +310,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
                 }
             };
             if start < req.len() {
-                ctx.prefill(&req[start..], start)?;
+                ctx.prefill(&req[start..], start).map_err(PrepareError::Ctx)?;
             }
             return Ok((start, p));
         }
@@ -826,5 +878,250 @@ mod tests {
         let m5 = cat(&[&p1[..500], &[777], &u3]);
         let ((n, full), (o, ofull)) = compare(&[(&p1, &g1), (&m2, &g2)], &m5);
         assert_eq!(((n, full), (o, ofull)), ((551, true), (551, true)));
+    }
+}
+
+/// `FakeEngine` (scripted output, the guard, cancellation) composed with `FakeContext` and `PrefixCache` (the
+/// context the real engine wrapper of gj36.2.14 will drive): the engine-side guard counts the suffix the cache
+/// prefills, and a refusal touches nothing. The adapter is test-only; the real composition is gj36.2.14.
+#[cfg(test)]
+mod composed {
+    use super::*;
+    use crate::openai::engine_api::{CtxCall, EngineApi, FakeContext, FakeEngine, FakeScript, FakeSnapshot, GenSummary, JobSink};
+    use crate::openai::guard::Prompt;
+    use crate::openai::parse::Delta;
+    use crate::openai::request::{parse_chat_request, ChatRequest};
+    use std::time::Duration;
+
+    const MAX_CTX: usize = 100;
+
+    /// What the real wrapper does per job: guard-checked prefix preparation, then generation, then `finish`.
+    struct Composed {
+        ctx: FakeContext,
+        cache: PrefixCache<FakeSnapshot>,
+        engine: FakeEngine,
+        max_ctx: usize,
+        jobs: usize,
+        /// `(n_past, new_tokens)` each guard call saw, in order.
+        guard_calls: Vec<(usize, usize)>,
+        /// The budget `Prompt::fit` returned for each job that passed.
+        budgets: Vec<usize>,
+        next_gen: u32,
+    }
+
+    impl Composed {
+        fn new(max_ctx: usize) -> Self {
+            Composed {
+                ctx: FakeContext::new(),
+                cache: PrefixCache::new(|_| {}),
+                engine: FakeEngine::new(Duration::ZERO),
+                max_ctx,
+                jobs: 0,
+                guard_calls: Vec::new(),
+                budgets: Vec::new(),
+                next_gen: 1_000_000,
+            }
+        }
+
+        /// The calls the context received that move tokens or state, snapshots left out.
+        fn calls(&self) -> Vec<CtxCall> {
+            self.ctx.calls().iter().filter(|c| **c != CtxCall::Snapshot).cloned().collect()
+        }
+    }
+
+    impl EngineApi for Composed {
+        fn generate(&mut self, req: &ChatRequest, prompt: &Prompt, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
+            self.jobs += 1;
+            let id = self.jobs.to_string();
+            let (calls, budgets, max_ctx) = (&mut self.guard_calls, &mut self.budgets, self.max_ctx);
+            let mut budget = 0;
+            let prepared = self.cache.prepare_guarded(&mut self.ctx, &id, &prompt.ids, &mut |n_past, new| {
+                calls.push((n_past, new));
+                budget = prompt.fit(n_past, new, max_ctx)?;
+                Ok(())
+            });
+            match prepared {
+                Ok(_) => budgets.push(budget),
+                Err(PrepareError::Guard(e)) => return Err(e),
+                Err(PrepareError::Ctx(e)) => return Err(ApiError { status: 500, error_type: "server_error", code: None, message: e.to_string() }),
+            }
+            // Generation: the scripted deltas, one token id per delta, fed to the context as decode steps do.
+            let summary = match self.engine.generate(req, prompt, sink) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.cache.invalidate();
+                    return Err(e);
+                }
+            };
+            let gen: Vec<u32> = (0..summary.completion_tokens as u32).map(|i| self.next_gen + i).collect();
+            self.next_gen += gen.len() as u32;
+            self.ctx.step(&gen);
+            self.cache.finish(&gen, prompt.ids.len() + gen.len()).expect("finish");
+            Ok(summary)
+        }
+    }
+
+    struct Sink;
+    impl JobSink for Sink {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn delta(&mut self, _: Delta) {}
+    }
+
+    fn chat() -> ChatRequest {
+        parse_chat_request(br#"{"model":"m","messages":[{"role":"user","content":"x"}]}"#).unwrap()
+    }
+
+    /// A job for `ids`: an explicit budget, or none (the server default `default`, lowered by `Prompt::for_request`).
+    fn prompt(ids: &[u32], max_tokens: Option<u64>, default: usize) -> Prompt {
+        let body = match max_tokens {
+            Some(m) => format!(r#"{{"model":"m","max_tokens":{m},"messages":[{{"role":"user","content":"x"}}]}}"#),
+            None => r#"{"model":"m","messages":[{"role":"user","content":"x"}]}"#.to_string(),
+        };
+        // the budget the connection thread computed; the roomy context 1_000_000 never refuses here
+        Prompt::for_request(&parse_chat_request(body.as_bytes()).unwrap(), ids.to_vec(), default, 1_000_000).unwrap()
+    }
+
+    fn seq(from: u32, n: u32) -> Vec<u32> {
+        (from..from + n).collect()
+    }
+
+    fn cat(parts: &[&[u32]]) -> Vec<u32> {
+        parts.concat()
+    }
+
+    fn run(c: &mut Composed, ids: &[u32], max_tokens: Option<u64>, gen_tokens: usize) -> Result<GenSummary, ApiError> {
+        c.engine.push_script(FakeScript::tokens(gen_tokens, Duration::ZERO).with_finish(crate::openai::parse::FinishReason::Stop));
+        c.generate(&chat(), &prompt(ids, max_tokens, 16384), &mut Sink)
+    }
+
+    /// Turn 1 (cold, prompt of 40, 10 generated, so 50 committed), turn 2 (an append: the 50 plus 10 new, 10
+    /// generated, so 70 committed, checkpoints at 40 and 60).
+    fn two_turns(c: &mut Composed) -> (Vec<u32>, Vec<u32>) {
+        let p1 = seq(0, 40);
+        run(c, &p1, Some(10), 10).unwrap();
+        let g1: Vec<u32> = c.ctx.kv()[40..].to_vec();
+        let p2 = cat(&[&p1, &g1, &seq(500, 10)]);
+        run(c, &p2, Some(10), 10).unwrap();
+        assert_eq!(c.cache.committed().len(), 70);
+        assert_eq!(c.cache.checkpoints(), vec![40, 60]);
+        (p1, p2)
+    }
+
+    #[test]
+    fn an_appended_turn_near_the_limit_is_accepted_because_only_the_suffix_is_new() {
+        let mut c = Composed::new(MAX_CTX);
+        two_turns(&mut c);
+        c.ctx.clear_calls();
+        c.guard_calls.clear();
+        // The committed 70 plus a prompt that repeats them and adds 10: 80 tokens, a budget of 20 fills the context
+        // exactly. Counting the prompt on top of the committed tokens (70 + 80 + 20) would refuse it.
+        let committed = c.cache.committed().to_vec();
+        let p3 = cat(&[&committed, &seq(700, 10)]);
+        let out = run(&mut c, &p3, Some(20), 3).expect("accepted");
+        assert_eq!(out.completion_tokens, 3);
+        assert_eq!(c.guard_calls, vec![(70, 10)], "n_past after the plan and the suffix, not the whole prompt");
+        assert_eq!(c.calls(), vec![CtxCall::Prefill { from: 70, len: 10 }]);
+        assert_eq!(c.budgets.last(), Some(&20));
+        // one token more in the budget is over the real limit, and it is refused with nothing touched
+        let committed = c.cache.committed().to_vec();
+        let p4 = cat(&[&committed, &seq(800, 10)]);
+        assert_eq!(p4.len(), 93);
+        c.ctx.clear_calls();
+        let e = run(&mut c, &p4, Some(8), 1).unwrap_err();
+        assert_eq!(e.code, Some("context_length_exceeded"));
+        assert_eq!(c.guard_calls.last(), Some(&(83, 10)));
+        assert!(c.calls().is_empty(), "a refusal makes no engine call: {:?}", c.calls());
+        run(&mut c, &p4, Some(7), 1).expect("93 + 7 fills the context exactly");
+    }
+
+    #[test]
+    fn an_exact_retry_has_an_empty_suffix_and_never_calls_prefill() {
+        let mut c = Composed::new(MAX_CTX);
+        let (_, p2) = two_turns(&mut c);
+        // p2 was the last prompt; its end (60) holds a checkpoint with logits. The retry restores it and prefills nothing.
+        c.ctx.clear_calls();
+        c.guard_calls.clear();
+        let out = run(&mut c, &p2, Some(40), 2).expect("the retry fits: 60 + 0 + 40 = 100");
+        assert_eq!(out.completion_tokens, 2);
+        assert_eq!(c.guard_calls, vec![(60, 0)], "the check runs even with nothing to feed");
+        let calls = c.calls();
+        assert_eq!(calls, vec![CtxCall::Restore { pos: 60 }, CtxCall::Truncate(60)]);
+        assert!(!calls.iter().any(|c| matches!(c, CtxCall::Prefill { .. })), "Session::prefill asserts on an empty input");
+        assert_eq!(c.cache.stats().rollbacks, 1);
+        // A request equal to the committed list is `Same`: also an empty suffix, also no prefill.
+        c.ctx.clear_calls();
+        c.guard_calls.clear();
+        let committed = c.cache.committed().to_vec();
+        run(&mut c, &committed, Some(10), 1).expect("same");
+        assert_eq!(c.guard_calls, vec![(committed.len(), 0)]);
+        assert!(c.calls().is_empty(), "{:?}", c.calls());
+        // and the retry that would overflow is refused before the restore
+        let p2 = c.cache.committed()[..60].to_vec();
+        c.ctx.clear_calls();
+        let e = run(&mut c, &p2, Some(41), 1).unwrap_err();
+        assert_eq!(e.code, Some("context_length_exceeded"));
+        assert!(c.calls().is_empty(), "{:?}", c.calls());
+    }
+
+    #[test]
+    fn an_overflow_after_a_rollback_is_caught_with_the_checkpoint_position_and_touches_nothing() {
+        let mut c = Composed::new(MAX_CTX);
+        two_turns(&mut c);
+        let before = (c.cache.committed().to_vec(), c.cache.checkpoints(), c.ctx.kv().to_vec());
+        c.ctx.clear_calls();
+        c.guard_calls.clear();
+        // Diverges at 65, inside the last generation: rolls back to the checkpoint at 60 (depth 10) and feeds 20.
+        let committed = c.cache.committed().to_vec();
+        let p3 = cat(&[&committed[..65], &seq(900, 15)]);
+        assert_eq!(p3.len(), 80);
+        let e = run(&mut c, &p3, Some(21), 1).unwrap_err();
+        assert_eq!((e.status, e.code), (400, Some("context_length_exceeded")));
+        assert_eq!(c.guard_calls, vec![(60, 20)], "the position after the rollback and the suffix from there");
+        assert!(c.calls().is_empty(), "no restore, truncate or prefill: {:?}", c.calls());
+        assert_eq!((c.cache.committed().to_vec(), c.cache.checkpoints(), c.ctx.kv().to_vec()), before, "state is as it was");
+        assert_eq!(c.cache.stats().rollbacks, 0);
+        // the same request with a budget that fits goes through the rollback
+        c.guard_calls.clear();
+        run(&mut c, &p3, Some(20), 2).expect("fits");
+        assert_eq!(c.guard_calls, vec![(60, 20)]);
+        assert_eq!(c.calls(), vec![CtxCall::Restore { pos: 60 }, CtxCall::Truncate(60), CtxCall::Prefill { from: 60, len: 20 }]);
+        assert_eq!(c.cache.stats().rollbacks, 1);
+        assert!(c.ctx.coherent());
+    }
+
+    #[test]
+    fn a_cold_start_and_a_full_reprefill_count_the_whole_prompt_as_new() {
+        let mut c = Composed::new(MAX_CTX);
+        run(&mut c, &seq(0, 30), Some(10), 4).unwrap();
+        assert_eq!(c.guard_calls, vec![(0, 30)], "cold: position 0, everything new");
+        let e = run(&mut c, &seq(300, 95), Some(6), 1).unwrap_err();
+        assert_eq!(e.code, Some("context_length_exceeded"));
+        assert_eq!(c.guard_calls.last(), Some(&(0, 95)), "diverges at 0: a full re-prefill, so 0 and 95");
+        run(&mut c, &seq(300, 95), Some(5), 1).expect("fits exactly");
+        assert_eq!(c.cache.stats().full_reprefills, 1);
+    }
+
+    #[test]
+    fn without_a_named_budget_the_engine_lowers_the_default_to_the_room_after_the_suffix() {
+        let mut c = Composed::new(MAX_CTX);
+        let (_, _) = two_turns(&mut c);
+        c.guard_calls.clear();
+        // An append to 85 tokens with no max_tokens: the default is 16384, the room is 15, and that is the budget.
+        let committed = c.cache.committed().to_vec();
+        let p3 = cat(&[&committed, &seq(700, 15)]);
+        assert_eq!(p3.len(), 85);
+        run(&mut c, &p3, None, 2).expect("served, not refused");
+        assert_eq!(c.guard_calls, vec![(70, 15)]);
+        assert_eq!(c.budgets.last(), Some(&15));
+        // A prompt that leaves no room at all is still a refusal, with nothing touched.
+        let committed = c.cache.committed().to_vec();
+        let p4 = cat(&[&committed, &seq(800, 100 - committed.len() as u32)]);
+        assert_eq!(p4.len(), 100);
+        c.ctx.clear_calls();
+        let e = run(&mut c, &p4, None, 1).unwrap_err();
+        assert_eq!(e.code, Some("context_length_exceeded"));
+        assert!(c.calls().is_empty(), "{:?}", c.calls());
     }
 }
