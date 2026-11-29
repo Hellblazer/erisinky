@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `RealEngine` against the real model (bead gj36.2.14). Needs the GGUF and Metal, so every test is ignored:
+//!
+//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_engine -- --ignored
+//!
+//! One engine is about 16 GiB: `pgrep -fl 'inkling '` must show nothing else, and the tests share one engine
+//! through a single test function so only one is ever loaded.
+
+use inkling::engine::Engine;
+use inkling::openai::engine_api::{EngineApi, JobSink, RealEngine, RealOptions, ServerPrompts, SharedTokenizer};
+use inkling::openai::guard::{Prompt, PromptTokens};
+use inkling::openai::parse::{Delta, FinishReason};
+use inkling::openai::request::parse_chat_request;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
+
+#[derive(Default)]
+struct Collect {
+    reasoning: String,
+    content: String,
+}
+
+impl JobSink for Collect {
+    fn cancelled(&self) -> bool {
+        false
+    }
+    fn delta(&mut self, d: Delta) {
+        match d {
+            Delta::Reasoning(s) => self.reasoning += &s,
+            Delta::Content(s) => self.content += &s,
+            Delta::ToolCall(_) => {}
+        }
+    }
+}
+
+struct Stopper(usize, usize);
+
+impl JobSink for Stopper {
+    fn cancelled(&self) -> bool {
+        self.1 >= self.0
+    }
+    fn delta(&mut self, _: Delta) {
+        self.1 += 1;
+    }
+}
+
+fn field(line: &str, key: &str) -> String {
+    line.split(' ').find_map(|kv| kv.strip_prefix(&format!("{key}="))).unwrap_or_else(|| panic!("no {key} in {line}")).to_string()
+}
+
+fn num(line: &str, key: &str) -> usize {
+    field(line, key).parse().unwrap()
+}
+
+#[test]
+#[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf> and Metal"]
+fn the_real_engine_generates_reuses_prefixes_and_matches_a_cold_prefill() {
+    let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
+    let eng = Engine::load_with(&path, 4096, false);
+    let tk: SharedTokenizer = Arc::new(OnceLock::new());
+    let prompts = ServerPrompts { tk: tk.clone(), default_effort: Some(0.2) };
+    let lines = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = lines.clone();
+    let mut e = RealEngine::new(eng, tk, RealOptions { token_log: None, seed: 7 }).unwrap().with_log(move |l| sink.borrow_mut().push(l.to_string()));
+    let max_ctx = 4096;
+
+    let run = |e: &mut RealEngine, messages: &str, extra: &str| -> (Collect, String, FinishReason) {
+        let body = format!(r#"{{"model":"m","messages":{messages},"temperature":0,"max_tokens":48{extra}}}"#);
+        let req = parse_chat_request(body.as_bytes()).unwrap();
+        let ids = prompts.tokens(&req).unwrap();
+        let prompt = Prompt::for_request(&req, ids, 16384, max_ctx).unwrap();
+        let mut c = Collect::default();
+        let sum = e.generate(&req, &prompt, &mut c).unwrap();
+        assert!(sum.completion_tokens >= 1 && sum.completion_tokens <= 48, "{sum:?}");
+        let line = lines.borrow().last().cloned().unwrap();
+        eprintln!("{line}\n  -> reasoning {:?} content {:?}", c.reasoning.chars().take(60).collect::<String>(), c.content.chars().take(60).collect::<String>());
+        (c, line, sum.finish)
+    };
+
+    let system = r#"{"role":"system","content":"You are a terse assistant. Answer in one short sentence."}"#;
+    let p1 = format!(r#"[{system},{{"role":"user","content":"Name a primary colour."}}]"#);
+
+    // 1. cold start: everything is prefilled
+    let (a1, l1, _) = run(&mut e, &p1, "");
+    assert_eq!(num(&l1, "prefilled_tokens"), num(&l1, "prompt_tokens"), "{l1}");
+    assert_eq!(field(&l1, "rollback"), "none");
+    assert!(!a1.content.is_empty() || !a1.reasoning.is_empty(), "no output: {l1}");
+
+    // 2. the same request again: a restore of the checkpoint at the prompt's end, nothing prefilled, same greedy reply
+    let (a2, l2, _) = run(&mut e, &p1, "");
+    assert_eq!(num(&l2, "prefilled_tokens"), 0, "{l2}");
+    assert_ne!(field(&l2, "rollback"), "none", "{l2}");
+    assert_eq!((&a2.reasoning, &a2.content), (&a1.reasoning, &a1.content), "an exact retry must reproduce the greedy reply");
+
+    // 3. a longer conversation that shares p1 as its prefix: only the new part is prefilled
+    let p2 = format!(
+        r#"[{system},{{"role":"user","content":"Name a primary colour."}},{{"role":"assistant","content":"Red."}},{{"role":"user","content":"And another one?"}}]"#
+    );
+    let (b1, l3, _) = run(&mut e, &p2, "");
+    assert!(num(&l3, "prefilled_tokens") < num(&l3, "prompt_tokens"), "{l3}");
+    assert_eq!(field(&l3, "full_reprefill"), "no", "{l3}");
+
+    // 4. the same request after forgetting the context: a full prefill, and the same greedy reply as the reused one
+    e.forget();
+    let (b2, l4, _) = run(&mut e, &p2, "");
+    assert_eq!(num(&l4, "prefilled_tokens"), num(&l4, "prompt_tokens"), "{l4}");
+    assert_eq!((&b2.reasoning, &b2.content), (&b1.reasoning, &b1.content), "a rollback must give the reply a cold prefill gives");
+
+    // 5. sampled mode with a seed runs and is reproducible
+    let (s1, _, _) = run(&mut e, &p1, r#","temperature":1.0,"seed":11"#);
+    let (s2, _, _) = run(&mut e, &p1, r#","temperature":1.0,"seed":11"#);
+    assert_eq!((&s1.reasoning, &s1.content), (&s2.reasoning, &s2.content), "same seed, same reply");
+
+    // 6. a client that leaves stops generation within a token and the context stays usable
+    let body = format!(r#"{{"model":"m","messages":{p1},"temperature":0,"max_tokens":200}}"#);
+    let req = parse_chat_request(body.as_bytes()).unwrap();
+    let prompt = Prompt::for_request(&req, prompts.tokens(&req).unwrap(), 16384, max_ctx).unwrap();
+    let mut gone = Stopper(2, 0);
+    let sum = e.generate(&req, &prompt, &mut gone).unwrap();
+    assert!(sum.completion_tokens < 50, "cancel was not honoured: {sum:?}");
+    let (a3, _, _) = run(&mut e, &p1, "");
+    assert_eq!((&a3.reasoning, &a3.content), (&a1.reasoning, &a1.content), "after a cancel the next greedy reply is unchanged");
+}

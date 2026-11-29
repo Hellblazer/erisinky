@@ -29,19 +29,56 @@ pub type RenderInput = (Vec<Message>, Vec<ToolSpec>, Option<Effort>);
 /// Map a parsed request onto the renderer's input. Fails with a 400 only on a malformed tool declaration;
 /// everything else the request parser already checked.
 pub fn render_input(req: &ChatRequest) -> Result<RenderInput, ApiError> {
+    render_input_with(req, None)
+}
+
+/// `render_input` with a server-default effort (the `--effort` flag of `serve-openai`). The request's own effort
+/// (`reasoning_effort`, else `reasoning.effort`, already folded into `ChatRequest::reasoning_effort`) always wins;
+/// the default applies only when the request carries none, as `Effort::Value`. With `None` the renderer's own
+/// default (`render::DEFAULT_EFFORT`) applies, as before.
+pub fn render_input_with(req: &ChatRequest, default_effort: Option<f64>) -> Result<RenderInput, ApiError> {
     let messages = req.messages.iter().map(message).collect();
     let tools = match &req.tools {
         None => Vec::new(),
         Some(ts) => ts.iter().enumerate().map(|(i, t)| tool(t, i)).collect::<Result<Vec<_>, _>>()?,
     };
-    let effort = req.reasoning_effort.clone().map(Effort::Named);
+    let effort = effective_effort(req.reasoning_effort.as_deref(), default_effort);
     Ok((messages, tools, effort))
+}
+
+/// The precedence rule: the request's effort when it has one, else the server default, else none (the renderer's
+/// default). The one place the rule lives, so the flag can never override a client.
+pub fn effective_effort(request: Option<&str>, default_effort: Option<f64>) -> Option<Effort> {
+    match request {
+        Some(name) => Some(Effort::Named(name.to_string())),
+        None => default_effort.map(Effort::Value),
+    }
+}
+
+/// The value of the `--effort` flag: a named level (`render::effort_value`) or a number in `[0, 0.99]`. Strict,
+/// unlike the `run` command's lenient `effort_str`: a server that starts with a typo in its default is a mistake to
+/// report at launch, not to render into every prompt.
+pub fn parse_effort_flag(s: &str) -> Result<f64, String> {
+    let t = render::py_strip(s);
+    let v = match render::effort_value(t) {
+        Some(v) => v,
+        None => t.parse::<f64>().map_err(|_| format!("--effort {s:?}: not a level (none|minimal|low|medium|high|xhigh|max) or a number in [0, 0.99]"))?,
+    };
+    if v.is_nan() || !(0.0..=0.99).contains(&v) {
+        return Err(format!("--effort {s:?}: the number must be in [0, 0.99]"));
+    }
+    Ok(v)
 }
 
 /// The prompt of a request as segments: text T emits (control literals are control tokens) and text from the
 /// messages (never parsed for control literals). A refusal from T is a 400.
 pub fn render_prompt_segments(req: &ChatRequest) -> Result<Vec<Segment>, ApiError> {
-    let (messages, tools, effort) = render_input(req)?;
+    render_prompt_segments_with(req, None)
+}
+
+/// `render_prompt_segments` with a server-default effort (`render_input_with`).
+pub fn render_prompt_segments_with(req: &ChatRequest, default_effort: Option<f64>) -> Result<Vec<Segment>, ApiError> {
+    let (messages, tools, effort) = render_input_with(req, default_effort)?;
     render::render_segments(&messages, &tools, effort.as_ref()).map_err(|e| ApiError::invalid_request(e.0))
 }
 
@@ -53,7 +90,12 @@ pub fn render_prompt(req: &ChatRequest) -> Result<String, ApiError> {
 /// The token ids the server feeds the engine for a request: template segments with control tokens parsed,
 /// message bodies as plain text (`render::tokenize_segments`).
 pub fn prompt_tokens(tk: &Tokenizer, req: &ChatRequest) -> Result<Vec<u32>, ApiError> {
-    render_prompt_segments(req).map(|s| render::tokenize_segments(tk, &s))
+    prompt_tokens_with(tk, req, None)
+}
+
+/// `prompt_tokens` with a server-default effort (`render_input_with`).
+pub fn prompt_tokens_with(tk: &Tokenizer, req: &ChatRequest, default_effort: Option<f64>) -> Result<Vec<u32>, ApiError> {
+    render_prompt_segments_with(req, default_effort).map(|s| render::tokenize_segments(tk, &s))
 }
 
 fn role(r: request::Role) -> Role {
@@ -250,5 +292,43 @@ mod tests {
         // numeric effort: render::Effort::Value is valid for T, the request layer says 400
         let body = r#"{"model": "m", "messages": [{"role": "user", "content": "x"}], "reasoning_effort": 0.5}"#;
         assert_eq!(parse_chat_request(body.as_bytes()).unwrap_err().status, 400);
+    }
+
+    // ---- the server-default effort (serve-openai --effort, gj36.2.14)
+
+    #[test]
+    fn the_request_effort_wins_over_the_server_default() {
+        let with = |extra: &str| render_input_with(&req(extra), Some(0.5)).unwrap().2;
+        // none in the request: the flag applies, as a number
+        assert_eq!(with(""), Some(Effort::Value(0.5)));
+        // top-level and nested request fields both beat the flag, and the top-level one beats the nested one
+        assert_eq!(with(r#", "reasoning_effort": "low""#), Some(Effort::Named("low".into())));
+        assert_eq!(with(r#", "reasoning": {"effort": "max"}"#), Some(Effort::Named("max".into())));
+        assert_eq!(with(r#", "reasoning": {"effort": "max"}, "reasoning_effort": "none""#), Some(Effort::Named("none".into())));
+        // no default: the renderer's own (None), unchanged from render_input
+        assert_eq!(render_input_with(&req(""), None).unwrap().2, None);
+    }
+
+    #[test]
+    fn the_default_reaches_the_rendered_prompt_and_the_request_field_overrides_it() {
+        let text = |extra: &str| render_prompt_segments_with(&req(extra), Some(0.5)).map(|s| render::segments_text(&s)).unwrap();
+        assert!(text("").contains("Thinking effort level: 0.5<|end_message|>"));
+        assert!(text(r#", "reasoning_effort": "low""#).contains("Thinking effort level: 0.2<|end_message|>"));
+        assert!(!text(r#", "reasoning_effort": "low""#).contains("0.5"));
+        // the unparameterised entry points are the no-default case
+        assert!(render_prompt(&req("")).unwrap().contains("Thinking effort level: 0.9<|end_message|>"));
+    }
+
+    #[test]
+    fn the_effort_flag_takes_a_level_or_a_number_and_refuses_the_rest() {
+        assert_eq!(parse_effort_flag("0.9"), Ok(0.9));
+        assert_eq!(parse_effort_flag("high"), Ok(0.9));
+        assert_eq!(parse_effort_flag(" low "), Ok(0.2));
+        assert_eq!(parse_effort_flag("max"), Ok(0.99));
+        assert_eq!(parse_effort_flag("0"), Ok(0.0));
+        assert_eq!(parse_effort_flag("0.35"), Ok(0.35));
+        for bad in ["1.0", "-0.1", "nan", "inf", "extreme", ""] {
+            assert!(parse_effort_flag(bad).is_err(), "{bad:?} must be refused");
+        }
     }
 }

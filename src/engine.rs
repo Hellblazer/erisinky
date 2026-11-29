@@ -1117,6 +1117,17 @@ impl Engine {
             std::ptr::copy_nonoverlapping(s.1.as_ptr(), self.kv_swa.borrow().contents().as_ptr() as *mut u8, s.1.len());
         }
     }
+    /// Live sizes in bytes of the two buffers `snapshot` copies (conv state, sliding-window ring). The ring is
+    /// reallocated when the K/V cache grows or shrinks, so a snapshot fits only while these still equal its lengths.
+    pub fn state_lens(&self) -> (usize, usize) {
+        (self.cs.length(), self.kv_swa.borrow().length())
+    }
+    /// Overwrite the last logits (`n_vocab` floats), which `logits()` reads and the sampler draws from. Used to put the
+    /// logits of a restored snapshot back; nothing may be in flight on the GPU.
+    pub fn set_logits(&self, l: &[f32]) {
+        assert_eq!(l.len(), self.n_vocab, "logits length");
+        unsafe { std::ptr::copy_nonoverlapping(l.as_ptr(), (self.act.borrow().contents().as_ptr() as *mut f32).add(self.ar.logits as usize), l.len()); }
+    }
     /// Score every far key (older than one window at context `n`) of the full-attention slots by the attention it received
     /// from a sample of the prompt's own queries, keep the best `keep` share per (slot, group) and optionally one summary
     /// key (mean of the evicted keys and values, score bias ln(count)). Returns (far keys, kept per group).

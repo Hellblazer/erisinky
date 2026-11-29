@@ -638,3 +638,706 @@ impl EngineContext for FakeContext {
         }
     }
 }
+
+// ======================================================================================================================
+// gj36.2.14: the real engine. `EngineCtx` puts `Engine` and `Session` behind `EngineContext` (what prefix reuse
+// drives); `RealEngine` owns an `EngineCtx` and a `PrefixCache` and implements `EngineApi` on top of them. Dense FP16
+// K/V only: no kv8, no kv-disk, no sparse pool (the caller loads the engine with `Engine::load_with(path, ctx, false)`).
+// ======================================================================================================================
+
+use super::guard::PromptTokens;
+use super::parse::{OutputParser, Specials};
+use super::prefix::{PrefixCache, PrefixReport, PrepareError};
+use crate::engine::{Engine, EXT};
+use crate::sampler::Sampler;
+use crate::session::Session;
+use crate::tokenizer::Tokenizer;
+use std::sync::OnceLock;
+
+/// The tokenizer, shared between the connection threads (which render and tokenize prompts) and the engine thread.
+/// It is filled by the engine factory once the model is loaded, before `StaticState::set_loaded(true)`; the chat
+/// route refuses requests until then, so a connection thread never sees it empty on a real request.
+pub type SharedTokenizer = Arc<OnceLock<Tokenizer>>;
+
+/// `PromptTokens` for the real server: `convert::prompt_tokens_with` over the shared tokenizer, with the
+/// `--effort` flag as the default effort of a request that names none.
+pub struct ServerPrompts {
+    pub tk: SharedTokenizer,
+    pub default_effort: Option<f64>,
+}
+
+impl PromptTokens for ServerPrompts {
+    fn tokens(&self, req: &ChatRequest) -> Result<Vec<u32>, ApiError> {
+        match self.tk.get() {
+            Some(tk) => super::convert::prompt_tokens_with(tk, req, self.default_effort),
+            None => Err(server_error(503, "model is not loaded yet")),
+        }
+    }
+}
+
+fn server_error(status: u16, message: impl Into<String>) -> ApiError {
+    ApiError { status, error_type: "server_error", code: None, message: message.into() }
+}
+
+pub const DEFAULT_TEMPERATURE: f32 = 1.0;
+pub const DEFAULT_TOP_P: f32 = 0.95;
+pub const DEFAULT_TOP_K: usize = 64;
+
+/// How one request samples: its own fields over the defaults 1.0, 0.95 and 64. `temp <= 0` is greedy.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sampling {
+    pub temp: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub seed: u64,
+}
+
+impl Sampling {
+    /// `base_seed` and `id` give a request without a `seed` its own non-zero one, so two such requests differ
+    /// and a run is still reproducible from the base seed.
+    pub fn for_request(req: &ChatRequest, base_seed: u64, id: u64) -> Sampling {
+        Sampling {
+            temp: req.temperature.map_or(DEFAULT_TEMPERATURE, |t| t as f32),
+            top_p: req.top_p.map_or(DEFAULT_TOP_P, |p| p as f32),
+            top_k: req.top_k.map_or(DEFAULT_TOP_K, |k| usize::try_from(k).unwrap_or(usize::MAX)),
+            seed: request_seed(req.seed, base_seed, id),
+        }
+    }
+
+    pub fn greedy(&self) -> bool {
+        self.temp <= 0.0
+    }
+}
+
+/// The request's `seed`, else one derived from the server's base seed and the request number (splitmix64). Never 0.
+pub fn request_seed(seed: Option<i64>, base: u64, id: u64) -> u64 {
+    let s = match seed {
+        Some(s) => s as u64,
+        None => {
+            let mut z = base.wrapping_add(id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+    };
+    if s == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        s
+    }
+}
+
+/// Index of the largest value; the lowest index on a tie.
+pub fn argmax(v: &[f32]) -> u32 {
+    let mut best = 0usize;
+    for (i, &x) in v.iter().enumerate() {
+        if x > v[best] {
+            best = i;
+        }
+    }
+    best as u32
+}
+
+/// Can a snapshot of `snap` (conv state, ring) byte lengths, with `logits` stored floats, be written back into an
+/// engine whose live buffers are `live` and whose vocabulary is `n_vocab`? `Engine::restore` copies the snapshot's
+/// length without looking at the target, and the ring is reallocated when the K/V cache grows, so a stale snapshot
+/// would write past the new buffer. Both lengths are compared, and a mismatch writes nothing.
+pub fn check_restore(snap: (usize, usize), live: (usize, usize), logits: Option<usize>, n_vocab: usize) -> Result<(), CtxError> {
+    if snap.0 != live.0 {
+        return Err(CtxError::new(format!("snapshot conv state is {} bytes, the engine's is {}", snap.0, live.0)));
+    }
+    if snap.1 != live.1 {
+        return Err(CtxError::new(format!("snapshot window ring is {} bytes, the engine's is {}", snap.1, live.1)));
+    }
+    match logits {
+        Some(n) if n != n_vocab => Err(CtxError::new(format!("snapshot logits are {n} floats, the vocabulary is {n_vocab}"))),
+        _ => Ok(()),
+    }
+}
+
+/// One line of the `--token-log` file: the ids, space-separated.
+pub fn token_line(ids: &[u32]) -> String {
+    ids.iter().map(u32::to_string).collect::<Vec<_>>().join(" ")
+}
+
+/// Append one request's generated ids to `path` as a line. The file is opened in append mode, so lines of earlier
+/// runs stay.
+pub fn append_token_log(path: &str, ids: &[u32]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(f, "{}", token_line(ids))
+}
+
+/// What one finished request reports about its generation, for `request_line`.
+#[derive(Debug, Clone, Copy)]
+pub struct DecodeReport {
+    pub prompt_secs: f64,
+    pub decode_tokens: usize,
+    pub decode_secs: f64,
+    pub peak_ctx: usize,
+    pub finish: FinishReason,
+}
+
+/// The one `key=value` line P3 parses: `req=<id>`, then `PrefixReport::fields()` (prompt_tokens, prefilled_tokens,
+/// rollback, full_reprefill), then the generation fields.
+pub fn request_line(id: &str, prefix: &PrefixReport, d: &DecodeReport) -> String {
+    let tok_s = if d.decode_secs > 0.0 { d.decode_tokens as f64 / d.decode_secs } else { 0.0 };
+    format!(
+        "req={id} {} prompt_s={:.3} decode_tokens={} decode_tok_s={:.2} peak_ctx={} finish_reason={}",
+        prefix.fields(),
+        d.prompt_secs,
+        d.decode_tokens,
+        tok_s,
+        d.peak_ctx,
+        d.finish.as_str()
+    )
+}
+
+/// The line for a request that ended in an error before it produced a reply.
+pub fn error_line(id: &str, prompt_tokens: usize, e: &ApiError) -> String {
+    format!("req={id} prompt_tokens={prompt_tokens} finish_reason=error error_status={}", e.status)
+}
+
+/// Sits between `Session::generate`'s `on_token` and the sink: records the ids, feeds the output parser, checks for a
+/// cancel before each token, and works out how the generation ended. `Session::generate` stops on the end-of-sampling
+/// token before it calls `on_token` for it, so the stop token is added in `finish` from the count `generate` returns.
+pub struct TurnTap<'a> {
+    parser: OutputParser,
+    sink: &'a mut dyn JobSink,
+    decode: &'a dyn Fn(u32) -> Vec<u8>,
+    eos: u32,
+    tokens: Vec<u32>,
+    calls: usize,
+}
+
+impl<'a> TurnTap<'a> {
+    pub fn new(sp: Specials, sink: &'a mut dyn JobSink, decode: &'a dyn Fn(u32) -> Vec<u8>) -> Self {
+        TurnTap { parser: OutputParser::new(sp), sink, decode, eos: sp.eos, tokens: Vec::new(), calls: 0 }
+    }
+
+    /// The `on_token` closure body. The token is recorded first, whatever the answer, because the engine has already
+    /// sampled it and, in greedy mode, goes on to feed it: the context holds it, so the record must too. Returns
+    /// false when the client is gone, which stops `generate` at once.
+    pub fn on_token(&mut self, t: u32) -> bool {
+        self.calls += 1;
+        self.tokens.push(t);
+        if self.sink.cancelled() {
+            return false;
+        }
+        let bytes = (self.decode)(t);
+        for d in self.parser.push(t, &bytes) {
+            self.sink.delta(d);
+        }
+        true
+    }
+
+    /// `generated` is what `Session::generate` returned: how many tokens it sampled. More than `on_token` saw means it
+    /// stopped on the end-of-sampling token. Returns every sampled token in order and why the turn ended: `Stop` or
+    /// `ToolCalls` after the end token, `Length` for the budget, the context room or a cancel.
+    pub fn finish(mut self, generated: usize) -> (Vec<u32>, FinishReason) {
+        if generated > self.calls {
+            self.tokens.push(self.eos);
+            for d in self.parser.push(self.eos, &[]) {
+                self.sink.delta(d);
+            }
+        }
+        let (rest, reason) = self.parser.finish();
+        for d in rest {
+            self.sink.delta(d);
+        }
+        (self.tokens, reason)
+    }
+}
+
+/// A checkpoint of the engine: the conv state and window ring (`Engine::snapshot`) with the logits at its position.
+pub struct RealSnapshot {
+    pos: usize,
+    state: (Vec<u8>, Vec<u8>),
+    logits: Option<Vec<f32>>,
+}
+
+impl SnapshotInfo for RealSnapshot {
+    fn pos(&self) -> usize {
+        self.pos
+    }
+    fn has_logits(&self) -> bool {
+        self.logits.is_some()
+    }
+}
+
+/// `Engine` + `Session` behind `EngineContext`.
+///
+/// `n_past` is the number of tokens whose K/V the engine holds. `logits_at` is the position the engine's live logits
+/// belong to (`None` when they belong to no position the context can name, as after `reset` or a `truncate` without a
+/// matching snapshot): `first_token` answers only when it equals `n_past`. A `Session` is built per call with
+/// `Session::resume`, so its private pending token never outlives a job; after a generation the position is the
+/// session's `n_past`.
+pub struct EngineCtx {
+    eng: Engine,
+    tk: SharedTokenizer,
+    n_past: usize,
+    logits_at: Option<usize>,
+}
+
+impl EngineCtx {
+    pub fn new(eng: Engine, tk: SharedTokenizer) -> Self {
+        EngineCtx { eng, tk, n_past: 0, logits_at: None }
+    }
+
+    fn tokenizer(&self) -> &Tokenizer {
+        self.tk.get().expect("the tokenizer is set before the first job")
+    }
+
+    pub fn n_past(&self) -> usize {
+        self.n_past
+    }
+}
+
+impl EngineContext for EngineCtx {
+    type Snapshot = RealSnapshot;
+
+    fn reset(&mut self) {
+        self.eng.reset();
+        self.n_past = 0;
+        self.logits_at = None;
+    }
+
+    fn prefill(&mut self, toks: &[u32], from: usize) -> Result<(), CtxError> {
+        if toks.is_empty() {
+            return Err(CtxError::new("prefill of no tokens"));
+        }
+        if from != self.n_past {
+            return Err(CtxError::new(format!("prefill from {from} but the context is at {}", self.n_past)));
+        }
+        // `Session::prefill` asserts this (and the build aborts on a panic); say no instead.
+        if from + toks.len() >= self.eng.max_ctx {
+            return Err(CtxError::new(format!("{} tokens from {from} do not fit a context of {}", toks.len(), self.eng.max_ctx)));
+        }
+        self.logits_at = None;
+        let mut sess = Session::resume(&self.eng, self.tokenizer(), from);
+        sess.prefill(toks);
+        self.n_past = sess.n_past;
+        self.logits_at = Some(self.n_past);
+        Ok(())
+    }
+
+    fn snapshot(&mut self) -> Result<RealSnapshot, CtxError> {
+        let logits = (self.logits_at == Some(self.n_past)).then(|| self.eng.logits().to_vec());
+        Ok(RealSnapshot { pos: self.n_past, state: self.eng.snapshot(), logits })
+    }
+
+    fn restore(&mut self, s: &RealSnapshot) -> Result<(), CtxError> {
+        check_restore((s.state.0.len(), s.state.1.len()), self.eng.state_lens(), s.logits.as_ref().map(Vec::len), self.eng.n_vocab)?;
+        self.eng.restore(&s.state);
+        if let Some(l) = &s.logits {
+            self.eng.set_logits(l);
+            self.logits_at = Some(s.pos);
+        } else {
+            self.logits_at = None;
+        }
+        Ok(())
+    }
+
+    fn truncate(&mut self, n_past: usize) {
+        self.n_past = n_past;
+    }
+
+    fn first_token(&self) -> Result<u32, CtxError> {
+        if self.logits_at == Some(self.n_past) {
+            Ok(argmax(self.eng.logits()))
+        } else {
+            Err(CtxError::new("the logits are not those of the context's position"))
+        }
+    }
+}
+
+/// Options of `RealEngine` that are not the model.
+pub struct RealOptions {
+    /// Append each request's generated ids here, one line per request.
+    pub token_log: Option<String>,
+    /// Seed material for requests that send no `seed`.
+    pub seed: u64,
+}
+
+/// The `EngineApi` of `serve-openai`: prefix reuse over an `EngineCtx`, then `Session::generate` into the sink.
+pub struct RealEngine {
+    ctx: EngineCtx,
+    specials: Specials,
+    cache: PrefixCache<RealSnapshot>,
+    opts: RealOptions,
+    next_id: u64,
+    log: Box<dyn FnMut(&str)>,
+}
+
+impl RealEngine {
+    /// Build the tokenizer from the engine's GGUF, publish it in `tk` (the connection threads tokenize through it),
+    /// size the window ring to its final size so a snapshot's buffers keep their length for the life of the process, and
+    /// log request lines to stderr as `[inkling] <line>`.
+    pub fn new(eng: Engine, tk: SharedTokenizer, opts: RealOptions) -> Result<RealEngine, String> {
+        let tokenizer = Tokenizer::load(&eng.g);
+        let specials = Specials::from_tokenizer(&tokenizer)?;
+        if tk.set(tokenizer).is_err() {
+            return Err("the shared tokenizer was already set".into());
+        }
+        // The ring and the K/V grow with the context (`Engine::reserve`), and a snapshot taken at 100 tokens is a
+        // different size from one taken at 2000. Growing the ring to the window now makes every snapshot the same size.
+        eng.reserve(EXT.min(eng.max_ctx), false);
+        Ok(RealEngine {
+            ctx: EngineCtx::new(eng, tk),
+            specials,
+            // The cache's own per-request line is silenced: this engine writes one line per request, with the
+            // generation fields the cache does not know (`request_line`).
+            cache: PrefixCache::new(|_| {}),
+            opts,
+            next_id: 0,
+            log: Box::new(|l| eprintln!("[inkling] {l}")),
+        })
+    }
+
+    /// Where the request lines go (the default is stderr).
+    pub fn with_log(mut self, log: impl FnMut(&str) + 'static) -> Self {
+        self.log = Box::new(log);
+        self
+    }
+
+    pub fn ctx(&self) -> &EngineCtx {
+        &self.ctx
+    }
+
+    pub fn cache(&self) -> &PrefixCache<RealSnapshot> {
+        &self.cache
+    }
+
+    /// Forget what the context holds: the next request is a cold start. For tests that compare a reused prefix with a
+    /// fresh prefill on the same engine.
+    pub fn forget(&mut self) {
+        self.cache.invalidate();
+    }
+
+    fn fail(&mut self, id: &str, prompt_tokens: usize, e: ApiError) -> ApiError {
+        (self.log)(&error_line(id, prompt_tokens, &e));
+        e
+    }
+}
+
+impl EngineApi for RealEngine {
+    fn generate(&mut self, req: &ChatRequest, prompt: &Prompt, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
+        self.next_id += 1;
+        let id = self.next_id.to_string();
+        let max_ctx = self.ctx.eng.max_ctx;
+        let started = Instant::now();
+
+        // Prefix reuse. `fit` runs once the plan is chosen and before the engine is touched, with the position and
+        // suffix the plan leaves; its last answer is the budget to generate under.
+        let mut budget = 0usize;
+        let prepared = self.cache.prepare_guarded(&mut self.ctx, &id, &prompt.ids, &mut |n_past, new| {
+            budget = prompt.fit(n_past, new, max_ctx)?;
+            Ok(())
+        });
+        let prefix = match prepared {
+            Ok(r) => r,
+            Err(PrepareError::Guard(e)) => return Err(self.fail(&id, prompt.ids.len(), e)),
+            Err(PrepareError::Ctx(e)) => {
+                let e = server_error(500, format!("engine: {e}"));
+                return Err(self.fail(&id, prompt.ids.len(), e));
+            }
+        };
+        let prompt_secs = started.elapsed().as_secs_f64();
+        let n_prompt = prompt.ids.len();
+
+        // A client that left during prefill gets nothing generated; the context is the prompt, and that is a valid
+        // thing to keep.
+        if sink.cancelled() {
+            let _ = self.cache.finish(&[], self.ctx.n_past);
+            let d = DecodeReport { prompt_secs, decode_tokens: 0, decode_secs: 0.0, peak_ctx: self.ctx.n_past, finish: FinishReason::Length };
+            (self.log)(&request_line(&id, &prefix, &d));
+            return Ok(GenSummary { finish: FinishReason::Length, prompt_tokens: n_prompt, completion_tokens: 0 });
+        }
+
+        let first = match self.ctx.first_token() {
+            Ok(t) => t,
+            Err(e) => {
+                self.cache.invalidate();
+                let e = server_error(500, format!("engine: {e}"));
+                return Err(self.fail(&id, n_prompt, e));
+            }
+        };
+
+        let sp = Sampling::for_request(req, self.opts.seed, self.next_id);
+        let eng = &self.ctx.eng;
+        let tk = self.ctx.tokenizer();
+        let mut sampler = Sampler::new(sp.temp, sp.top_k, sp.top_p, eng.softcap, sp.seed);
+        let mut sess = Session::resume(eng, tk, self.ctx.n_past);
+        let decode = |t: u32| tk.decode_bytes(t);
+        let mut tap = TurnTap::new(self.specials, sink, &decode);
+        // `first` is the greedy token; sampled mode draws its own first token from the live logits inside `generate`.
+        // `max_tokens` counts thinking tokens, and `generate` always emits one token, so the floor is 1.
+        let n = sess.generate(first, budget.max(1), &mut sampler, |t| tap.on_token(t));
+        let (n_past, decode_secs) = (sess.n_past, sess.stats.gen_time.as_secs_f64());
+        let (tokens, finish) = tap.finish(n);
+        self.ctx.n_past = n_past;
+        self.ctx.logits_at = Some(n_past);
+        // Cannot fail for a count `generate` produced; if it does the cache invalidates itself and the next request
+        // starts cold.
+        let _ = self.cache.finish(&tokens, n_past);
+
+        if let Some(path) = &self.opts.token_log {
+            if let Err(e) = append_token_log(path, &tokens) {
+                eprintln!("[inkling] WARN token log {path}: {e}");
+            }
+        }
+        let d = DecodeReport { prompt_secs, decode_tokens: n, decode_secs, peak_ctx: n_past, finish };
+        (self.log)(&request_line(&id, &prefix, &d));
+        Ok(GenSummary { finish, prompt_tokens: n_prompt, completion_tokens: n })
+    }
+}
+
+#[cfg(test)]
+mod real_tests {
+    use super::*;
+    use crate::openai::parse::{Delta, FinishReason};
+    use crate::openai::prefix::PrefixReport;
+    use crate::openai::request::parse_chat_request;
+
+    const S: Specials = Specials::INKLING;
+
+    fn req(extra: &str) -> ChatRequest {
+        let body = format!(r#"{{"model": "m", "messages": [{{"role": "user", "content": "hi"}}]{extra}}}"#);
+        parse_chat_request(body.as_bytes()).unwrap_or_else(|e| panic!("{e}\n{body}"))
+    }
+
+    // ---- sampling: the request's fields over 1.0, 0.95, 64; temperature 0 is greedy
+
+    #[test]
+    fn sampling_defaults_are_one_point_nought_point_nine_five_and_sixty_four() {
+        let s = Sampling::for_request(&req(""), 1, 1);
+        assert_eq!((s.temp, s.top_p, s.top_k), (1.0, 0.95, 64));
+        assert!(!s.greedy());
+    }
+
+    #[test]
+    fn sampling_takes_the_request_fields_and_temperature_zero_is_greedy() {
+        let s = Sampling::for_request(&req(r#", "temperature": 0.3, "top_p": 0.5, "top_k": 7, "seed": 42"#), 1, 1);
+        assert_eq!((s.temp, s.top_p, s.top_k, s.seed), (0.3, 0.5, 7, 42));
+        let g = Sampling::for_request(&req(r#", "temperature": 0"#), 1, 1);
+        assert!(g.greedy());
+        // the other defaults still apply next to a temperature of 0
+        assert_eq!((g.top_p, g.top_k), (0.95, 64));
+    }
+
+    #[test]
+    fn a_request_without_a_seed_gets_a_nonzero_one_that_differs_per_request_and_repeats_per_run() {
+        let a = request_seed(None, 99, 1);
+        let b = request_seed(None, 99, 2);
+        assert!(a != 0 && b != 0 && a != b);
+        assert_eq!(a, request_seed(None, 99, 1));
+        assert_ne!(a, request_seed(None, 100, 1));
+        // the request's own seed is used as sent, but never 0
+        assert_eq!(request_seed(Some(7), 99, 1), 7);
+        assert_ne!(request_seed(Some(0), 99, 1), 0);
+        assert_eq!(request_seed(Some(-1), 99, 1), u64::MAX);
+    }
+
+    // ---- the restore length check
+
+    #[test]
+    fn a_snapshot_that_fits_passes() {
+        assert_eq!(check_restore((100, 200), (100, 200), None, 8), Ok(()));
+        assert_eq!(check_restore((100, 200), (100, 200), Some(8), 8), Ok(()));
+    }
+
+    #[test]
+    fn a_ring_that_was_reallocated_since_the_snapshot_is_refused() {
+        // kv_swa grew: the snapshot is the smaller one. Engine::restore would copy 200 bytes into a 400-byte
+        // buffer in a different layout.
+        let e = check_restore((100, 200), (100, 400), None, 8).unwrap_err();
+        assert!(e.0.contains("window ring"), "{e}");
+        // and the other way: a snapshot larger than the live buffer would write past its end
+        let e = check_restore((100, 400), (100, 200), None, 8).unwrap_err();
+        assert!(e.0.contains("window ring"), "{e}");
+    }
+
+    #[test]
+    fn a_conv_state_of_the_wrong_length_is_refused_before_the_ring_is_looked_at() {
+        let e = check_restore((99, 200), (100, 200), None, 8).unwrap_err();
+        assert!(e.0.contains("conv state"), "{e}");
+        // both wrong: the first one is reported
+        assert!(check_restore((99, 1), (100, 200), None, 8).unwrap_err().0.contains("conv state"));
+    }
+
+    #[test]
+    fn stored_logits_of_the_wrong_length_are_refused() {
+        let e = check_restore((100, 200), (100, 200), Some(7), 8).unwrap_err();
+        assert!(e.0.contains("logits"), "{e}");
+    }
+
+    // ---- the request log line
+
+    fn prefix(prompt: usize, prefilled: usize, rollback: Option<usize>, full: bool) -> PrefixReport {
+        PrefixReport { prompt_tokens: prompt, prefilled_tokens: prefilled, rollback, full_reprefill: full, logits: crate::openai::prefix::LogitsSource::Live }
+    }
+
+    #[test]
+    fn the_request_line_is_the_prefix_fields_then_the_generation_fields_in_a_fixed_order() {
+        let d = DecodeReport { prompt_secs: 1.5, decode_tokens: 120, decode_secs: 3.0, peak_ctx: 4321, finish: FinishReason::ToolCalls };
+        let l = request_line("7", &prefix(900, 40, Some(12), false), &d);
+        assert_eq!(
+            l,
+            "req=7 prompt_tokens=900 prefilled_tokens=40 rollback=12 full_reprefill=no prompt_s=1.500 decode_tokens=120 decode_tok_s=40.00 \
+             peak_ctx=4321 finish_reason=tool_calls"
+        );
+        // no rollback, a full re-prefill, and the other two finish reasons
+        let d = DecodeReport { prompt_secs: 0.0, decode_tokens: 0, decode_secs: 0.0, peak_ctx: 10, finish: FinishReason::Length };
+        let l = request_line("8", &prefix(10, 10, None, true), &d);
+        assert_eq!(
+            l,
+            "req=8 prompt_tokens=10 prefilled_tokens=10 rollback=none full_reprefill=yes prompt_s=0.000 decode_tokens=0 decode_tok_s=0.00 \
+             peak_ctx=10 finish_reason=length"
+        );
+        assert!(request_line("9", &prefix(1, 1, None, false), &DecodeReport { finish: FinishReason::Stop, ..d }).ends_with("finish_reason=stop"));
+    }
+
+    #[test]
+    fn an_error_line_names_the_status() {
+        let e = ApiError::context_length_exceeded("too long");
+        assert_eq!(error_line("3", 500, &e), "req=3 prompt_tokens=500 finish_reason=error error_status=400");
+    }
+
+    // ---- the token log
+
+    #[test]
+    fn a_token_log_line_is_the_ids_separated_by_spaces_and_files_are_appended_to() {
+        assert_eq!(token_line(&[1, 22, 333]), "1 22 333");
+        assert_eq!(token_line(&[]), "");
+        let dir = std::env::temp_dir().join(format!("inkling-tokenlog-{}", std::process::id()));
+        let _ = std::fs::remove_file(&dir);
+        let p = dir.to_str().unwrap();
+        append_token_log(p, &[1, 2]).unwrap();
+        append_token_log(p, &[3]).unwrap();
+        assert_eq!(std::fs::read_to_string(p).unwrap(), "1 2\n3\n");
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn argmax_takes_the_lowest_index_on_a_tie() {
+        assert_eq!(argmax(&[0.1, 0.9, 0.9, 0.2]), 1);
+        assert_eq!(argmax(&[3.0]), 0);
+        assert_eq!(argmax(&[-5.0, -1.0, -3.0]), 1);
+    }
+
+    // ---- TurnTap: how generate's stops map onto the parser, the sink and the record of tokens
+
+    #[derive(Default)]
+    struct VecSink {
+        gone: bool,
+        gone_after: Option<usize>,
+        deltas: Vec<Delta>,
+    }
+
+    impl JobSink for VecSink {
+        fn cancelled(&self) -> bool {
+            self.gone || self.gone_after.is_some_and(|n| self.deltas.len() >= n)
+        }
+        fn delta(&mut self, d: Delta) {
+            self.deltas.push(d);
+        }
+    }
+
+    /// One byte per ordinary token, so id 65 is "A"; the protocol tokens have no text.
+    fn decode(t: u32) -> Vec<u8> {
+        if t < 256 {
+            vec![t as u8]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// `Session::generate`'s contract as far as `TurnTap` sees it: it counts every sampled token, calls `on_token`
+    /// for each one except the end token, and stops when `on_token` says false.
+    fn drive(tap: &mut TurnTap, toks: &[u32], eos: u32) -> usize {
+        let mut n = 0;
+        for &t in toks {
+            n += 1;
+            if t == eos || !tap.on_token(t) {
+                break;
+            }
+        }
+        n
+    }
+
+    fn text(deltas: &[Delta]) -> String {
+        deltas.iter().filter_map(|d| if let Delta::Content(s) = d { Some(s.as_str()) } else { None }).collect()
+    }
+
+    #[test]
+    fn an_end_token_stop_is_finish_stop_and_the_end_token_is_recorded() {
+        let mut sink = VecSink::default();
+        let dec = decode;
+        let mut tap = TurnTap::new(S, &mut sink, &dec);
+        let toks = [S.message_model, S.content_text, 72, 105, S.end_message, S.eos];
+        let n = drive(&mut tap, &toks, S.eos);
+        assert_eq!(n, 6);
+        let (rec, reason) = tap.finish(n);
+        assert_eq!(reason, FinishReason::Stop);
+        assert_eq!(rec, toks, "every sampled token is recorded, the end token included although on_token never saw it");
+        assert_eq!(text(&sink.deltas), "Hi");
+    }
+
+    #[test]
+    fn running_out_of_budget_without_an_end_token_is_finish_length() {
+        let mut sink = VecSink::default();
+        let dec = decode;
+        let mut tap = TurnTap::new(S, &mut sink, &dec);
+        // `generate` stops at max, the context room or a cancel by returning, with no end token sampled
+        let toks = [S.message_model, S.content_text, 72, 105];
+        let n = drive(&mut tap, &toks, S.eos);
+        let (rec, reason) = tap.finish(n);
+        assert_eq!(reason, FinishReason::Length);
+        assert_eq!(rec, toks);
+        assert_eq!(text(&sink.deltas), "Hi", "what was produced before the stop is still delivered");
+    }
+
+    #[test]
+    fn a_client_that_left_stops_generation_at_once_and_the_token_that_met_the_cancel_is_still_recorded() {
+        let mut sink = VecSink { gone_after: Some(1), ..Default::default() };
+        let dec = decode;
+        let mut tap = TurnTap::new(S, &mut sink, &dec);
+        let toks = [S.message_model, S.content_text, 72, 105, 33, 33, 33];
+        let n = drive(&mut tap, &toks, S.eos);
+        // 'H' went out, then the check before 'i' saw the cancel
+        assert_eq!(n, 4, "generate stops on the first false");
+        let (rec, reason) = tap.finish(n);
+        assert_eq!(rec, &toks[..4], "the engine fed that token, so the context holds it and the record must too");
+        assert_eq!(reason, FinishReason::Length);
+        assert_eq!(text(&sink.deltas), "H", "nothing is delivered after the cancel");
+    }
+
+    #[test]
+    fn a_first_token_that_is_the_end_token_is_a_stop() {
+        let mut sink = VecSink::default();
+        let dec = decode;
+        let mut tap = TurnTap::new(S, &mut sink, &dec);
+        let n = drive(&mut tap, &[S.eos], S.eos);
+        assert_eq!(n, 1);
+        let (rec, reason) = tap.finish(n);
+        assert_eq!((rec, reason), (vec![S.eos], FinishReason::Stop));
+        assert!(sink.deltas.is_empty());
+    }
+
+    #[test]
+    fn a_parsed_tool_call_ends_as_tool_calls() {
+        let mut sink = VecSink::default();
+        let dec = decode;
+        let mut tap = TurnTap::new(S, &mut sink, &dec);
+        let mut toks = vec![S.message_model];
+        toks.extend(b"get_time".iter().map(|&b| b as u32));
+        toks.push(S.invoke_json);
+        toks.extend(br#"{"name":"get_time","args":{"tz":"UTC"}}"#.iter().map(|&b| b as u32));
+        toks.extend([S.end_message, S.eos]);
+        let n = drive(&mut tap, &toks, S.eos);
+        let (rec, reason) = tap.finish(n);
+        assert_eq!(reason, FinishReason::ToolCalls);
+        assert_eq!(rec.len(), toks.len());
+        assert!(sink.deltas.iter().any(|d| matches!(d, Delta::ToolCall(c) if c.name == "get_time")), "{:?}", sink.deltas);
+    }
+}
