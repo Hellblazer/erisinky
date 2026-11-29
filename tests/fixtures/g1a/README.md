@@ -4,7 +4,7 @@ Conversation data for gate G1a of RDR-017: for each file, the token ids from the
 
 Regenerate with `python3 tools/make_g1a_fixtures.py` (standard library only, deterministic). The script rewrites every file here, computes the category table below from the file contents, and exits non-zero if a category has fewer than two fixtures, a file is not valid JSON, or a forbidden string (host, user and credential markers, listed in the script) appears.
 
-## Files (124: 48 real, 76 synthetic)
+## Files (126: 48 real, 78 synthetic)
 
 `p0-*` files are the request bodies of `tests/fixtures/qwen-code-0.15.6/` (`run-1`, `run-2`, `run-3`, `thinking/run-1`), one file per request, with `messages`, `tools` and the reasoning fields kept verbatim and everything else (`model`, `stream`, `stream_options`, `max_tokens`) dropped. They carry the capture's 63-entry `tools` array. The captures hold no top-level `reasoning_effort`, so every real file counts as the default effort.
 
@@ -136,6 +136,8 @@ Regenerate with `python3 tools/make_g1a_fixtures.py` (standard library only, det
 | `syn-74-numbers-args-id-and-ratio.json` | synthetic | hand-written | a 64-bit id above 2^53, an int below i64, a float ratio and a 20-digit int in an array | args_key_order, calls2, effort_default, empty_text_turn, nested_args, number_args, string_user |
 | `syn-75-numbers-tool-schema-floats.json` | synthetic | hand-written | number lexemes in a tool schema: 1.0 stays 1.0, 1e2 prints as 100.0, ints stay ints | effort_default, number_schema, string_user |
 | `syn-76-numbers-tool-schema-large-and-overflow.json` | synthetic | hand-written | an int above 2^53, -0.0, 1e16, a 21-digit int, and floats that overflow (Infinity, -Infinity as json.dumps writes them) | effort_default, number_schema, string_user |
+| `syn-77-args-empty-string.json` | synthetic | hand-written | a call whose arguments string is empty: T reads it as {} (a falsy value is replaced) | calls2, effort_default, empty_args, empty_text_turn, string_user |
+| `syn-78-effort-trimmed-separator-controls.json` | synthetic | hand-written | reasoning_effort with U+001F and U+001C around the name: Python's strip() removes them, Rust's trim() does not | effort_low, effort_trimmed, no_tools, string_user |
 
 ## Category counts
 
@@ -144,7 +146,7 @@ Computed from the files by the generator. `synthetic` counts the `syn-*` files a
 | Category | Meaning | All | Synthetic |
 |---|---|---|---|
 | `reasoning` | reasoning_content on an assistant turn | 43 | 18 |
-| `calls2` | two tool calls in one assistant turn | 34 | 22 |
+| `calls2` | two tool calls in one assistant turn | 35 | 23 |
 | `calls3` | three tool calls in one assistant turn | 11 | 4 |
 | `tool_error` | a tool result that is an error message | 2 | 2 |
 | `cjk_args` | CJK characters in tool-call arguments | 2 | 2 |
@@ -153,20 +155,20 @@ Computed from the files by the generator. `synthetic` counts the `syn-*` files a
 | `emoji_content` | astral-plane emoji in message content | 2 | 2 |
 | `repeated_id` | a tool_call_id that appears on more than one call (residual ht6q S5) | 4 | 4 |
 | `effort_none` | reasoning_effort = none | 2 | 2 |
-| `effort_low` | reasoning_effort = low | 5 | 5 |
+| `effort_low` | reasoning_effort = low | 6 | 6 |
 | `effort_medium` | reasoning_effort = medium | 4 | 4 |
 | `effort_high` | reasoning_effort = high | 3 | 3 |
 | `effort_xhigh` | reasoning_effort = xhigh | 2 | 2 |
-| `effort_default` | reasoning_effort absent | 102 | 54 |
+| `effort_default` | reasoning_effort absent | 103 | 55 |
 | `array_content` | a message whose content is an array of parts | 81 | 33 |
 | `array_system` | system message content in array form | 2 | 2 |
 | `array_assistant` | assistant message content in array form | 3 | 3 |
-| `no_tools` | tools absent or empty | 22 | 22 |
+| `no_tools` | tools absent or empty | 23 | 23 |
 | `control_literals` | a control-token literal such as <|end_message|> inside message text, tool arguments or a tool declaration | 2 | 2 |
-| `string_user` | a user message whose content is a plain string | 43 | 43 |
-| `empty_text_turn` | an assistant, tool or user message with empty or null content (T:75 branches) | 90 | 46 |
+| `string_user` | a user message whose content is a plain string | 45 | 45 |
+| `empty_text_turn` | an assistant, tool or user message with empty or null content (T:75 branches) | 91 | 47 |
 | `empty_text_part` | a text part with empty text, or an empty parts array | 2 | 2 |
-| `empty_args` | a tool call whose arguments are {} | 2 | 2 |
+| `empty_args` | a tool call whose arguments are {} | 3 | 3 |
 | `nested_args` | arguments with nested objects or arrays, booleans, null, empty containers | 4 | 4 |
 | `args_key_order` | top-level argument keys whose code point order differs from insertion order (case, digits, non-ASCII) | 35 | 19 |
 | `bare_tool` | a tool declared in the bare form (name, description, parameters at the top level) | 4 | 4 |
@@ -177,7 +179,7 @@ Computed from the files by the generator. `synthetic` counts the `syn-*` files a
 | `effort_max` | reasoning_effort = max | 2 | 2 |
 | `effort_null` | reasoning_effort present and null | 2 | 2 |
 | `effort_nested` | reasoning.effort | 3 | 3 |
-| `effort_trimmed` | a reasoning_effort name with whitespace around it | 3 | 3 |
+| `effort_trimmed` | a reasoning_effort name with whitespace around it | 4 | 4 |
 | `name_assistant` | a name on an assistant message | 3 | 3 |
 | `name_tool` | a name on a tool message | 2 | 2 |
 | `name_ignored` | a name on a user or system message (T ignores it) | 2 | 2 |

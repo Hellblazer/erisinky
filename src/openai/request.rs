@@ -2,7 +2,7 @@
 //!
 //! `parse_chat_request` is the one entry point. It checks the size first (over `MAX_BODY_BYTES` is a 413, the body is
 //! never truncated), then requires strict UTF-8, then runs the crate's own `parse_json`. Only the keys named here are
-//! read; every other key is ignored (a message `name` is read on assistant and tool messages only). A JSON `null` counts as an absent field. Each tool call's `arguments` string is
+//! read; every other key is ignored (a message `name` is read on assistant and tool messages only). A repeated key reads as its last value, as in Python. A JSON `null` counts as an absent field. Each tool call's `arguments` string is
 //! parsed to an object and kept twice, as written (`arguments_raw`) and as a `JVal` (key order preserved), because the
 //! chat template renders the object and G1a compares that rendering byte for byte.
 
@@ -119,6 +119,7 @@ pub struct ChatRequest {
     pub tools: Option<Vec<JVal>>,
     pub stream: bool,
     pub stream_options: StreamOptions,
+    /// `max_completion_tokens` when present, else `max_tokens`.
     pub max_tokens: Option<u64>,
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
@@ -189,7 +190,10 @@ pub fn parse_chat_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         tools,
         stream,
         stream_options,
-        max_tokens: opt_uint(&root, "max_tokens")?,
+        max_tokens: match opt_uint(&root, "max_completion_tokens")? {
+            Some(n) => Some(n),
+            None => opt_uint(&root, "max_tokens")?,
+        },
         temperature: opt_f64(&root, "temperature")?,
         top_p: opt_f64(&root, "top_p")?,
         top_k: opt_uint(&root, "top_k")?,
@@ -276,9 +280,12 @@ fn parse_tool_call(c: &JVal, at: &str) -> Result<ToolCall, ApiError> {
     };
     let name = req_str(f, "name", &format!("{at}.function.name"))?;
     let arguments_raw = req_str(f, "arguments", &format!("{at}.function.arguments"))?;
-    let arguments = parse_json(&arguments_raw).map_err(|e| {
-        ApiError::invalid_request(format!("{at}.function.arguments: not valid JSON ({e})"))
-    })?;
+    // T reads an empty `arguments` string as {} (T:106: a falsy value is replaced by an empty object)
+    let arguments = if arguments_raw.is_empty() {
+        JVal::Obj(Vec::new())
+    } else {
+        parse_json(&arguments_raw).map_err(|e| ApiError::invalid_request(format!("{at}.function.arguments: not valid JSON ({e})")))?
+    };
     if !matches!(arguments, JVal::Obj(_)) {
         return Err(ApiError::invalid_request(format!("{at}.function.arguments: must be a JSON object")));
     }
@@ -600,7 +607,6 @@ mod tests {
             r#""not json""#,
             r#""{\"a\": ""#,         // truncated
             r#""{\"a\": 1} trailing""#,
-            r#""""#,                 // empty string
             r#""[1, 2]""#,           // valid JSON, not an object
             r#""\"str\"""#,
             r#""null""#,
@@ -613,6 +619,16 @@ mod tests {
         // not a string at all: the OpenAI wire form is always a string
         assert_400(&bad(&call(r#"{"a": 1}"#)));
         assert_400(&bad(&call("null")));
+    }
+
+    #[test]
+    fn an_empty_arguments_string_is_an_empty_object() {
+        // T:106 replaces a falsy `arguments` with {}; only the empty string is falsy (a blank one is not, and is no JSON)
+        let r = ok(&msg(r#"{"role": "assistant", "content": null, "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": ""}}]}"#));
+        let tc = &r.messages[0].tool_calls[0];
+        assert_eq!(tc.arguments_raw, "");
+        assert!(matches!(&tc.arguments, JVal::Obj(p) if p.is_empty()));
+        assert_400(&bad(&msg(r#"{"role": "assistant", "content": null, "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": " "}}]}"#)));
     }
 
     #[test]
@@ -693,6 +709,29 @@ mod tests {
         assert_400(&bad(&with(r#""max_tokens": 1.5"#)));
         assert_400(&bad(&with(r#""max_tokens": "100""#)));
         assert_400(&bad(&with(r#""max_tokens": 1e300"#)));
+    }
+
+    #[test]
+    fn max_completion_tokens_is_preferred_over_max_tokens() {
+        assert_eq!(ok(&with(r#""max_completion_tokens": 7"#)).max_tokens, Some(7));
+        assert_eq!(ok(&with(r#""max_completion_tokens": 7, "max_tokens": 9"#)).max_tokens, Some(7));
+        assert_eq!(ok(&with(r#""max_tokens": 9, "max_completion_tokens": 7"#)).max_tokens, Some(7));
+        assert_eq!(ok(&with(r#""max_completion_tokens": 0, "max_tokens": 9"#)).max_tokens, Some(0));
+        // null is absent: it falls through to max_tokens
+        assert_eq!(ok(&with(r#""max_completion_tokens": null, "max_tokens": 9"#)).max_tokens, Some(9));
+        assert_eq!(ok(&with(r#""max_completion_tokens": null"#)).max_tokens, None);
+        assert_400(&bad(&with(r#""max_completion_tokens": -1"#)));
+        assert_400(&bad(&with(r#""max_completion_tokens": "7""#)));
+    }
+
+    #[test]
+    fn a_repeated_top_level_key_reads_as_its_last_value_as_python_does() {
+        let r = ok(r#"{"model": "first", "messages": [{"role": "user", "content": "a", "content": "b"}], "model": "last",
+            "max_tokens": 1, "max_tokens": 2, "stream": true, "stream": false}"#);
+        assert_eq!(r.model, "last");
+        assert_eq!(r.messages[0].content.text(), "b");
+        assert_eq!(r.max_tokens, Some(2));
+        assert!(!r.stream);
     }
 
     #[test]

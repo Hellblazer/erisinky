@@ -7,3 +7,5 @@
 /ref/*.log
 /tools/ref_logits
 .DS_Store
+# python bytecode of the tools/ scripts
+__pycache__/

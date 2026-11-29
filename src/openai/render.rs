@@ -119,7 +119,13 @@ pub enum Effort {
 /// Effort when the request carries none (T:5).
 pub const DEFAULT_EFFORT: f64 = 0.9;
 
-/// The named levels of T's `effort_map` (T:1). The caller trims.
+/// Python's `str.strip()` (what T's `trim` filter does): the Unicode White_Space characters Rust's `trim` strips,
+/// plus U+001C..U+001F, which Python counts as whitespace and Rust does not.
+pub fn py_strip(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+}
+
+/// The named levels of T's `effort_map` (T:1). The caller trims (`py_strip`).
 pub fn effort_value(name: &str) -> Option<f64> {
     Some(match name {
         "none" => 0.0,
@@ -187,14 +193,14 @@ fn err<T>(msg: impl Into<String>) -> Result<T, RenderError> {
 fn effort_message(effort: Option<&Effort>) -> Result<String, RenderError> {
     let num = match effort {
         None => DEFAULT_EFFORT,
-        Some(Effort::Named(name)) => match effort_value(name.trim()) {
+        Some(Effort::Named(name)) => match effort_value(py_strip(name)) {
             Some(n) => n,
             None => return err(format!("Unknown reasoning_effort: {name}")),
         },
         Some(Effort::Value(n)) => *n,
     };
-    // `num < 0.0 or num > 0.99` is false for NaN, which T would then print.
-    if !(0.0..=0.99).contains(&num) {
+    // `num < 0.0 or num > 0.99` is false for NaN, so T lets a NaN through and prints it (`nan`); so does this.
+    if num < 0.0 || num > 0.99 {
         return err("reasoning_effort must be in [0.0, 0.99]");
     }
     Ok(format!("<|message_system|><|content_text|>Thinking effort level: {}<|end_message|>", format_effort(num)))
@@ -789,6 +795,20 @@ mod tests {
     }
 
     #[test]
+    fn named_effort_is_trimmed_as_python_strips() {
+        // Python's str.strip() also removes U+001C..U+001F, U+0085, U+00A0 and U+3000
+        for pad in ["\u{1c}", "\u{1d}", "\u{1e}", "\u{1f}", "\u{85}", "\u{a0}", "\u{3000}", "\u{2003}", "\u{b}\u{c}", "\t \r\n"] {
+            assert_eq!(eff_text(Effort::Named(format!("{pad}high{pad}"))), "0.9", "{pad:?}");
+        }
+        // what Python does not strip stays, and the name is then unknown
+        for keep in ["\u{200b}", "\u{180e}", "\u{feff}", "z"] {
+            assert!(eff(Effort::Named(format!("{keep}high"))).is_err(), "{keep:?}");
+        }
+        assert_eq!(py_strip("\u{1f} a b \u{1c}"), "a b");
+        assert_eq!(py_strip(""), "");
+    }
+
+    #[test]
     fn numeric_effort_prints_as_python_floats() {
         assert_eq!(eff_text(Effort::Value(0.0)), "0");
         assert_eq!(eff_text(Effort::Value(-0.0)), "0");
@@ -801,7 +821,8 @@ mod tests {
     fn effort_outside_range_or_unknown_name_is_refused() {
         assert!(eff(Effort::Value(1.0)).unwrap_err().0.contains("[0.0, 0.99]"));
         assert!(eff(Effort::Value(-0.1)).unwrap_err().0.contains("[0.0, 0.99]"));
-        assert!(eff(Effort::Value(f64::NAN)).is_err());
+        // NaN is in neither range test, so T prints it
+        assert_eq!(eff_text(Effort::Value(f64::NAN)), "nan");
         assert!(eff(Effort::Named("extreme".into())).unwrap_err().0.contains("Unknown reasoning_effort: extreme"));
         // T takes only names from a string: "0.5" is not a key of effort_map.
         assert!(eff(Effort::Named("0.5".into())).is_err());

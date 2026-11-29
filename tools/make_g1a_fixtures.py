@@ -677,6 +677,14 @@ def hand_written(add):
         "w": RawNum("100000000000000000000"), "over": RawNum("1e400"), "under": RawNum("-1e400")})]},
         src, "an int above 2^53, -0.0, 1e16, a 21-digit int, and floats that overflow (Infinity, -Infinity as json.dumps writes them)")
 
+    # later additions, last so the numbers above stay put
+    add("args-empty-string", {"messages": [
+        U("go"), AS(None, [CALL("c1", "list_dir", ""), CALL("c2", "read_file", '{"path":"q"}')]),
+        TR("c1", "a b"), TR("c2", "text")], "tools": [READ, LS]},
+        src, "a call whose arguments string is empty: T reads it as {} (a falsy value is replaced)")
+    add("effort-trimmed-separator-controls", {"messages": conv_plain(" (separators)"), "reasoning_effort": "\u001flow\u001c"}, src,
+        "reasoning_effort with U+001F and U+001C around the name: Python's strip() removes them, Rust's trim() does not")
+
 
 # ------------------------------------------------------ renderer-direct fixtures
 #
@@ -844,7 +852,8 @@ def categorise(fx, refused=False):
                 cats.add("calls3")
         for tc in calls:
             tc_ids[tc["id"]] += 1
-            args = json.loads(tc["function"]["arguments"])
+            raw_args = tc["function"]["arguments"]
+            args = json.loads(raw_args) if raw_args.strip() else {}  # an empty string is T's {}
             arg_text = list(_strings(args))
             if any(CJK_RE.search(s) for s in arg_text):
                 cats.add("cjk_args")
@@ -897,7 +906,7 @@ def categorise(fx, refused=False):
         for tc in m.get("tool_calls") or []:
             call_names.setdefault(tc["id"], []).append(tc["function"]["name"])
             raw = tc["function"]["arguments"]
-            if raw.strip() == "{}":
+            if raw.strip() in ("{}", ""):
                 cats.add("empty_args")
             elif raw.strip():
                 a = json.loads(raw)

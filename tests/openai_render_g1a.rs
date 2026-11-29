@@ -138,9 +138,9 @@ fn check_set(set: &str, all: Vec<(String, String, JVal)>) -> Census {
 fn every_g1a_fixture_renders_with_the_shape_of_t() {
     let all = g1a_fixtures();
     // A vacuous pass over an empty or short directory must fail: the committed set is exactly this many.
-    assert_eq!(all.len(), 124, "request set");
+    assert_eq!(all.len(), 126, "request set");
     let c = check_set("g1a", all);
-    assert_eq!(c, Census { rendered: 121, refused: 3, with_tools: 101, tools_by_json: 101 });
+    assert_eq!(c, Census { rendered: 123, refused: 3, with_tools: 102, tools_by_json: 102 });
 }
 
 #[test]

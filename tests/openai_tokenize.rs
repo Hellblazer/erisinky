@@ -118,5 +118,5 @@ fn without_a_control_literal_in_message_text_segments_tokenize_as_the_whole_stri
         equal += 1;
     }
     // non-vacuity: the two hostile fixtures are the only ones with a literal; the rest, less the 3 T refuses, were compared
-    assert_eq!((hostile, equal), (2, 119));
+    assert_eq!((hostile, equal), (2, 121));
 }

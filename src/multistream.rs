@@ -250,9 +250,11 @@ pub enum JVal {
 }
 
 impl JVal {
+    /// The member `key`. A repeated key yields its LAST value, as Python's `json.loads` and every other
+    /// JSON reader this crate's inputs meet do (the renderer's `dict_pairs` agrees).
     pub fn get(&self, key: &str) -> Option<&JVal> {
         if let JVal::Obj(pairs) = self {
-            for (k, v) in pairs {
+            for (k, v) in pairs.iter().rev() {
                 if k == key {
                     return Some(v);
                 }
@@ -2239,6 +2241,16 @@ mod tests {
         }
         assert!(is_int_lexeme("12") && is_int_lexeme("-3"));
         assert!(!is_int_lexeme("1.0") && !is_int_lexeme("1e3") && !is_int_lexeme("1E3"));
+    }
+
+    #[test]
+    fn a_repeated_key_reads_as_its_last_value() {
+        let v = parse_json(r#"{"a":1,"b":2,"a":3}"#).unwrap();
+        assert_eq!(v.get("a").and_then(JVal::as_f64), Some(3.0));
+        assert_eq!(v.get("b").and_then(JVal::as_f64), Some(2.0));
+        assert!(v.get("c").is_none());
+        // all three members are kept, in order, for a caller that walks them
+        assert!(matches!(&v, JVal::Obj(p) if p.len() == 3));
     }
 
     #[test]
