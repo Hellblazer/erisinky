@@ -22,17 +22,29 @@ pub struct ApiError {
     pub status: u16,
     /// The OpenAI `error.type` string.
     pub error_type: &'static str,
+    /// The OpenAI `error.code` string, e.g. `context_length_exceeded`; `None` writes `null`.
+    pub code: Option<&'static str>,
     pub message: String,
 }
 
 impl ApiError {
     pub fn invalid_request(message: impl Into<String>) -> Self {
-        ApiError { status: 400, error_type: "invalid_request_error", message: message.into() }
+        ApiError { status: 400, error_type: "invalid_request_error", code: None, message: message.into() }
+    }
+    /// The prompt plus the output budget does not fit the context (`guard::check_fit`).
+    pub fn context_length_exceeded(message: impl Into<String>) -> Self {
+        ApiError {
+            status: 400,
+            error_type: "invalid_request_error",
+            code: Some("context_length_exceeded"),
+            message: message.into(),
+        }
     }
     pub fn payload_too_large(len: usize) -> Self {
         ApiError {
             status: 413,
             error_type: "invalid_request_error",
+            code: None,
             message: format!("request body is {len} bytes; the limit is {MAX_BODY_BYTES}"),
         }
     }
