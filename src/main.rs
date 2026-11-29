@@ -39,7 +39,7 @@ options:
   --port N          HTTP port (serve, serve-openai; default 8765)
   --host ADDR       address serve-openai binds (default 127.0.0.1)
   --model-name S    model id serve-openai reports in /v1/models and /props (default inkling-2-mini)
-  --token-log PATH  append the generated token ids to PATH, one request per line (run, serve-openai)
+  --token-log PATH  append the generated token ids to PATH, one request per line, without the end-of-sampling token (run, serve-openai)
   --ticks N         max ticks for multistream CLI (default 96)
   --max-kv N        max non-silent KV keys for multistream/serve (default 4096)
   --silence-penalty F  logit penalty subtracted from <|silence|> (default 0.0)

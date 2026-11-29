@@ -769,15 +769,28 @@ pub fn token_line(ids: &[u32]) -> String {
     ids.iter().map(u32::to_string).collect::<Vec<_>>().join(" ")
 }
 
-/// Append one request's generated ids to `path` as a line. The file is opened in append mode, so lines of earlier
-/// runs stay.
+/// Append one request's generated ids to `path` as a line (see `token_log_ids` for which ids). The file is opened in
+/// append mode, so lines of earlier runs stay.
 pub fn append_token_log(path: &str, ids: &[u32]) -> std::io::Result<()> {
     use std::io::Write;
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(f, "{}", token_line(ids))
 }
 
-/// What one finished request reports about its generation, for `request_line`.
+/// The ids a token log line holds for a finished turn: every sampled token the output saw, in order. The end-of-sampling
+/// token is left out, in `serve-openai` and in `run --token-log` alike: `Session::generate` consumes it before `on_token`,
+/// so `run`'s log never has it, and the context never holds it either (it is not fed), which makes a log line the same
+/// ids a client's next request carries back for this turn (gj36.2.17 S5). `tokens` is `TurnTap::finish`'s record,
+/// `stopped_on_eos` is `TurnTap::stopped_on_eos`.
+pub fn token_log_ids(tokens: &[u32], stopped_on_eos: bool) -> &[u32] {
+    if stopped_on_eos {
+        &tokens[..tokens.len().saturating_sub(1)]
+    } else {
+        tokens
+    }
+}
+
+/// Sits between `Session::generate`'s `on_token`, for `request_line`.
 #[derive(Debug, Clone, Copy)]
 pub struct DecodeReport {
     pub prompt_secs: f64,
@@ -820,6 +833,12 @@ impl<'a> TurnTap<'a> {
             self.sink.delta(d);
         }
         true
+    }
+
+    /// True when `Session::generate`, which sampled `generated` tokens, stopped on the end-of-sampling token: it counted
+    /// one `on_token` never saw. The token is then the last of `finish`'s record.
+    pub fn stopped_on_eos(&self, generated: usize) -> bool {
+        generated > self.calls
     }
 
     /// True when `on_token` met a cancel and stopped the generation.
@@ -1091,6 +1110,7 @@ impl EngineApi for RealEngine {
         let n = sess.generate(first, budget.max(1), &mut sampler, |t| tap.on_token(t));
         let (n_past, decode_secs) = (sess.n_past, sess.stats.gen_time.as_secs_f64());
         let cancelled = tap.was_cancelled();
+        let stopped_on_eos = tap.stopped_on_eos(n);
         let (tokens, finish) = tap.finish(n);
         self.ctx.n_past = n_past;
         self.ctx.logits_at = Some(n_past);
@@ -1099,7 +1119,7 @@ impl EngineApi for RealEngine {
         let _ = self.cache.finish(&tokens, n_past);
 
         if let Some(path) = &self.opts.token_log {
-            if let Err(e) = append_token_log(path, &tokens) {
+            if let Err(e) = append_token_log(path, token_log_ids(&tokens, stopped_on_eos)) {
                 eprintln!("[inkling] WARN token log {path}: {e}");
             }
         }
@@ -1202,6 +1222,37 @@ mod real_tests {
         append_token_log(p, &[3]).unwrap();
         assert_eq!(std::fs::read_to_string(p).unwrap(), "1 2\n3\n");
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn the_token_log_leaves_out_the_stop_token_as_run_does() {
+        // `run --token-log` records what `on_token` saw; `Session::generate` consumes the end token before it, so the
+        // end token is never in that log. serve-openai must write the same ids (G1b compares them).
+        let mut sink = VecSink::default();
+        let dec = decode;
+        let mut tap = TurnTap::new(S, &mut sink, &dec);
+        let toks = [S.message_model, S.content_text, 72, 105, S.end_message, S.eos];
+        let n = drive(&mut tap, &toks, S.eos);
+        let stopped = tap.stopped_on_eos(n);
+        let (rec, _) = tap.finish(n);
+        assert!(stopped);
+        assert_eq!(rec, toks, "the record the prefix cache gets still holds every sampled token");
+        assert_eq!(token_log_ids(&rec, stopped), &toks[..5], "the log has what on_token saw");
+        // a turn that ran out of budget has no end token: everything is logged
+        let mut sink = VecSink::default();
+        let mut tap = TurnTap::new(S, &mut sink, &dec);
+        let n = drive(&mut tap, &toks[..4], S.eos);
+        let stopped = tap.stopped_on_eos(n);
+        let (rec, _) = tap.finish(n);
+        assert!(!stopped);
+        assert_eq!(token_log_ids(&rec, stopped), &toks[..4]);
+        // a first token that is the end token logs an empty line
+        let mut sink = VecSink::default();
+        let mut tap = TurnTap::new(S, &mut sink, &dec);
+        let n = drive(&mut tap, &[S.eos], S.eos);
+        let stopped = tap.stopped_on_eos(n);
+        let (rec, _) = tap.finish(n);
+        assert_eq!(token_log_ids(&rec, stopped), &[] as &[u32]);
     }
 
     #[test]

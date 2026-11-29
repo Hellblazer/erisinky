@@ -28,8 +28,9 @@
 //!   nothing prefilled (a retry of the same prompt). It is not a rollback, so it does not count in the G1d rate.
 //!   `full_reprefill=yes`: no checkpoint was usable and everything was prefilled again (counted apart, G2e).
 //! - `prompt_s`, `decode_tokens`, `decode_s`, `decode_tok_s`, `peak_ctx`: time to bring the context to the prompt;
-//!   the tokens sampled and the time they took (P3 pools `sum(decode_tokens) / sum(decode_s)`); the context length
-//!   when generation ended.
+//!   the tokens sampled, the end-of-sampling token included, and the time they took (P3 pools
+//!   `sum(decode_tokens) / sum(decode_s)`); the context length when generation ended. The token log (`--token-log`)
+//!   holds the same sampled ids without the end-of-sampling token, in `run` and in `serve-openai`.
 //! - `finish_reason`: `stop`, `length`, `tool_calls`, or `error`, `refused`, `skipped` for the outcomes without a
 //!   generation.
 //!
