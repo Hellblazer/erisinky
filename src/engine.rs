@@ -417,6 +417,20 @@ impl VecAlloc {
     }
 }
 
+/// Most positions the single-stream dense K/V cache can address: its offsets are 32-bit, and one position costs
+/// `n_full * 2 * NKV * HD` elements (K and V of every full-attention slot), so `n_full * 2 * NKV * HD * n` must stay
+/// below `u32::MAX` (`Engine::reserve` asserts exactly this, and aborts the process when it fails).
+pub fn dense_ctx_limit(n_full: usize) -> usize {
+    (u32::MAX as usize - 1) / (n_full * 2 * NKV * HD)
+}
+
+/// The largest `--ctx` the dense engine accepts: `dense_ctx_limit` for the model's 8 full-attention slots
+/// (`batch::N_FULL`), rounded down to the multiple of 64 the context size must be. A request can reach the whole
+/// context (`reserve(n)` runs up to `max_ctx`), so the cap is the context itself, not the context minus a margin.
+pub fn max_dense_ctx() -> usize {
+    dense_ctx_limit(crate::batch::N_FULL) / 64 * 64
+}
+
 pub struct Engine {
     pub g: Gguf,
     pub gpu: Gpu,
@@ -689,7 +703,7 @@ impl Engine {
         };
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         let n_full = N_SLOT - n_swa;
-        assert!(n_full * 2 * NKV * n * HD < u32::MAX as usize, "single-stream dense KV cache ({n} tok) exceeds 32-bit offsets; use 64-bit Kv256kPool for 256K+");
+        assert!(n <= dense_ctx_limit(n_full), "single-stream dense KV cache ({n} tok) exceeds 32-bit offsets; use 64-bit Kv256kPool for 256K+");
         grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
         grow(&self.kv_full, &self.full_cap, n, self.max_ctx, n_full);
         self.gpu.check_working_set();
@@ -1116,6 +1130,17 @@ impl Engine {
             std::ptr::copy_nonoverlapping(s.0.as_ptr(), self.cs.contents().as_ptr() as *mut u8, s.0.len());
             std::ptr::copy_nonoverlapping(s.1.as_ptr(), self.kv_swa.borrow().contents().as_ptr() as *mut u8, s.1.len());
         }
+    }
+    /// Live sizes in bytes of the two buffers `snapshot` copies (conv state, sliding-window ring). The ring is
+    /// reallocated when the K/V cache grows or shrinks, so a snapshot fits only while these still equal its lengths.
+    pub fn state_lens(&self) -> (usize, usize) {
+        (self.cs.length(), self.kv_swa.borrow().length())
+    }
+    /// Overwrite the last logits (`n_vocab` floats), which `logits()` reads and the sampler draws from. Used to put the
+    /// logits of a restored snapshot back; nothing may be in flight on the GPU.
+    pub fn set_logits(&self, l: &[f32]) {
+        assert_eq!(l.len(), self.n_vocab, "logits length");
+        unsafe { std::ptr::copy_nonoverlapping(l.as_ptr(), (self.act.borrow().contents().as_ptr() as *mut f32).add(self.ar.logits as usize), l.len()); }
     }
     /// Score every far key (older than one window at context `n`) of the full-attention slots by the attention it received
     /// from a sample of the prompt's own queries, keep the best `keep` share per (slot, group) and optionally one summary
@@ -2719,5 +2744,35 @@ mod checked_tests {
         assert!(pending.borrow()[0].is_some(), "a clean step cleared the staging slots");
         let bad = failed_cb(&g, &out);
         assert!(wait_step_tier(&bad, None, None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod ctx_limit_tests {
+    use super::*;
+
+    /// The assertion in `Engine::reserve`, spelled out, for any context length `n`.
+    fn reserve_accepts(n_full: usize, n: usize) -> bool {
+        n_full * 2 * NKV * n * HD < u32::MAX as usize
+    }
+
+    #[test]
+    fn the_limit_is_the_largest_context_the_reserve_assertion_accepts() {
+        for n_full in [1usize, 4, 8, 12] {
+            let lim = dense_ctx_limit(n_full);
+            assert!(reserve_accepts(n_full, lim), "{n_full} slots: {lim} must be accepted");
+            assert!(!reserve_accepts(n_full, lim + 1), "{n_full} slots: {} must be refused", lim + 1);
+        }
+        assert_eq!(dense_ctx_limit(8), 262143);
+    }
+
+    #[test]
+    fn the_serve_cap_is_the_limit_rounded_down_to_64_and_the_model_has_eight_full_slots() {
+        assert_eq!(N_SLOT - crate::batch::N_SWA, crate::batch::N_FULL, "the constant the cap uses is the slot split");
+        assert_eq!(crate::batch::N_FULL, 8);
+        assert_eq!(max_dense_ctx(), 262080);
+        assert_eq!(max_dense_ctx() % 64, 0);
+        assert!(reserve_accepts(crate::batch::N_FULL, max_dense_ctx()), "a request that fills the context reserves max_ctx");
+        assert!(!reserve_accepts(crate::batch::N_FULL, max_dense_ctx() + 64), "the next multiple of 64 aborts");
     }
 }

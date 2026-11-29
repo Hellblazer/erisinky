@@ -1,0 +1,1 @@
+{"messages":[{"role":"user","content":["bare string",{"text":"untyped"},{"type":"input_text","text":"input"},{"type":"text","text":"typed"},{"type":"text"},{"type":"text","text":5}]}]}

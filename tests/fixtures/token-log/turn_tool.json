@@ -1,0 +1,131 @@
+{
+ "request": {
+  "model": "m",
+  "temperature": 0,
+  "max_tokens": 700,
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is the weather in Paris right now? Use the tool."
+   }
+  ]
+ },
+ "reply_message": {
+  "role": "assistant",
+  "content": null,
+  "reasoning_content": "The user asks for weather in Paris right now and says use the tool. Need call get_weather with city Paris. Then answer based on tool. Need not use other tools. Let's call.",
+  "tool_calls": [
+   {
+    "id": "call_1a225fef55c_0",
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "arguments": "{\"city\":\"Paris\"}"
+    }
+   }
+  ]
+ },
+ "finish_reason": "tool_calls",
+ "usage": {
+  "prompt_tokens": 112,
+  "completion_tokens": 76,
+  "total_tokens": 188
+ },
+ "generated_ids": [
+  200001,
+  200008,
+  371,
+  150409,
+  171960,
+  149887,
+  154046,
+  149881,
+  152717,
+  150349,
+  150386,
+  149880,
+  152912,
+  150054,
+  149876,
+  151955,
+  13,
+  170289,
+  151272,
+  150055,
+  62,
+  30847,
+  149899,
+  152652,
+  152717,
+  13,
+  151646,
+  150893,
+  150567,
+  149894,
+  151955,
+  13,
+  170289,
+  149935,
+  150054,
+  150064,
+  152804,
+  13,
+  151217,
+  6,
+  82,
+  151272,
+  13,
+  200010,
+  200001,
+  832,
+  62,
+  30847,
+  200049,
+  90,
+  1,
+  930,
+  1,
+  25,
+  1,
+  832,
+  62,
+  30847,
+  1,
+  11,
+  1,
+  70747,
+  1,
+  25,
+  90,
+  1,
+  2958,
+  1,
+  25,
+  1,
+  3967,
+  1,
+  92,
+  92,
+  200010
+ ]
+}

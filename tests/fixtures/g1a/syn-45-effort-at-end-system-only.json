@@ -1,0 +1,1 @@
+{"messages":[{"role":"system","content":"only a system message"}],"tools":[{"type":"function","function":{"name":"read_file","description":"Reads a file.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]}

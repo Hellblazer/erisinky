@@ -282,8 +282,30 @@ fn parse_factor(b: &[u8], p: &mut usize) -> Option<f64> {
     std::str::from_utf8(&b[start..*p]).ok()?.parse::<f64>().ok()
 }
 
+/// Model output may carry prose before and after its JSON object. Returns the first object: from the first '{' to the
+/// brace that closes it, scanning through strings and escapes. Unbalanced input returns the rest of the text so that
+/// `parse_json` (strict about trailing data) fails on it. No brace: the trimmed text.
 fn strip_to_json(raw: &str) -> &str {
     if let Some(idx) = raw.find('{') {
+        let b = raw.as_bytes();
+        let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+        for (i, &c) in b.iter().enumerate().skip(idx) {
+            if in_str {
+                if esc { esc = false; }
+                else if c == b'\\' { esc = true; }
+                else if c == b'"' { in_str = false; }
+                continue;
+            }
+            match c {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 { return &raw[idx..=i]; }
+                }
+                _ => {}
+            }
+        }
         &raw[idx..]
     } else {
         raw.trim()
@@ -1077,5 +1099,69 @@ pub fn run_server(
         if delay_ms > 0 {
             std::thread::sleep(Duration::from_millis(delay_ms));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_to_json_stops_at_the_closing_brace() {
+        assert_eq!(strip_to_json("sure: {\"a\": {\"b\": 1}} and more {x}"), "{\"a\": {\"b\": 1}}");
+    }
+
+    #[test]
+    fn strip_to_json_ignores_braces_inside_strings() {
+        let raw = r#"{"message": "close } and open { and \" quote }"} trailing"#;
+        assert_eq!(strip_to_json(raw), r#"{"message": "close } and open { and \" quote }"}"#);
+        // A string ending in an escaped backslash: the quote after it is a real terminator.
+        let raw = r#"{"p": "a\\"} tail }"#;
+        assert_eq!(strip_to_json(raw), r#"{"p": "a\\"}"#);
+    }
+
+    #[test]
+    fn strip_to_json_unbalanced_input_is_left_to_fail_in_the_parser() {
+        for raw in ["{\"a\": {\"b\": 1}", "{\"a\": \"unterminated}", "{"] {
+            assert_eq!(strip_to_json(raw), raw);
+            assert!(parse_json(strip_to_json(raw)).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn strip_to_json_without_a_brace_trims() {
+        assert_eq!(strip_to_json("  plain text \n"), "plain text");
+    }
+
+    #[test]
+    fn peer_reply_survives_trailing_prose() {
+        // The query is taken from the parsed message, not from the raw text around it.
+        let req = "{\"name\":\"message_peer\",\"args\":{\"message\":\"hello there\"}}\nHope that helps!";
+        assert_eq!(resolve_peer_reply(req, "").as_deref(), Some("Peer ACK: received 'hello there'"));
+        let req = "{\"name\":\"message_peer\",\"args\":{\"message\":\"say } and {\"}} thanks {"; // brace in string, then prose
+        assert_eq!(resolve_peer_reply(req, "").as_deref(), Some("Peer ACK: received 'say } and {'"));
+    }
+
+    #[test]
+    fn peer_reply_trailing_prose_does_not_change_the_other_tool_verdict() {
+        let req = "{\"name\":\"fs_search\",\"args\":{}} done";
+        assert_eq!(resolve_peer_reply(req, ""), None);
+    }
+
+    #[test]
+    fn tool_reply_survives_trailing_prose() {
+        let mut mem = default_mem_files();
+        let raw = "{\"name\":\"fs_search\",\"args\":{\"query\":\"*\"}}\n\nLet me know what you find.";
+        let (name, out) = resolve_tool_reply(raw, &mut mem).expect("parsed");
+        assert_eq!(name, "fs_search");
+        assert!(out.starts_with("{\"files\":["), "{out}");
+        assert!(out.contains("/memory/profile.md"), "{out}");
+    }
+
+    #[test]
+    fn request_bodies_stay_strict() {
+        assert!(parse_json("{\"a\":1} trailing").is_err());
+        assert!(parse_json("{\"a\":1}x").is_err());
+        assert!(parse_json("{\"a\":1}\n \t").is_ok());
     }
 }

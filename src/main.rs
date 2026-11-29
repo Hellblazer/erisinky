@@ -1,6 +1,7 @@
 use inkling::batch::{self, BatchEngine, SampleCfg};
 use inkling::engine::{self, Engine};
 use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
+use inkling::openai::{convert, engine_api as openai_engine, launch as openai_launch, render, server as openai_server};
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
@@ -22,6 +23,9 @@ commands:
   run -p TEXT       one prompt, streamed
   multistream       run 7-channel Multi-Stream inference with an .imsa adapter (-a PATH -p TEXT)
   serve             launch interactive 7-channel Multi-Stream WebUI (--adapter PATH --port 8765)
+  serve-openai      OpenAI-compatible /v1/chat/completions server (-m GGUF -c 131072 --port N [--host 127.0.0.1]
+                    [--effort 0.9] [--model-name inkling-2-mini] [--token-log PATH] [--seed S]); dense fp16 K/V only; --temp, --top-p,
+                    --top-k, -n, --system, -p and the other run-only flags are refused (each request carries its own)
   persona-serve     launch single-stream Dual-Persona (Eris <-> Ziz) Option B LoRA Chat WebUI
   persona-check     verify Option B Dual-Persona prefill/decode parity and sample speed
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
@@ -33,7 +37,10 @@ commands:
 options:
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
   -a, --adapter PATH  .imsa Multi-Stream adapter file (multistream/serve)
-  --port N          HTTP port for WebUI (serve, default 8765)
+  --port N          HTTP port (serve, serve-openai; default 8765; serve-openai prints the port it bound, so 0 picks a free one)
+  --host ADDR       address serve-openai binds (default 127.0.0.1; anything else warns: the server has no authentication)
+  --model-name S    model id serve-openai reports in /v1/models and /props (default inkling-2-mini)
+  --token-log PATH  append the generated token ids to PATH, one request per line, without the end-of-sampling token (run, serve-openai)
   --ticks N         max ticks for multistream CLI (default 96)
   --max-kv N        max non-silent KV keys for multistream/serve (default 4096)
   --silence-penalty F  logit penalty subtracted from <|silence|> (default 0.0)
@@ -46,19 +53,21 @@ options:
   --shared          share prompt prefix KV cache across streams (batch/bench-batch/prof-batch)
   --independent     give each stream its own independent KV cache (bench-batch/prof-batch)
   -n N              max new tokens (default 2048, bench 128)
-  -c, --ctx N       context length (default 16384)
-  --effort E        reasoning effort: none|minimal|low|medium|high|xhigh|<0..0.99> (default high)
+  -c, --ctx N       context length (default 16384; serve-openai 131072)
+  --effort E        reasoning effort: none|minimal|low|medium|high|xhigh|<0..0.99> (default high; serve-openai: 0.9,
+                    used only for requests that name no reasoning_effort)
   --system TEXT     system prompt
   --temp T          temperature (default 1.0; 0 = greedy, fully GPU-pipelined)
   --top-p P, --top-k K, --seed S
   --greedy          same as --temp 0
   --hide-thinking   do not print the reasoning stream
-  --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
+  --kv-disk         (not for serve-openai) keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
                     temporary file and is read back for every token (slower generation)
-  --kv8             8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
+  --kv8             (not for serve-openai) 8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
   --max-mem GB      hard cap on batch working GPU memory in GiB (default: safe auto <= 10 GiB)
   --raw             do not apply the chat template; print special tokens";
 
+#[derive(Debug)]
 struct Opts {
     model: String, prompt: String, n: usize, ctx: usize, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
     system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool,
@@ -67,13 +76,39 @@ struct Opts {
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
+    host: String, model_name: String, token_log: Option<String>, kv8: bool, kv_disk: bool, ctx_set: bool, effort_set: bool,
+    /// flags only `run`, `chat` and the like act on, in the order given; `serve-openai` refuses them
+    run_only: Vec<String>,
 }
 
+/// the `serve-openai` defaults (bead gj36.2.14)
+const SERVE_OPENAI_CTX: usize = 131072;
+const SERVE_OPENAI_EFFORT: &str = "0.9";
+
+/// What the command line asked for.
+enum Parsed { Command(String, Opts), Help }
+
 fn parse() -> (String, Opts) {
-    let mut args = std::env::args().skip(1);
-    let cmd = args.next().unwrap_or_else(|| "help".into());
     let home = std::env::var("HOME").unwrap_or_default();
-    let mut o = Opts { model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: 16384,
+    match parse_from(std::env::args().skip(1), &home) {
+        Ok(Parsed::Command(cmd, mut o)) => {
+            if o.seed == 0 { o.seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64; }
+            // the engine reads these two globals; serve-openai never reaches here with either set (parse_from refuses)
+            if o.kv8 { engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed); }
+            if o.kv_disk { engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed); }
+            (cmd, o)
+        }
+        Ok(Parsed::Help) => { println!("{USAGE}"); std::process::exit(0) }
+        Err(e) => { eprintln!("{e}\n\n{USAGE}"); std::process::exit(2) }
+    }
+}
+
+/// Parse a command line (without the program name). Pure: no globals, no clock, no exit, so it can be tested. A seed
+/// of 0 means "pick one" and is resolved by `parse`.
+fn parse_from(args: impl IntoIterator<Item = String>, home: &str) -> Result<Parsed, String> {
+    let mut args = args.into_iter();
+    let cmd = args.next().unwrap_or_else(|| "help".into());
+    let mut o = Opts { model: DEFAULT_MODEL.replace('~', home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: 16384,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false,
                        batch: "64".into(), prompts_file: String::new(), shared: false, independent: false, max_mem: None,
@@ -83,65 +118,97 @@ fn parse() -> (String, Opts) {
                        ziz: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/zizzyinky/run1/adapter_best.ilora".into(),
                        webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
-                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64 };
+                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64,
+                       host: "127.0.0.1".into(), model_name: "inkling-2-mini".into(), token_log: None, kv8: false, kv_disk: false,
+                       ctx_set: false, effort_set: false, run_only: Vec::new() };
     while let Some(a) = args.next() {
-        let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
+        let mut v = || args.next().ok_or_else(|| format!("missing value for {a}"));
+        fn num<T: std::str::FromStr>(a: &str, s: String) -> Result<T, String> { s.parse().map_err(|_| format!("{a}: cannot read {s:?} as a number")) }
         match a.as_str() {
-            "-m" | "--model" => o.model = v(),
-            "-a" | "--adapter" => { o.adapter = v(); o.adapter_set = true; }
-            "--eris" => o.eris = v(),
-            "--ziz" => o.ziz = v(),
-            "--webui" => o.webui = v(),
-            "--contexts" => o.contexts = v(),
-            "--policy" => o.policy = v(),
-            "--subtest" => o.subtest = v(),
-            "--kv-bits" => o.kv_bits = v().parse().expect("kv-bits"),
-            "--topk-pages" => o.topk_pages = v().parse().expect("topk-pages"),
-            "--port" => o.port = v().parse().expect("port"),
-            "--ticks" => o.ticks = v().parse().expect("ticks"),
-            "--max-kv" => o.max_kv = v().parse().expect("max-kv"),
-            "--silence-penalty" => o.silence_penalty = v().parse().expect("silence-penalty"),
-            "--interrupt" => o.interrupt = v(),
-            "--interrupt-at" => o.interrupt_at = v().parse().expect("interrupt-at"),
-            "--peer-kv" => o.peer_kv = v(),
-            "-p" | "--prompt" => o.prompt = v(),
-            "-f" | "--file" => o.prompt = std::fs::read_to_string(v()).expect("read prompt file"),
-            "--prompts" => o.prompts_file = v(),
-            "-b" | "--batch" => o.batch = v(),
+            "-m" | "--model" => o.model = v()?,
+            "-a" | "--adapter" => { o.adapter = v()?; o.adapter_set = true; }
+            "--eris" => o.eris = v()?,
+            "--ziz" => o.ziz = v()?,
+            "--webui" => o.webui = v()?,
+            "--contexts" => o.contexts = v()?,
+            "--policy" => o.policy = v()?,
+            "--subtest" => o.subtest = v()?,
+            "--kv-bits" => o.kv_bits = num(&a, v()?)?,
+            "--topk-pages" => o.topk_pages = num(&a, v()?)?,
+            "--port" => o.port = num(&a, v()?)?,
+            "--host" => o.host = v()?,
+            "--model-name" => o.model_name = v()?,
+            "--token-log" => o.token_log = Some(v()?),
+            "--ticks" => o.ticks = num(&a, v()?)?,
+            "--max-kv" => o.max_kv = num(&a, v()?)?,
+            "--silence-penalty" => o.silence_penalty = num(&a, v()?)?,
+            "--interrupt" => o.interrupt = v()?,
+            "--interrupt-at" => o.interrupt_at = num(&a, v()?)?,
+            "--peer-kv" => o.peer_kv = v()?,
+            "-p" | "--prompt" => { o.run_only.push(a.clone()); o.prompt = v()?; }
+            "-f" | "--file" => { o.run_only.push(a.clone()); let f = v()?; o.prompt = std::fs::read_to_string(&f).map_err(|e| format!("read prompt file {f}: {e}"))?; }
+            "--prompts" => o.prompts_file = v()?,
+            "-b" | "--batch" => o.batch = v()?,
             "--shared" => o.shared = true,
             "--independent" => o.independent = true,
-            "--max-mem" => o.max_mem = Some(v().parse().expect("max-mem GiB")),
-            "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
-            "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
-            "--raw" => o.raw = true,
-            "--kv8" => engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed),
-            "--kv-disk" => engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed),
-            "--effort" => o.effort = v(),
-            "--system" => o.system = v(),
-            "--temp" => { o.temp = v().parse().unwrap(); o.temp_set = true; }
-            "--top-p" => o.top_p = v().parse().unwrap(),
-            "--top-k" => o.top_k = v().parse().unwrap(),
-            "--seed" => o.seed = v().parse().unwrap(),
-            "--greedy" => { o.temp = 0.0; o.temp_set = true; }
-            "--hide-thinking" => o.hide_thinking = true,
-            "--ref" => o.reference = v(),
-            "-q" => o.quiet = true,
-            "--stop" => o.stop = v().parse().unwrap(),
-            "-h" | "--help" => { println!("{USAGE}"); std::process::exit(0) }
-            _ => { eprintln!("unknown option {a}\n\n{USAGE}"); std::process::exit(2) }
+            "--max-mem" => o.max_mem = Some(num(&a, v()?)?),
+            "-n" => { o.run_only.push(a.clone()); o.n = num(&a, v()?)?; o.n_set = true; }
+            "-c" | "--ctx" => { o.ctx = num::<usize>(&a, v()?)?.div_ceil(64) * 64; o.ctx_set = true; }
+            "--raw" => { o.run_only.push(a.clone()); o.raw = true; }
+            "--kv8" => o.kv8 = true,
+            "--kv-disk" => o.kv_disk = true,
+            "--effort" => { o.effort = v()?; o.effort_set = true; }
+            "--system" => { o.run_only.push(a.clone()); o.system = v()?; }
+            "--temp" => { o.run_only.push(a.clone()); o.temp = num(&a, v()?)?; o.temp_set = true; }
+            "--top-p" => { o.run_only.push(a.clone()); o.top_p = num(&a, v()?)?; }
+            "--top-k" => { o.run_only.push(a.clone()); o.top_k = num(&a, v()?)?; }
+            "--seed" => o.seed = num(&a, v()?)?,
+            "--greedy" => { o.run_only.push(a.clone()); o.temp = 0.0; o.temp_set = true; }
+            "--hide-thinking" => { o.run_only.push(a.clone()); o.hide_thinking = true; }
+            "--ref" => o.reference = v()?,
+            "-q" => { o.run_only.push(a.clone()); o.quiet = true; }
+            "--stop" => o.stop = num(&a, v()?)?,
+            "-h" | "--help" => return Ok(Parsed::Help),
+            _ => return Err(format!("unknown option {a}")),
         }
     }
-    if o.seed == 0 { o.seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64; }
-    (cmd, o)
+    if cmd == "serve-openai" { serve_openai_opts(&mut o)?; }
+    Ok(Parsed::Command(cmd, o))
+}
+
+/// serve-openai's defaults and refusals. It serves dense fp16 K/V only: the 8-bit cache is not exact, and the disk
+/// tier and the sparse pool have no snapshot or rollback behind them, so the options are refused, not ignored.
+fn serve_openai_opts(o: &mut Opts) -> Result<(), String> {
+    // Sampling, the output length and the system prompt come with each request; a flag for them would be silently
+    // ignored, so it is refused (gj36.2.16 minor).
+    if !o.run_only.is_empty() {
+        return Err(format!(
+            "serve-openai: {} not accepted: they belong to `run` and `chat`. serve-openai takes temperature, top_p, top_k, max_tokens and the system prompt from each request (--seed, --effort, --ctx stay)",
+            o.run_only.join(", ")
+        ));
+    }
+    if o.kv8 { return Err("serve-openai: --kv8 is not supported (dense fp16 K/V only)".into()); }
+    if o.kv_disk { return Err("serve-openai: --kv-disk is not supported (dense fp16 K/V only)".into()); }
+    if !o.ctx_set { o.ctx = SERVE_OPENAI_CTX; }
+    // The dense cache has 32-bit offsets: past this the engine aborts the process on the first long prompt, so a
+    // context that cannot be served is refused at the command line (gj36.2.16 S1).
+    if o.ctx == 0 || o.ctx > engine::max_dense_ctx() {
+        return Err(format!("serve-openai: --ctx {} is outside 64..={} (the dense fp16 K/V cache has 32-bit offsets; the value is rounded up to a multiple of 64)", o.ctx, engine::max_dense_ctx()));
+    }
+    if !o.effort_set { o.effort = SERVE_OPENAI_EFFORT.into(); }
+    convert::parse_effort_flag(&o.effort)?;
+    o.host.parse::<std::net::IpAddr>().map_err(|_| format!("--host {:?}: not an IP address", o.host))?;
+    if o.model_name.is_empty() { return Err("--model-name must not be empty".into()); }
+    Ok(())
 }
 
 /// reasoning effort as rendered by the GGUF chat template
 fn effort_str(e: &str) -> String {
-    let v = match e.trim() {
-        "none" => 0.0, "minimal" => 0.1, "low" => 0.2, "medium" => 0.7, "high" => 0.9, "xhigh" | "max" => 0.99,
-        x => x.parse::<f64>().unwrap_or(0.9).clamp(0.0, 0.99),
-    };
-    if v == 0.0 { "0".into() } else { format!("{v}") }
+    // the level table and the number's text are the renderer's (src/openai/render.rs), so the two cannot drift;
+    // the CLI alone also takes a bare number and falls back to the default for an unknown word
+    let e = e.trim();
+    let v = render::effort_value(e).unwrap_or_else(|| e.parse::<f64>().unwrap_or(0.9).clamp(0.0, 0.99));
+    render::format_effort(v)
 }
 
 fn first_turn(o: &Opts, user: &str) -> String {
@@ -166,8 +233,12 @@ fn run(o: &Opts) {
     let first = sess.prefill(&toks);
     let mut out = std::io::stdout();
     let mut r = Renderer::new(!o.hide_thinking, o.raw);
-    sess.generate(first, o.n, &mut sampler, |t| { if !o.quiet { r.push(&tk, t, &mut out); } true });
+    let mut ids: Vec<u32> = Vec::new();
+    sess.generate(first, o.n, &mut sampler, |t| { ids.push(t); if !o.quiet { r.push(&tk, t, &mut out); } true });
     r.end(&mut out);
+    if let Some(path) = &o.token_log {
+        if let Err(e) = openai_engine::append_token_log(path, &ids) { eprintln!("[inkling] WARN token log {path}: {e}"); }
+    }
     let s = sess.stats;
     eprintln!("\n[inkling] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s{} | {} at {} tokens",
               s.prompt_tokens, s.prompt_tokens as f64 / s.prompt_time.as_secs_f64(), s.gen_tokens, s.gen_tokens as f64 / s.gen_time.as_secs_f64(),
@@ -684,6 +755,7 @@ fn main() {
         "chat" => chat(&o),
         "multistream" => run_multistream(&o),
         "serve" => run_serve(&o),
+        "serve-openai" => run_serve_openai(&o),
         "persona-serve" => persona::run_persona_serve(&o.model, &o.eris, &o.ziz, &o.webui, &o.contexts, o.port, o.ctx),
         "persona-check" => persona::run_persona_check(&o.model, &o.eris, &o.ziz, o.ctx),
         "bench" => bench(&o),
@@ -1106,4 +1178,183 @@ fn run_serve(o: &Opts) {
         "/Users/eris/Documents/Programming/Projects/inkling-multistream/checkpoints/sft_adapter_v3_best.imsa"
     };
     webui::run_server(&eng, tk, path, o.port, o.max_kv, temp, o.seed);
+}
+
+/// `serve-openai`: the OpenAI-compatible server over the real engine (bead gj36.2.14). The HTTP side starts first so
+/// `/health` answers 503 while the engine thread loads the model; the factory loads it there (Metal objects stay on the
+/// thread that made them), publishes the tokenizer, and only then marks the server loaded.
+fn run_serve_openai(o: &Opts) {
+    use openai_engine::RealEngine;
+    use openai_launch::{check_model_file, wire, LaunchOptions};
+
+    if let Err(e) = check_model_file(&o.model) { eprintln!("[inkling] error: {e}"); std::process::exit(1) }
+    let w = wire(&LaunchOptions {
+        model: o.model.clone(), model_name: o.model_name.clone(), ctx: o.ctx, effort: o.effort.clone(), host: o.host.clone(),
+        port: o.port, token_log: o.token_log.clone(), seed: o.seed,
+    }).unwrap_or_else(|e| { eprintln!("[inkling] error: {e}"); std::process::exit(2) });
+    let (model, ctx, loaded, tk, real_opts) = (o.model.clone(), o.ctx, w.state.clone(), w.tk.clone(), w.real);
+    let server = openai_server::spawn_with(w.cfg, w.state, w.prompts, move || {
+        let t0 = std::time::Instant::now();
+        eprintln!("[inkling] loading {model} (context {ctx})");
+        // dense fp16 K/V: the third argument is kv8, and the disk tier and the sparse pool are not built at all
+        let eng = Engine::load_with(&model, ctx, false);
+        let real = match RealEngine::new(eng, tk, real_opts) {
+            Ok(r) => r,
+            Err(e) => { eprintln!("[inkling] error: {e}"); std::process::exit(1) }
+        };
+        loaded.set_loaded(true);
+        eprintln!("[inkling] model loaded in {:.1} s", t0.elapsed().as_secs_f64());
+        Box::new(real)
+    });
+    let server = match server {
+        Ok(s) => s,
+        Err(e) => { eprintln!("[inkling] error: cannot listen on {}:{}: {e}", o.host, o.port); std::process::exit(1) }
+    };
+    if let Some(warning) = openai_launch::host_warning(server.local_addr().ip()) { eprintln!("[inkling] {warning}"); }
+    eprintln!("[inkling] {}", openai_launch::listening_line(server.local_addr(), &o.model_name, w.effort));
+    loop { std::thread::park(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_args(args: &[&str]) -> Result<(String, Opts), String> {
+        match parse_from(args.iter().map(|s| s.to_string()), "/home/u")? {
+            Parsed::Command(c, o) => Ok((c, o)),
+            Parsed::Help => Err("help".into()),
+        }
+    }
+
+    fn serve(args: &[&str]) -> Result<Opts, String> {
+        let mut v = vec!["serve-openai"];
+        v.extend_from_slice(args);
+        parse_args(&v).map(|(c, o)| { assert_eq!(c, "serve-openai"); o })
+    }
+
+    #[test]
+    fn serve_openai_defaults() {
+        let o = serve(&["-m", "/m.gguf"]).unwrap();
+        assert_eq!(o.model, "/m.gguf");
+        assert_eq!(o.ctx, 131072);
+        assert_eq!(o.host, "127.0.0.1");
+        assert_eq!(o.effort, "0.9");
+        assert_eq!(o.model_name, "inkling-2-mini");
+        assert_eq!(o.token_log, None);
+        assert!(!o.kv8 && !o.kv_disk);
+    }
+
+    #[test]
+    fn serve_openai_takes_every_flag() {
+        let o = serve(&["-m", "/m.gguf", "-c", "65000", "--port", "9100", "--host", "0.0.0.0", "--effort", "low", "--model-name", "x", "--token-log", "/t.log", "--seed", "5"]).unwrap();
+        assert_eq!(o.ctx, 65024, "rounded up to a multiple of 64, as for the other commands");
+        assert_eq!((o.port, o.host.as_str(), o.effort.as_str(), o.model_name.as_str()), (9100, "0.0.0.0", "low", "x"));
+        assert_eq!(o.token_log.as_deref(), Some("/t.log"));
+        assert_eq!(o.seed, 5);
+    }
+
+    #[test]
+    fn an_explicit_context_survives_the_default() {
+        // -c 16384 equals the generic default; it must still not be replaced by 131072
+        assert_eq!(serve(&["-c", "16384"]).unwrap().ctx, 16384);
+        assert_eq!(serve(&["--ctx", "262080"]).unwrap().ctx, 262080);
+    }
+
+    #[test]
+    fn serve_openai_refuses_a_context_the_dense_cache_cannot_address() {
+        let cap = engine::max_dense_ctx();
+        assert_eq!(serve(&["-c", &cap.to_string()]).unwrap().ctx, cap, "the cap itself is served");
+        for bad in [cap + 1, cap + 64, 262144, 524288, 1 << 30] {
+            let e = serve(&["-c", &bad.to_string()]).unwrap_err();
+            assert!(e.contains("--ctx") && e.contains(&cap.to_string()), "{bad}: {e}");
+        }
+        assert!(serve(&["-c", "0"]).is_err());
+        // the other commands keep their own behaviour: the cap is serve-openai's
+        assert_eq!(parse_args(&["run", "-c", "524288"]).unwrap().1.ctx, 524288);
+    }
+
+    #[test]
+    fn serve_openai_refuses_kv8_and_kv_disk() {
+        let e = serve(&["--kv8"]).unwrap_err();
+        assert!(e.contains("--kv8"), "{e}");
+        let e = serve(&["--kv-disk"]).unwrap_err();
+        assert!(e.contains("--kv-disk"), "{e}");
+        // whichever order they come in
+        assert!(serve(&["--kv-disk", "-c", "4096", "--kv8"]).is_err());
+    }
+
+    #[test]
+    fn serve_openai_refuses_the_flags_that_belong_to_run_instead_of_ignoring_them() {
+        for args in [&["--temp", "0.5"][..], &["--top-p", "0.9"], &["--top-k", "40"], &["-n", "100"], &["--system", "be brief"], &["--greedy"], &["-p", "hi"], &["--raw"], &["--hide-thinking"], &["-q"]] {
+            let e = serve(args).unwrap_err();
+            assert!(e.contains(args[0]) && e.contains("not accepted"), "{args:?}: {e}");
+        }
+        // all of them are named, in the order given
+        let e = serve(&["-n", "9", "--temp", "0", "--system", "x"]).unwrap_err();
+        assert!(e.contains("-n, --temp, --system"), "{e}");
+        // what serve-openai does take is untouched
+        assert!(serve(&["--seed", "3", "--effort", "low", "-c", "4096", "--token-log", "/t", "--host", "0.0.0.0", "--port", "1"]).is_ok());
+        // and the other commands still take them
+        let (_, o) = parse_args(&["run", "--temp", "0.5", "--top-p", "0.9", "--top-k", "40", "-n", "100", "--system", "s", "-p", "hi"]).unwrap();
+        assert_eq!((o.temp, o.top_p, o.top_k, o.n, o.system.as_str()), (0.5, 0.9, 40, 100, "s"));
+    }
+
+    #[test]
+    fn serve_openai_keeps_8765_as_its_default_port() {
+        assert_eq!(serve(&[]).unwrap().port, 8765);
+        assert_eq!(serve(&["--port", "8086"]).unwrap().port, 8086, "the keepalive passes its own");
+        assert_eq!(serve(&["--port", "0"]).unwrap().port, 0);
+    }
+
+    #[test]
+    fn the_other_commands_still_take_kv8_and_kv_disk_and_keep_their_defaults() {
+        let (c, o) = parse_args(&["run", "--kv8", "--kv-disk", "-p", "hi"]).unwrap();
+        assert_eq!(c, "run");
+        assert!(o.kv8 && o.kv_disk);
+        assert_eq!((o.ctx, o.effort.as_str(), o.port), (16384, "high", 8765));
+        assert_eq!(o.prompt, "hi");
+    }
+
+    #[test]
+    fn parsing_sets_no_globals() {
+        let _ = parse_args(&["run", "--kv8", "--kv-disk"]).unwrap();
+        assert!(!engine::KV8.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!engine::KV_DISK.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn token_log_is_a_flag_of_run_too() {
+        let (_, o) = parse_args(&["run", "-p", "x", "--token-log", "/t.log"]).unwrap();
+        assert_eq!(o.token_log.as_deref(), Some("/t.log"));
+        let (_, o) = parse_args(&["run", "-p", "x"]).unwrap();
+        assert_eq!(o.token_log, None);
+    }
+
+    #[test]
+    fn bad_values_are_reported_not_panicked() {
+        assert!(serve(&["--port", "http"]).unwrap_err().contains("--port"));
+        assert!(serve(&["--port"]).unwrap_err().contains("missing value for --port"));
+        assert!(serve(&["--bogus"]).unwrap_err().contains("unknown option --bogus"));
+        assert!(serve(&["--effort", "extreme"]).unwrap_err().contains("--effort"));
+        assert!(serve(&["--effort", "1.5"]).is_err());
+        assert!(serve(&["--host", "localhost"]).unwrap_err().contains("--host"));
+        assert!(serve(&["--model-name", ""]).is_err());
+    }
+
+    #[test]
+    fn effort_flag_levels_and_numbers_both_reach_the_renderer_default() {
+        // the flag value the server hands to the renderer as the default effort
+        let eff = |args: &[&str]| convert::parse_effort_flag(&serve(args).unwrap().effort).unwrap();
+        assert_eq!(eff(&[]), 0.9);
+        assert_eq!(eff(&["--effort", "none"]), 0.0);
+        assert_eq!(eff(&["--effort", "0.5"]), 0.5);
+        assert_eq!(eff(&["--effort", "xhigh"]), 0.99);
+    }
+
+    #[test]
+    fn help_and_no_command() {
+        assert!(matches!(parse_from(["run", "-h"].map(String::from), "/h"), Ok(Parsed::Help)));
+        let (c, _) = parse_args(&[]).unwrap();
+        assert_eq!(c, "help");
+    }
 }

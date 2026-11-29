@@ -1,0 +1,1 @@
+{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"","function":{"name":"empty_type","description":"d","parameters":{"type":"object"}}},{"name":"list_params","description":"d","parameters":[1,{"b":1,"a":2}]},{"name":"zero_params","parameters":0}]}

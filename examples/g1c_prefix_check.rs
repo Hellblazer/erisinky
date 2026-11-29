@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! G1c harness (RDR-017 §P1, bead gj36.2.15): does decoding after an incremental prefill through the prefix cache,
+//! with one forced rollback, agree with decoding after a cold prefill of the same final prompt?
+//!
+//! ```text
+//! g1c_prefix_check -m MODEL.gguf [--run tests/fixtures/qwen-code-0.15.6/run-2.jsonl] [--n 64] [--edit-before 6]
+//!                  [--ctx 131072] [--effort 0.9] [--self | --control]
+//! ```
+//!
+//! One engine is loaded, once, and both paths run on it one after the other.
+//!
+//! * Path B (reference), cold: `EngineCtx::reset` (zeroes the conv state) and a prefill of the final prompt from
+//!   position 0, which overwrites the K/V rows and the sliding-window ring slots the prompt covers. Nothing the
+//!   engine held before is read: full attention reads positions below `n_past` and the ring slot of a position is
+//!   rewritten when that position is. The first B pass runs on a freshly loaded engine, so it is cold in the plain
+//!   sense; the second B pass runs after other work on the same engine, and the check that it reproduces the first
+//!   bit for bit is what shows `reset` plus a prefill from 0 leaves no old state behind ("B vs B'", below).
+//! * Path A, incremental: every request of the capture goes through `convert::prompt_tokens_with` and
+//!   `PrefixCache::prepare_guarded` with the real `EngineCtx`, which prefills only what the cache decides. The
+//!   assistant turn that request `--edit-before` carries over from the request before it is edited (a marker is put
+//!   in front of its text) in that request and every later one, so the request leaves the committed list inside a
+//!   committed turn and the cache has to roll back. The final prompt of A is the edited final request; B prefills the
+//!   same token list.
+//! * Comparison: B decodes `--n` greedy tokens (one `Engine::step` each, so the logits are read per position). The
+//!   same tokens are then teacher-forced through B again (cold) and through A, from A's own state after its
+//!   incremental prefill, with no re-prefill. Position `i` compares the logits that predict token `i`: position 0 is
+//!   the state right after the prompt, position `i` the state after `i` forced tokens. KL is KL(B || A) on the
+//!   softcapped logits (`logit_compare`, the formula of `inkling check --ref`).
+//!
+//! Modes: default runs B, B', A and compares B' with A; it stops with exit 1 first when B and B' are not identical,
+//! since a cold prefill that does not reproduce cannot be the reference. `--self` runs only B and B' and requires 64/64 and KL 0
+//! (the comparison cannot pass vacuously: it first compares B with the same array, then with a second, independent
+//! pass). `--control` is the default run with `restore` turned into a no-op, so a rollback keeps the recurrent state
+//! of the longer prompt: a corrupted path A that the comparison has to see.
+//!
+//! Exit status: 0 when the run's expectation holds (default: the forced rollback happened and the G1c criterion is
+//! met; `--self`: identical; `--control`: the corruption was seen), else 1. A default run is not the gate: the gate is
+//! bead gj36.2.20.
+
+#[allow(dead_code)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+use inkling::engine::{Engine, EXT};
+use inkling::openai::convert::prompt_tokens_with;
+use inkling::openai::engine_api::{argmax, CtxError, EngineContext, EngineCtx, RealSnapshot, SharedTokenizer};
+use inkling::openai::logit_compare::{argmax_capped, compare, Comparison, G1C_MAX_DISAGREE, G1C_MAX_WORST_KL};
+use inkling::openai::prefix::{common_prefix, PrefixCache, PrefixReport, PrefixStats};
+use inkling::openai::request::{parse_chat_request, ChatRequest, Content, Role};
+use inkling::tokenizer::Tokenizer;
+use std::cell::RefCell;
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+const EDIT_MARK: &str = "[edited] ";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Normal,
+    SelfCheck,
+    Control,
+}
+
+struct Opts {
+    model: String,
+    run: String,
+    n: usize,
+    edit_before: usize,
+    ctx: usize,
+    effort: f64,
+    mode: Mode,
+}
+
+fn usage() -> ! {
+    eprintln!("usage: g1c_prefix_check -m MODEL.gguf [--run FILE.jsonl] [--n 64] [--edit-before 6] [--ctx 131072] [--effort 0.9] [--self | --control]");
+    std::process::exit(2)
+}
+
+fn parse_opts() -> Opts {
+    let mut o = Opts {
+        model: String::new(),
+        run: "tests/fixtures/qwen-code-0.15.6/run-2.jsonl".into(),
+        n: 64,
+        edit_before: 6,
+        ctx: 131072,
+        effort: 0.9,
+        mode: Mode::Normal,
+    };
+    let mut a = std::env::args().skip(1);
+    while let Some(k) = a.next() {
+        let val = |a: &mut std::iter::Skip<std::env::Args>| a.next().unwrap_or_else(|| usage());
+        match k.as_str() {
+            "-m" | "--model" => o.model = val(&mut a),
+            "--run" => o.run = val(&mut a),
+            "--n" => o.n = val(&mut a).parse().unwrap_or_else(|_| usage()),
+            "--edit-before" => o.edit_before = val(&mut a).parse().unwrap_or_else(|_| usage()),
+            "--ctx" => o.ctx = val(&mut a).parse().unwrap_or_else(|_| usage()),
+            "--effort" => o.effort = val(&mut a).parse().unwrap_or_else(|_| usage()),
+            "--self" => o.mode = Mode::SelfCheck,
+            "--control" => o.mode = Mode::Control,
+            _ => usage(),
+        }
+    }
+    if o.model.is_empty() || o.n < 2 || o.edit_before < 2 {
+        usage();
+    }
+    o
+}
+
+/// The assistant message of request `before - 1` (1-based `before`: the request before the edited one) that carries
+/// text, the last such one: the turn the client sent back last. Returns its index in the message list.
+fn target_message(reqs: &[ChatRequest], before: usize) -> Result<usize, String> {
+    let prev = &reqs[before - 2];
+    prev.messages
+        .iter()
+        .rposition(|m| m.role == Role::Assistant && matches!(&m.content, Content::Text(s) if !s.is_empty()))
+        .ok_or_else(|| format!("request {} has no assistant message with text", before - 1))
+}
+
+/// Put `EDIT_MARK` in front of message `m`'s text in request `before` and every later request. Each of them must
+/// carry the same message at that index (the capture's requests extend one another), so the conversation stays
+/// consistent after the edit. Returns the edited text's original length.
+fn force_edit(reqs: &mut [ChatRequest], before: usize, m: usize) -> Result<usize, String> {
+    let original = match &reqs[before - 2].messages[m].content {
+        Content::Text(s) => s.clone(),
+        _ => unreachable!("target_message picked a text message"),
+    };
+    for (j, r) in reqs.iter_mut().enumerate().skip(before - 1) {
+        let msg = r.messages.get_mut(m).ok_or_else(|| format!("request {} has no message {m}", j + 1))?;
+        match &mut msg.content {
+            Content::Text(s) if *s == original && msg.role == Role::Assistant => *s = format!("{EDIT_MARK}{s}"),
+            _ => return Err(format!("request {} does not carry the same assistant turn at message {m}", j + 1)),
+        }
+    }
+    Ok(original.len())
+}
+
+/// `n` positions of logits and the tokens that were forced or chosen. `forced = None`: greedy, each token the argmax
+/// of the logits before it. `forced = Some(t)`: those tokens. Position `i` is the logits that predict token `i`, so
+/// position 0 is the engine's logits as they stand now (`n_past` tokens fed), and `n - 1` steps follow.
+/// `n_past` is where the engine's next token goes.
+fn positions(eng: &Engine, n_past: usize, n: usize, forced: Option<&[u32]>) -> (Vec<u32>, Vec<Vec<f32>>) {
+    let cap = eng.softcap;
+    let mut toks = Vec::with_capacity(n);
+    let mut logits = Vec::with_capacity(n);
+    eng.release_batch(); // the prefill arena is not needed while stepping (`Session::generate` does the same)
+    logits.push(eng.logits().to_vec());
+    for i in 0..n {
+        let t = forced.map_or_else(|| argmax_capped(&logits[i], cap), |f| f[i]);
+        toks.push(t);
+        if i + 1 == n {
+            break;
+        }
+        let pos = n_past + i;
+        eng.set_tokens(pos, &[t]);
+        eng.gen_reserve(pos);
+        let cb = eng.step(pos, true, false);
+        eng.wait_step(&cb);
+        logits.push(eng.logits().to_vec());
+    }
+    (toks, logits)
+}
+
+/// Path B: a cold prefill of `ids` from position 0, then `positions`.
+fn path_b(ctx: &mut EngineCtx, ids: &[u32], n: usize, forced: Option<&[u32]>) -> Result<(Vec<u32>, Vec<Vec<f32>>), CtxError> {
+    ctx.reset();
+    ctx.prefill(ids, 0)?;
+    assert_eq!(ctx.n_past(), ids.len());
+    Ok(positions(ctx.engine(), ids.len(), n, forced))
+}
+
+/// `EngineContext` over `EngineCtx` whose `restore` does nothing: a rollback then truncates the position but keeps
+/// the conv state and the window ring of the longer prompt. This is the bug the cache exists to avoid; `--control`
+/// uses it to show the comparison can see it.
+struct NoRestore<'a>(&'a mut EngineCtx);
+
+impl EngineContext for NoRestore<'_> {
+    type Snapshot = RealSnapshot;
+    fn reset(&mut self) {
+        self.0.reset()
+    }
+    fn prefill(&mut self, toks: &[u32], from: usize) -> Result<(), CtxError> {
+        self.0.prefill(toks, from)
+    }
+    fn snapshot(&mut self) -> Result<RealSnapshot, CtxError> {
+        self.0.snapshot()
+    }
+    fn restore(&mut self, _: &RealSnapshot) -> Result<(), CtxError> {
+        Ok(())
+    }
+    fn truncate(&mut self, n_past: usize) {
+        self.0.truncate(n_past)
+    }
+    fn first_token(&self) -> Result<u32, CtxError> {
+        self.0.first_token()
+    }
+}
+
+struct Replay {
+    reports: Vec<PrefixReport>,
+    lines: Vec<String>,
+    stats: PrefixStats,
+    committed: Vec<u32>,
+}
+
+/// Path A's prefill: each request through the cache, one after another, with no generation in between (the capture
+/// carries the assistant turns), so `finish` records an empty generation.
+fn replay<C: EngineContext<Snapshot = RealSnapshot>>(ctx: &mut C, ids: &[Vec<u32>]) -> Result<Replay, String> {
+    let lines = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = lines.clone();
+    let mut cache = PrefixCache::<RealSnapshot>::new(move |l| sink.borrow_mut().push(l.to_string()));
+    let mut reports = Vec::new();
+    for (i, req) in ids.iter().enumerate() {
+        let id = (i + 1).to_string();
+        let r = cache.prepare(ctx, &id, req).map_err(|e| format!("request {id}: prepare: {e}"))?;
+        // whatever way the request was served, the live logits are those of its last token
+        ctx.first_token().map_err(|e| format!("request {id}: first_token: {e}"))?;
+        cache.finish(&[], req.len()).map_err(|e| format!("request {id}: finish: {e}"))?;
+        reports.push(r);
+    }
+    let lines = lines.borrow().clone();
+    Ok(Replay { reports, lines, stats: cache.stats(), committed: cache.committed().to_vec() })
+}
+
+fn show(label: &str, c: &Comparison) {
+    for l in c.report().lines() {
+        println!("{label}: {l}");
+    }
+}
+
+fn lossy(tk: &Tokenizer, toks: &[u32]) -> String {
+    let bytes: Vec<u8> = toks.iter().flat_map(|&t| tk.decode_bytes(t)).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn main() -> ExitCode {
+    let o = parse_opts();
+    let t_all = Instant::now();
+
+    // The capture. Every line is one request; the body is what the client sent.
+    let text = std::fs::read_to_string(&o.run).unwrap_or_else(|e| panic!("{}: {e}", o.run));
+    let mut reqs: Vec<ChatRequest> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .enumerate()
+        .map(|(i, l)| parse_chat_request(common::body_of(l).as_bytes()).unwrap_or_else(|e| panic!("{}#{i}: {e}", o.run)))
+        .collect();
+    println!("capture {} : {} main-loop requests, edit before request {}", o.run, reqs.len(), o.edit_before);
+    assert!(reqs.len() >= 10, "the capture needs at least 10 main-loop requests");
+    assert!(o.edit_before <= reqs.len(), "--edit-before is past the last request");
+
+    // The forced divergence (path A and B both use the edited conversation).
+    let m = match target_message(&reqs, o.edit_before) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let orig_len = match force_edit(&mut reqs, o.edit_before, m) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("edit: message {m} of request {} (assistant turn, {orig_len} bytes of text) gets \"{EDIT_MARK}\" in front, in requests {}..={}", o.edit_before - 1, o.edit_before, reqs.len());
+
+    // One engine, loaded once, dense fp16 K/V as `serve-openai` runs it. The ring is grown to its final size first so
+    // every snapshot has the same length (`RealEngine::new` does the same).
+    let t0 = Instant::now();
+    let eng = Engine::load_with(&o.model, o.ctx, false);
+    let tk: SharedTokenizer = Arc::new(OnceLock::new());
+    assert!(tk.set(Tokenizer::load(&eng.g)).is_ok());
+    eng.reserve(EXT.min(o.ctx), false);
+    let cap = eng.softcap;
+    let mut ctx = EngineCtx::new(eng, tk.clone());
+    eprintln!("[g1c] engine loaded in {:.1}s (model {})", t0.elapsed().as_secs_f64(), o.model);
+    let tkr = tk.get().unwrap();
+
+    let ids: Vec<Vec<u32>> = reqs.iter().enumerate().map(|(i, r)| prompt_tokens_with(tkr, r, Some(o.effort)).unwrap_or_else(|e| panic!("request {}: {e}", i + 1))).collect();
+    let fin = ids.last().unwrap().clone();
+    println!("prompt tokens per request: {:?}", ids.iter().map(Vec::len).collect::<Vec<_>>());
+    assert!(fin.len() + o.n + 2 < o.ctx, "the final prompt and {} tokens do not fit --ctx {}", o.n, o.ctx);
+    assert!(fin.len() > EXT, "the final prompt must be longer than the {EXT}-token window, or a cold start could not be told from a stale ring");
+    let (a, b) = (&ids[o.edit_before - 2], &ids[o.edit_before - 1]);
+    let before = &ids[o.edit_before.saturating_sub(3)];
+    println!(
+        "request {} leaves request {}'s prompt at token {} of {} (request {}'s prompt ends at {})",
+        o.edit_before,
+        o.edit_before - 1,
+        common_prefix(a, b),
+        a.len(),
+        o.edit_before - 2,
+        before.len()
+    );
+
+    // Path B, first pass: greedy decode on a cold engine.
+    let t0 = Instant::now();
+    let (toks, lb1) = path_b(&mut ctx, &fin, o.n, None).expect("path B prefill");
+    eprintln!("[g1c] B: cold prefill of {} tokens + {} decode steps in {:.1}s", fin.len(), o.n, t0.elapsed().as_secs_f64());
+    println!("B greedy continuation ({} tokens): {:?}", toks.len(), lossy(tkr, &toks));
+
+    println!("--- non-vacuity: B vs B (the same logits)");
+    let same = compare(&lb1, &lb1, cap);
+    show("B vs B", &same);
+
+    // Path B, second pass: reset, a prefill from 0, the same tokens forced. This is path B's reference.
+    let t0 = Instant::now();
+    let (toks2, lb) = path_b(&mut ctx, &fin, o.n, Some(&toks)).expect("path B' prefill");
+    eprintln!("[g1c] B': cold prefill again + {} forced steps in {:.1}s", o.n, t0.elapsed().as_secs_f64());
+    assert_eq!(toks2, toks);
+    println!("--- B vs B' (a second cold prefill after reset, same tokens forced)");
+    let bb = compare(&lb1, &lb, cap);
+    show("B vs B'", &bb);
+
+    if o.mode == Mode::SelfCheck {
+        let ok = same.identical() && bb.identical() && same.agree() == o.n && bb.agree() == o.n;
+        println!("self check: {}", if ok { "PASS (identical)" } else { "FAIL" });
+        eprintln!("[g1c] done in {:.1}s", t_all.elapsed().as_secs_f64());
+        return if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
+
+    // B and B' are the same cold prefill twice, with other work on the engine in between: they must agree exactly, or
+    // `reset` plus a prefill from 0 leaves old state behind and B is not a reference. The default and control runs
+    // stop here when they do not, instead of comparing A with a reference that moves.
+    if !bb.identical_over(o.n) {
+        println!("harness invalid: B and B' differ ({} of {} argmax equal, worst KL {:.3e}); a cold prefill is not reproducible, so it cannot be the reference", bb.agree(), o.n, bb.kl_worst().0);
+        return ExitCode::FAILURE;
+    }
+
+    // Path A: the capture through the prefix cache, from a cold context, then the same tokens forced from A's own
+    // state. Nothing is prefilled again after the replay.
+    let t0 = Instant::now();
+    ctx.reset();
+    let rep = if o.mode == Mode::Control { replay(&mut NoRestore(&mut ctx), &ids) } else { replay(&mut ctx, &ids) };
+    let rep = match rep {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("path A replay failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    eprintln!("[g1c] A: replay of {} requests in {:.1}s", ids.len(), t0.elapsed().as_secs_f64());
+    println!("--- path A: prefix cache, request by request{}", if o.mode == Mode::Control { " (CONTROL: restore is a no-op)" } else { "" });
+    for l in &rep.lines {
+        println!("[prefix] {l}");
+    }
+    let s = rep.stats;
+    println!("prefix stats: requests={} cold_starts={} rollbacks={} exact_restores={} full_reprefills={}", s.requests, s.cold_starts, s.rollbacks, s.exact_restores, s.full_reprefills);
+    assert_eq!(rep.committed, fin, "A's committed list is not the final prompt");
+    let forced_rb = rep.reports[o.edit_before - 1].rollback;
+    let rollback_ok = forced_rb.is_some() && s.rollbacks == 1 && s.full_reprefills == 0 && rep.reports.iter().enumerate().all(|(i, r)| (i == o.edit_before - 1) == r.rollback.is_some());
+    match forced_rb {
+        Some(d) => println!("forced rollback: request {} rolled back {d} tokens: {}", o.edit_before, rep.lines[o.edit_before - 1]),
+        None => println!("forced rollback: NOT HAPPENED at request {}: {}", o.edit_before, rep.lines[o.edit_before - 1]),
+    }
+    if !rollback_ok {
+        println!("harness invalid: expected exactly one rollback, at request {}, and no full re-prefill", o.edit_before);
+        return ExitCode::FAILURE;
+    }
+
+    let t0 = Instant::now();
+    let (_, la) = positions(ctx.engine(), fin.len(), o.n, Some(&toks));
+    eprintln!("[g1c] A: {} forced steps in {:.1}s", o.n, t0.elapsed().as_secs_f64());
+    // the logits A starts from are the ones its last prefill left; its first greedy token must be B's first token
+    println!("A's position-0 argmax {} / B's first token {}", argmax(&la[0].iter().map(|&x| inkling::openai::logit_compare::softcap(x, cap)).collect::<Vec<_>>()), toks[0]);
+
+    println!("--- B' (reference) vs A, KL(B||A), {} positions", o.n);
+    let c = compare(&lb, &la, cap);
+    show("B vs A", &c);
+    for (i, p) in c.per_pos.iter().enumerate().filter(|(_, p)| p.ref_argmax != p.other_argmax) {
+        println!("  disagree at pos {i}: B {} ({:?}) A {} ({:?}) KL {:.3e}", p.ref_argmax, lossy(tkr, &[p.ref_argmax]), p.other_argmax, lossy(tkr, &[p.other_argmax]), p.kl);
+    }
+    let met = c.meets_g1c();
+    println!(
+        "G1c criterion (at most {G1C_MAX_DISAGREE} disagreeing of {}, worst KL <= {G1C_MAX_WORST_KL}): {}",
+        o.n,
+        if met { "MET" } else { "NOT MET" }
+    );
+    eprintln!("[g1c] done in {:.1}s", t_all.elapsed().as_secs_f64());
+    match o.mode {
+        Mode::Control => {
+            let seen = !met || !c.identical();
+            println!("control: corruption {}", if !met { "SEEN (criterion not met)" } else if seen { "seen only as a non-zero KL" } else { "NOT SEEN" });
+            if seen {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        _ => {
+            if met {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
