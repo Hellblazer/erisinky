@@ -27,8 +27,9 @@
 //! tokens parsed, for the diagnostic window. Because equal text plus shared boundaries makes the id comparison
 //! hold by construction, a fixture passes only if two more things hold: with no control literal in any message
 //! text, the segmented ids equal the reference text encoded whole with control tokens parsed (what the earlier
-//! harness compared); with one (a "hostile" fixture) the segmented ids must contain fewer control tokens than
-//! the whole-string encoding, so the policy is exercised and visible.
+//! harness compared); with one (a "hostile" fixture) the segmented ids must contain exactly the whole-string
+//! encoding's control tokens less the ones the fixture's own strings plant (counted from the fixture JSON, not
+//! the render), so the policy is exercised, visible and independent of the segmentation under test.
 //!
 //! One line per fixture: `<fixture> PASS`, or `<fixture> FAIL first_diff=<idx>` followed by indented lines with
 //! both id windows. A length mismatch with equal prefix is a diff at `min(len)`. A fixture the Rust renderer
@@ -43,7 +44,7 @@
 mod common;
 
 use inkling::gguf::Gguf;
-use inkling::multistream::parse_json;
+use inkling::multistream::{parse_json, JVal};
 use inkling::openai::render::render_segments;
 use inkling::openai::convert::render_prompt_segments;
 use inkling::openai::render::{segments_text, tokenize_segments, Segment};
@@ -100,6 +101,19 @@ fn n_special(tk: &Tokenizer, ids: &[u32]) -> usize {
 /// True if a message-text segment holds a literal that would be a control token if parsed.
 fn is_hostile(tk: &Tokenizer, segs: &[Segment]) -> bool {
     segs.iter().any(|s| matches!(s, Segment::Body(b) if n_special(tk, &tk.encode(b, true)) > 0))
+}
+
+/// Control tokens that the fixture's own strings (every JSON key and string value, so message text, argument
+/// strings and tool declarations) would become if parsed: counted from the fixture, not from the render, so it
+/// does not depend on how the render was segmented. A hostile fixture is written so that each such string
+/// reaches the prompt exactly once.
+fn planted_specials(tk: &Tokenizer, v: &JVal) -> usize {
+    match v {
+        JVal::Str(s) => n_special(tk, &tk.encode(s, true)),
+        JVal::Arr(a) => a.iter().map(|x| planted_specials(tk, x)).sum(),
+        JVal::Obj(p) => p.iter().map(|(k, x)| n_special(tk, &tk.encode(k, true)) + planted_specials(tk, x)).sum(),
+        _ => 0,
+    }
 }
 
 /// `reference` cut at the segment boundaries of `segs` (whose text equals `reference`) and tokenized per kind.
@@ -213,8 +227,14 @@ fn main() -> ExitCode {
         // the reference ids: its own text cut at the Rust segment boundaries when the texts agree
         let (b, why) = if rust_text == reference {
             let b = tokenize_like(&tk, &segs, &reference);
-            let why = if host {
-                (n_special(&tk, &a) >= n_special(&tk, &whole_ref)).then_some("hostile_not_defused")
+            let planted = parse_json(&body).map(|d| planted_specials(&tk, &d)).unwrap_or(0);
+            let why = if host || planted > 0 {
+                // the control tokens of the segmented ids are the whole text's less the ones the messages planted
+                if (planted > 0) != host {
+                    Some("hostile_fixture_and_render_disagree")
+                } else {
+                    (n_special(&tk, &a) + planted != n_special(&tk, &whole_ref)).then_some("hostile_not_defused")
+                }
             } else {
                 (a != whole_ref).then_some("segmented_ids_differ_from_whole_text")
             };
