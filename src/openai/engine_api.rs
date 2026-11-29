@@ -744,7 +744,8 @@ pub const DEFAULT_TEMPERATURE: f32 = 1.0;
 pub const DEFAULT_TOP_P: f32 = 0.95;
 pub const DEFAULT_TOP_K: usize = 64;
 
-/// How one request samples: its own fields over the defaults 1.0, 0.95 and 64. `temp <= 0` is greedy.
+/// How one request samples: its own fields over the defaults 1.0, 0.95 and 64. A temperature of 0, below zero or under
+/// `sampler::GREEDY_BELOW` is greedy; a `top_k` of 0 turns the top-k cut off.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sampling {
     pub temp: f32,
@@ -760,13 +761,15 @@ impl Sampling {
         Sampling {
             temp: req.temperature.map_or(DEFAULT_TEMPERATURE, |t| t as f32),
             top_p: req.top_p.map_or(DEFAULT_TOP_P, |p| p as f32),
-            top_k: req.top_k.map_or(DEFAULT_TOP_K, |k| usize::try_from(k).unwrap_or(usize::MAX)),
+            // 0 is "off", as in llama.cpp: every token stays a candidate (`Sampler::sample`).
+            top_k: req.top_k.map_or(DEFAULT_TOP_K, |k| if k == 0 { usize::MAX } else { usize::try_from(k).unwrap_or(usize::MAX) }),
             seed: request_seed(req.seed, base_seed, id),
         }
     }
 
+    /// Temperature 0 (or under `sampler::GREEDY_BELOW`, where the softmax would overflow) decodes the argmax.
     pub fn greedy(&self) -> bool {
-        self.temp <= 0.0
+        !(self.temp >= crate::sampler::GREEDY_BELOW)
     }
 }
 
@@ -1224,6 +1227,26 @@ mod real_tests {
         assert!(g.greedy());
         // the other defaults still apply next to a temperature of 0
         assert_eq!((g.top_p, g.top_k), (0.95, 64));
+    }
+
+    #[test]
+    fn top_k_zero_means_off_as_in_llama_cpp_and_not_top_one() {
+        let off = Sampling::for_request(&req(r#", "top_k": 0"#), 1, 1);
+        assert_eq!(off.top_k, usize::MAX, "0 disables the cut");
+        assert_eq!(Sampling::for_request(&req(r#", "top_k": 1"#), 1, 1).top_k, 1);
+        assert_eq!(Sampling::for_request(&req(r#", "top_k": 40"#), 1, 1).top_k, 40);
+        assert_eq!(Sampling::for_request(&req(""), 1, 1).top_k, DEFAULT_TOP_K, "no field: the default of 64");
+    }
+
+    #[test]
+    fn a_tiny_or_subnormal_temperature_is_greedy() {
+        for t in ["1e-30", "1e-9", "1e-7", "0.0", "-0.5", "1e-300"] {
+            let s = Sampling::for_request(&req(&format!(r#", "temperature": {t}"#)), 1, 1);
+            assert!(s.greedy(), "temperature {t}");
+        }
+        for t in ["1e-6", "0.01", "1.0", "2.0"] {
+            assert!(!Sampling::for_request(&req(&format!(r#", "temperature": {t}"#)), 1, 1).greedy(), "temperature {t}");
+        }
     }
 
     #[test]

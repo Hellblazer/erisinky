@@ -66,6 +66,19 @@ pub fn wire(o: &LaunchOptions) -> Result<Wiring, String> {
     Ok(Wiring { cfg, state, prompts, tk, real, effort })
 }
 
+/// The line printed once the listener is bound. It shows the address the socket really has, so `--port 0` (a free port
+/// picked by the OS) tells the caller which one.
+pub fn listening_line(addr: SocketAddr, model_name: &str, effort: f64) -> String {
+    format!("serve-openai listening on http://{addr} (port {}, model {model_name}, effort {})", addr.port(), render::format_effort(effort))
+}
+
+/// A warning for a `--host` that is not loopback: the server has no authentication and answers anyone who can reach it.
+pub fn host_warning(ip: IpAddr) -> Option<String> {
+    (!ip.is_loopback()).then(|| {
+        format!("WARN serve-openai is bound to {ip}, which is not loopback: it has no authentication, so anything that can reach this address can use the model")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +140,18 @@ mod tests {
     fn a_bad_flag_is_an_error_not_a_panic() {
         assert!(wire(&LaunchOptions { effort: "extreme".into(), ..opts() }).err().unwrap().contains("--effort"));
         assert!(wire(&LaunchOptions { host: "localhost".into(), ..opts() }).err().unwrap().contains("--host"));
+    }
+
+    #[test]
+    fn the_listening_line_names_the_bound_port_and_a_non_loopback_host_is_warned_about() {
+        let l = listening_line("127.0.0.1:54321".parse().unwrap(), "inkling-2-mini", 0.9);
+        assert_eq!(l, "serve-openai listening on http://127.0.0.1:54321 (port 54321, model inkling-2-mini, effort 0.9)");
+        assert!(host_warning("127.0.0.1".parse().unwrap()).is_none());
+        assert!(host_warning("::1".parse().unwrap()).is_none());
+        for h in ["0.0.0.0", "192.168.1.5", "::"] {
+            let w = host_warning(h.parse().unwrap()).unwrap_or_else(|| panic!("no warning for {h}"));
+            assert!(w.starts_with("WARN") && w.contains(h) && w.contains("no authentication"), "{w}");
+        }
     }
 
     #[test]

@@ -24,7 +24,8 @@ commands:
   multistream       run 7-channel Multi-Stream inference with an .imsa adapter (-a PATH -p TEXT)
   serve             launch interactive 7-channel Multi-Stream WebUI (--adapter PATH --port 8765)
   serve-openai      OpenAI-compatible /v1/chat/completions server (-m GGUF -c 131072 --port N [--host 127.0.0.1]
-                    [--effort 0.9] [--model-name inkling-2-mini] [--token-log PATH]); dense fp16 K/V only
+                    [--effort 0.9] [--model-name inkling-2-mini] [--token-log PATH] [--seed S]); dense fp16 K/V only; --temp, --top-p,
+                    --top-k, -n, --system, -p and the other run-only flags are refused (each request carries its own)
   persona-serve     launch single-stream Dual-Persona (Eris <-> Ziz) Option B LoRA Chat WebUI
   persona-check     verify Option B Dual-Persona prefill/decode parity and sample speed
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
@@ -36,8 +37,8 @@ commands:
 options:
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
   -a, --adapter PATH  .imsa Multi-Stream adapter file (multistream/serve)
-  --port N          HTTP port (serve, serve-openai; default 8765)
-  --host ADDR       address serve-openai binds (default 127.0.0.1)
+  --port N          HTTP port (serve, serve-openai; default 8765; serve-openai prints the port it bound, so 0 picks a free one)
+  --host ADDR       address serve-openai binds (default 127.0.0.1; anything else warns: the server has no authentication)
   --model-name S    model id serve-openai reports in /v1/models and /props (default inkling-2-mini)
   --token-log PATH  append the generated token ids to PATH, one request per line, without the end-of-sampling token (run, serve-openai)
   --ticks N         max ticks for multistream CLI (default 96)
@@ -76,6 +77,8 @@ struct Opts {
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
     host: String, model_name: String, token_log: Option<String>, kv8: bool, kv_disk: bool, ctx_set: bool, effort_set: bool,
+    /// flags only `run`, `chat` and the like act on, in the order given; `serve-openai` refuses them
+    run_only: Vec<String>,
 }
 
 /// the `serve-openai` defaults (bead gj36.2.14)
@@ -117,7 +120,7 @@ fn parse_from(args: impl IntoIterator<Item = String>, home: &str) -> Result<Pars
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
                        policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64,
                        host: "127.0.0.1".into(), model_name: "inkling-2-mini".into(), token_log: None, kv8: false, kv_disk: false,
-                       ctx_set: false, effort_set: false };
+                       ctx_set: false, effort_set: false, run_only: Vec::new() };
     while let Some(a) = args.next() {
         let mut v = || args.next().ok_or_else(|| format!("missing value for {a}"));
         fn num<T: std::str::FromStr>(a: &str, s: String) -> Result<T, String> { s.parse().map_err(|_| format!("{a}: cannot read {s:?} as a number")) }
@@ -142,28 +145,28 @@ fn parse_from(args: impl IntoIterator<Item = String>, home: &str) -> Result<Pars
             "--interrupt" => o.interrupt = v()?,
             "--interrupt-at" => o.interrupt_at = num(&a, v()?)?,
             "--peer-kv" => o.peer_kv = v()?,
-            "-p" | "--prompt" => o.prompt = v()?,
-            "-f" | "--file" => { let f = v()?; o.prompt = std::fs::read_to_string(&f).map_err(|e| format!("read prompt file {f}: {e}"))?; }
+            "-p" | "--prompt" => { o.run_only.push(a.clone()); o.prompt = v()?; }
+            "-f" | "--file" => { o.run_only.push(a.clone()); let f = v()?; o.prompt = std::fs::read_to_string(&f).map_err(|e| format!("read prompt file {f}: {e}"))?; }
             "--prompts" => o.prompts_file = v()?,
             "-b" | "--batch" => o.batch = v()?,
             "--shared" => o.shared = true,
             "--independent" => o.independent = true,
             "--max-mem" => o.max_mem = Some(num(&a, v()?)?),
-            "-n" => { o.n = num(&a, v()?)?; o.n_set = true; }
+            "-n" => { o.run_only.push(a.clone()); o.n = num(&a, v()?)?; o.n_set = true; }
             "-c" | "--ctx" => { o.ctx = num::<usize>(&a, v()?)?.div_ceil(64) * 64; o.ctx_set = true; }
-            "--raw" => o.raw = true,
+            "--raw" => { o.run_only.push(a.clone()); o.raw = true; }
             "--kv8" => o.kv8 = true,
             "--kv-disk" => o.kv_disk = true,
             "--effort" => { o.effort = v()?; o.effort_set = true; }
-            "--system" => o.system = v()?,
-            "--temp" => { o.temp = num(&a, v()?)?; o.temp_set = true; }
-            "--top-p" => o.top_p = num(&a, v()?)?,
-            "--top-k" => o.top_k = num(&a, v()?)?,
+            "--system" => { o.run_only.push(a.clone()); o.system = v()?; }
+            "--temp" => { o.run_only.push(a.clone()); o.temp = num(&a, v()?)?; o.temp_set = true; }
+            "--top-p" => { o.run_only.push(a.clone()); o.top_p = num(&a, v()?)?; }
+            "--top-k" => { o.run_only.push(a.clone()); o.top_k = num(&a, v()?)?; }
             "--seed" => o.seed = num(&a, v()?)?,
-            "--greedy" => { o.temp = 0.0; o.temp_set = true; }
-            "--hide-thinking" => o.hide_thinking = true,
+            "--greedy" => { o.run_only.push(a.clone()); o.temp = 0.0; o.temp_set = true; }
+            "--hide-thinking" => { o.run_only.push(a.clone()); o.hide_thinking = true; }
             "--ref" => o.reference = v()?,
-            "-q" => o.quiet = true,
+            "-q" => { o.run_only.push(a.clone()); o.quiet = true; }
             "--stop" => o.stop = num(&a, v()?)?,
             "-h" | "--help" => return Ok(Parsed::Help),
             _ => return Err(format!("unknown option {a}")),
@@ -176,6 +179,14 @@ fn parse_from(args: impl IntoIterator<Item = String>, home: &str) -> Result<Pars
 /// serve-openai's defaults and refusals. It serves dense fp16 K/V only: the 8-bit cache is not exact, and the disk
 /// tier and the sparse pool have no snapshot or rollback behind them, so the options are refused, not ignored.
 fn serve_openai_opts(o: &mut Opts) -> Result<(), String> {
+    // Sampling, the output length and the system prompt come with each request; a flag for them would be silently
+    // ignored, so it is refused (gj36.2.16 minor).
+    if !o.run_only.is_empty() {
+        return Err(format!(
+            "serve-openai: {} not accepted: they belong to `run` and `chat`. serve-openai takes temperature, top_p, top_k, max_tokens and the system prompt from each request (--seed, --effort, --ctx stay)",
+            o.run_only.join(", ")
+        ));
+    }
     if o.kv8 { return Err("serve-openai: --kv8 is not supported (dense fp16 K/V only)".into()); }
     if o.kv_disk { return Err("serve-openai: --kv-disk is not supported (dense fp16 K/V only)".into()); }
     if !o.ctx_set { o.ctx = SERVE_OPENAI_CTX; }
@@ -1199,7 +1210,8 @@ fn run_serve_openai(o: &Opts) {
         Ok(s) => s,
         Err(e) => { eprintln!("[inkling] error: cannot listen on {}:{}: {e}", o.host, o.port); std::process::exit(1) }
     };
-    eprintln!("[inkling] serve-openai listening on http://{} (model {}, effort {})", server.local_addr(), o.model_name, render::format_effort(w.effort));
+    if let Some(warning) = openai_launch::host_warning(server.local_addr().ip()) { eprintln!("[inkling] {warning}"); }
+    eprintln!("[inkling] {}", openai_launch::listening_line(server.local_addr(), &o.model_name, w.effort));
     loop { std::thread::park(); }
 }
 
@@ -1269,6 +1281,29 @@ mod tests {
         assert!(e.contains("--kv-disk"), "{e}");
         // whichever order they come in
         assert!(serve(&["--kv-disk", "-c", "4096", "--kv8"]).is_err());
+    }
+
+    #[test]
+    fn serve_openai_refuses_the_flags_that_belong_to_run_instead_of_ignoring_them() {
+        for args in [&["--temp", "0.5"][..], &["--top-p", "0.9"], &["--top-k", "40"], &["-n", "100"], &["--system", "be brief"], &["--greedy"], &["-p", "hi"], &["--raw"], &["--hide-thinking"], &["-q"]] {
+            let e = serve(args).unwrap_err();
+            assert!(e.contains(args[0]) && e.contains("not accepted"), "{args:?}: {e}");
+        }
+        // all of them are named, in the order given
+        let e = serve(&["-n", "9", "--temp", "0", "--system", "x"]).unwrap_err();
+        assert!(e.contains("-n, --temp, --system"), "{e}");
+        // what serve-openai does take is untouched
+        assert!(serve(&["--seed", "3", "--effort", "low", "-c", "4096", "--token-log", "/t", "--host", "0.0.0.0", "--port", "1"]).is_ok());
+        // and the other commands still take them
+        let (_, o) = parse_args(&["run", "--temp", "0.5", "--top-p", "0.9", "--top-k", "40", "-n", "100", "--system", "s", "-p", "hi"]).unwrap();
+        assert_eq!((o.temp, o.top_p, o.top_k, o.n, o.system.as_str()), (0.5, 0.9, 40, 100, "s"));
+    }
+
+    #[test]
+    fn serve_openai_keeps_8765_as_its_default_port() {
+        assert_eq!(serve(&[]).unwrap().port, 8765);
+        assert_eq!(serve(&["--port", "8086"]).unwrap().port, 8086, "the keepalive passes its own");
+        assert_eq!(serve(&["--port", "0"]).unwrap().port, 0);
     }
 
     #[test]
