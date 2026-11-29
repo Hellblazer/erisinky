@@ -1,7 +1,7 @@
 use inkling::batch::{self, BatchEngine, SampleCfg};
 use inkling::engine::{self, Engine};
 use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
-use inkling::openai::{convert, engine_api as openai_engine, render, server as openai_server};
+use inkling::openai::{convert, engine_api as openai_engine, launch as openai_launch, render, server as openai_server};
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
@@ -188,23 +188,6 @@ fn serve_openai_opts(o: &mut Opts) -> Result<(), String> {
     convert::parse_effort_flag(&o.effort)?;
     o.host.parse::<std::net::IpAddr>().map_err(|_| format!("--host {:?}: not an IP address", o.host))?;
     if o.model_name.is_empty() { return Err("--model-name must not be empty".into()); }
-    Ok(())
-}
-
-/// A model path that cannot be loaded is refused before the port is bound: `Engine::load` aborts the process on a bad
-/// path, which left a listening server that answered 503 and then died (gj36.2.16 minor 4). Checks that the path is a
-/// readable file that starts with the GGUF magic.
-fn check_model_file(path: &str) -> Result<(), String> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path).map_err(|e| format!("cannot open model {path}: {e}"))?;
-    if !f.metadata().map_err(|e| format!("cannot stat model {path}: {e}"))?.is_file() {
-        return Err(format!("model {path} is not a file"));
-    }
-    let mut magic = [0u8; 4];
-    f.read_exact(&mut magic).map_err(|e| format!("cannot read model {path}: {e}"))?;
-    if &magic != b"GGUF" {
-        return Err(format!("model {path} is not a GGUF file (no GGUF magic)"));
-    }
     Ok(())
 }
 
@@ -1190,24 +1173,21 @@ fn run_serve(o: &Opts) {
 /// `/health` answers 503 while the engine thread loads the model; the factory loads it there (Metal objects stay on the
 /// thread that made them), publishes the tokenizer, and only then marks the server loaded.
 fn run_serve_openai(o: &Opts) {
-    use openai_engine::{RealEngine, RealOptions, ServerPrompts, SharedTokenizer};
-    use openai_server::{ServerConfig, StaticState};
-    use std::sync::{Arc, OnceLock};
+    use openai_engine::RealEngine;
+    use openai_launch::{check_model_file, wire, LaunchOptions};
 
     if let Err(e) = check_model_file(&o.model) { eprintln!("[inkling] error: {e}"); std::process::exit(1) }
-    let effort = convert::parse_effort_flag(&o.effort).expect("--effort was validated by parse");
-    let host: std::net::IpAddr = o.host.parse().expect("--host was validated by parse");
-    let tk: SharedTokenizer = Arc::new(OnceLock::new());
-    let state = Arc::new(StaticState::new(&o.model_name, o.ctx, &render::format_effort(effort)));
-    let prompts = Arc::new(ServerPrompts { tk: tk.clone(), default_effort: Some(effort) });
-    let cfg = ServerConfig { bind: std::net::SocketAddr::new(host, o.port), ..ServerConfig::default() };
-    let (model, ctx, token_log, seed, loaded) = (o.model.clone(), o.ctx, o.token_log.clone(), o.seed, state.clone());
-    let server = openai_server::spawn_with(cfg, state, prompts, move || {
+    let w = wire(&LaunchOptions {
+        model: o.model.clone(), model_name: o.model_name.clone(), ctx: o.ctx, effort: o.effort.clone(), host: o.host.clone(),
+        port: o.port, token_log: o.token_log.clone(), seed: o.seed,
+    }).unwrap_or_else(|e| { eprintln!("[inkling] error: {e}"); std::process::exit(2) });
+    let (model, ctx, loaded, tk, real_opts) = (o.model.clone(), o.ctx, w.state.clone(), w.tk.clone(), w.real);
+    let server = openai_server::spawn_with(w.cfg, w.state, w.prompts, move || {
         let t0 = std::time::Instant::now();
         eprintln!("[inkling] loading {model} (context {ctx})");
         // dense fp16 K/V: the third argument is kv8, and the disk tier and the sparse pool are not built at all
         let eng = Engine::load_with(&model, ctx, false);
-        let real = match RealEngine::new(eng, tk, RealOptions { token_log, seed }) {
+        let real = match RealEngine::new(eng, tk, real_opts) {
             Ok(r) => r,
             Err(e) => { eprintln!("[inkling] error: {e}"); std::process::exit(1) }
         };
@@ -1219,7 +1199,7 @@ fn run_serve_openai(o: &Opts) {
         Ok(s) => s,
         Err(e) => { eprintln!("[inkling] error: cannot listen on {}:{}: {e}", o.host, o.port); std::process::exit(1) }
     };
-    eprintln!("[inkling] serve-openai listening on http://{} (model {}, effort {})", server.local_addr(), o.model_name, render::format_effort(effort));
+    eprintln!("[inkling] serve-openai listening on http://{} (model {}, effort {})", server.local_addr(), o.model_name, render::format_effort(w.effort));
     loop { std::thread::park(); }
 }
 
@@ -1289,22 +1269,6 @@ mod tests {
         assert!(e.contains("--kv-disk"), "{e}");
         // whichever order they come in
         assert!(serve(&["--kv-disk", "-c", "4096", "--kv8"]).is_err());
-    }
-
-    #[test]
-    fn a_model_path_that_cannot_be_loaded_is_refused_with_a_reason() {
-        let dir = std::env::temp_dir().join(format!("inkling-modelcheck-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = |n: &str| dir.join(n).to_str().unwrap().to_string();
-        assert!(check_model_file(&p("missing.gguf")).unwrap_err().contains("cannot open"));
-        assert!(check_model_file(dir.to_str().unwrap()).unwrap_err().contains("not a file"));
-        std::fs::write(p("empty.gguf"), b"").unwrap();
-        assert!(check_model_file(&p("empty.gguf")).unwrap_err().contains("cannot read"));
-        std::fs::write(p("text.gguf"), b"hello world").unwrap();
-        assert!(check_model_file(&p("text.gguf")).unwrap_err().contains("not a GGUF"));
-        std::fs::write(p("ok.gguf"), b"GGUF\x03\0\0\0").unwrap();
-        assert_eq!(check_model_file(&p("ok.gguf")), Ok(()));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

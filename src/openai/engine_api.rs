@@ -666,6 +666,14 @@ pub struct ServerPrompts {
     pub default_effort: Option<f64>,
 }
 
+impl ServerPrompts {
+    /// The text of the prompt the server would tokenize for `req`, with the server's default effort applied. Needs no
+    /// tokenizer, so what the flags put into a prompt can be tested without the model.
+    pub fn prompt_text(&self, req: &ChatRequest) -> Result<String, ApiError> {
+        super::convert::render_prompt_segments_with(req, self.default_effort).map(|s| super::render::segments_text(&s))
+    }
+}
+
 impl PromptTokens for ServerPrompts {
     fn tokens(&self, req: &ChatRequest) -> Result<Vec<u32>, ApiError> {
         match self.tk.get() {
