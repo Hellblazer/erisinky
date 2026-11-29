@@ -60,6 +60,14 @@ pub struct EngineStats {
     pub exact_restores: usize,
     /// Requests that had to prefill everything again for want of a usable checkpoint.
     pub full_reprefills: usize,
+    /// Parked-context store (gj36.3.1, `prefix::PrefixStats`): contexts parked, swapped in, evicted and not parked.
+    pub parks: usize,
+    pub swaps: usize,
+    pub evictions: usize,
+    pub park_skips: usize,
+    /// Bytes the parked contexts hold now, and how many there are.
+    pub parked_bytes: usize,
+    pub parked_entries: usize,
 }
 
 /// What a running job sees of its client. Both methods are cheap and never block.
@@ -1321,6 +1329,12 @@ impl EngineApi for RealEngine {
             rollbacks: s.rollbacks,
             exact_restores: s.exact_restores,
             full_reprefills: s.full_reprefills,
+            parks: s.parks,
+            swaps: s.swaps,
+            evictions: s.evictions,
+            park_skips: s.park_skips,
+            parked_bytes: self.cache.parked_bytes(),
+            parked_entries: self.cache.parked_len(),
         }
     }
 

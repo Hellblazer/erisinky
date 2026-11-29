@@ -111,6 +111,10 @@ fn a_swapped_back_context_prefills_what_a_live_one_would_and_replies_the_same() 
     assert_eq!(num(&lappy, "prefilled_tokens"), num(&lappx, "prefilled_tokens"), "{lappx}\n{lappy}");
     assert_eq!((num(&lappy, "committed"), num(&lappy, "lcp")), (num(&lappx, "committed"), num(&lappx, "lcp")), "{lappy}");
     assert_eq!(appy, appx, "the swapped-back context carries on as the live one did");
+    assert!(lappy.ends_with(" swapped=yes") && lappx.ends_with(" swapped=no"), "the request line says which request swapped:\n{lappx}\n{lappy}");
+    let es = e.stats();
+    assert_eq!((es.parks, es.swaps, es.evictions, es.park_skips, es.parked_entries), (2, 1, 0, 0, 1), "/health's numbers: {es:?}");
+    assert_eq!(es.parked_bytes, e.cache().parked_bytes());
 
     // 2. a request that diverges inside the last turn (the client leaves the reasoning out of the reply it sends back):
     // a rollback to a checkpoint that came back with the context

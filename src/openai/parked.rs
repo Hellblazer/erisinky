@@ -13,7 +13,7 @@
 //! - `cks`: the live context's checkpoints at the time (the end of its current prompt and of the one before it), so
 //!   that a retry or a divergence inside the last turn still has something to restore.
 //!
-//! Size and order. An entry costs its K/V bytes plus every snapshot's bytes. The LRU keeps the sum of those at or
+//! Size and order. An entry costs its K/V bytes, its token list and every snapshot. The LRU keeps the sum of those at or
 //! under `cap` at all times: `insert` refuses an entry that would pass it, and the caller (`PrefixCache`) makes room
 //! first, by evicting the oldest. "Used" means parked: an entry's place in the order is when its conversation last
 //! gave up the live slot, and taking an entry out (a swap-in) is not a use of what is left.
@@ -25,6 +25,9 @@ use std::collections::VecDeque;
 /// it is, so a short one (the side requests of qwen-code, a title or a recap) would use about half a GiB of the cap to
 /// save under three seconds of prefill (2,048 tokens at 762 tok/s), and would push out a main conversation.
 pub const MIN_PARK_TOKENS: usize = 2048;
+
+/// Bytes a token takes in a parked context's token list.
+pub const TOKEN_BYTES: usize = std::mem::size_of::<u32>();
 
 /// A snapshot and the position it describes.
 pub struct Checkpoint<S> {
@@ -42,9 +45,9 @@ pub struct Parked<S> {
 }
 
 impl<S: SnapshotInfo> Parked<S> {
-    /// What the entry counts against the cap: the K/V copy and every snapshot.
+    /// What the entry counts against the cap: the K/V copy, the token list and every snapshot.
     pub fn size(&self) -> usize {
-        self.kv.size() + self.tip.size() + self.cks.iter().map(|c| c.snap.size()).sum::<usize>()
+        self.kv.size() + self.tokens.len() * TOKEN_BYTES + self.tip.size() + self.cks.iter().map(|c| c.snap.size()).sum::<usize>()
     }
 }
 
@@ -148,9 +151,13 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_costs_its_kv_and_every_snapshot() {
-        assert_eq!(entry(1, 100, 2).size(), 100 + 10 + 20);
-        assert_eq!(entry(1, 0, 0).size(), 10);
+    fn an_entry_costs_its_kv_its_tokens_and_every_snapshot() {
+        // `entry` holds one token: 4 bytes
+        assert_eq!(entry(1, 100, 2).size(), 100 + 4 + 10 + 20);
+        assert_eq!(entry(1, 0, 0).size(), 4 + 10);
+        let mut long = entry(1, 0, 0);
+        long.tokens = vec![0; 1000];
+        assert_eq!(long.size(), 4000 + 10, "the token list is held too, at four bytes a token");
     }
 
     #[test]
@@ -158,11 +165,11 @@ mod tests {
         let mut l = ParkedLru::new(1000);
         l.insert(entry(1, 100, 2)).ok().unwrap();
         l.insert(entry(2, 50, 0)).ok().unwrap();
-        assert_eq!((l.total(), l.len()), (130 + 60, 2));
+        assert_eq!((l.total(), l.len()), (134 + 64, 2));
         let (size, p) = l.take(0).unwrap();
-        assert_eq!((size, p.tokens[0], l.total()), (130, 1, 60));
+        assert_eq!((size, p.tokens[0], l.total()), (134, 1, 64));
         assert!(l.take(5).is_none());
-        assert_eq!(l.total(), 60);
+        assert_eq!(l.total(), 64);
     }
 
     #[test]
@@ -179,12 +186,12 @@ mod tests {
     #[test]
     fn an_insert_past_the_cap_is_refused_and_changes_nothing() {
         let mut l = ParkedLru::new(100);
-        l.insert(entry(1, 50, 0)).ok().unwrap(); // 60
-        let back = l.insert(entry(2, 40, 0)).err().expect("60 + 50 > 100"); // 50
+        l.insert(entry(1, 50, 0)).ok().unwrap(); // 64
+        let back = l.insert(entry(2, 40, 0)).err().expect("64 + 54 > 100"); // 54
         assert_eq!(back.tokens[0], 2);
-        assert_eq!((l.total(), l.len()), (60, 1));
+        assert_eq!((l.total(), l.len()), (64, 1));
         // exactly the cap is allowed
-        l.insert(entry(3, 30, 0)).ok().unwrap(); // 40
+        l.insert(entry(3, 22, 0)).ok().unwrap(); // 36
         assert_eq!(l.total(), 100);
     }
 

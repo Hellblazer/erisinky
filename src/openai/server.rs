@@ -244,6 +244,12 @@ struct EngineGauges {
     rollbacks: AtomicUsize,
     exact_restores: AtomicUsize,
     full_reprefills: AtomicUsize,
+    parks: AtomicUsize,
+    swaps: AtomicUsize,
+    evictions: AtomicUsize,
+    park_skips: AtomicUsize,
+    parked_bytes: AtomicUsize,
+    parked_entries: AtomicUsize,
 }
 
 impl StaticState {
@@ -267,24 +273,36 @@ impl StaticState {
         g.rollbacks.store(s.rollbacks, Ordering::Relaxed);
         g.exact_restores.store(s.exact_restores, Ordering::Relaxed);
         g.full_reprefills.store(s.full_reprefills, Ordering::Relaxed);
+        g.parks.store(s.parks, Ordering::Relaxed);
+        g.swaps.store(s.swaps, Ordering::Relaxed);
+        g.evictions.store(s.evictions, Ordering::Relaxed);
+        g.park_skips.store(s.park_skips, Ordering::Relaxed);
+        g.parked_bytes.store(s.parked_bytes, Ordering::Relaxed);
+        g.parked_entries.store(s.parked_entries, Ordering::Relaxed);
     }
 
     /// The body of `GET /health` once the model is loaded. `queue_depth` is the jobs waiting behind the running one.
     /// `engine_heartbeat_age_ms` is the time since the engine thread last showed life (an idle thread every
     /// `heartbeat_interval`, a running job on every delta): it grows during a prefill and when the engine hangs, and
-    /// `engine_busy` says whether a job is running. The counters are the prefix cache's (`prefix::PrefixStats`).
+    /// `engine_busy` says whether a job is running. The counters are the prefix cache's (`prefix::PrefixStats`), the park counters and the store's bytes and entries (gj36.3.1) among them.
     fn health_json(&self, queue_depth: usize) -> String {
         let g = &self.gauges;
         let e = &g.engine;
         let age = self.now_ms().saturating_sub(g.heartbeat_ms.load(Ordering::Relaxed));
         format!(
-            r#"{{"status":"ok","queue_depth":{queue_depth},"engine_busy":{},"engine_heartbeat_age_ms":{age},"committed_tokens":{},"requests":{},"rollbacks":{},"exact_restores":{},"full_reprefills":{}}}"#,
+            r#"{{"status":"ok","queue_depth":{queue_depth},"engine_busy":{},"engine_heartbeat_age_ms":{age},"committed_tokens":{},"requests":{},"rollbacks":{},"exact_restores":{},"full_reprefills":{},"parks":{},"swaps":{},"evictions":{},"park_skips":{},"parked_bytes":{},"parked_entries":{}}}"#,
             g.busy.load(Ordering::Relaxed),
             e.committed.load(Ordering::Relaxed),
             e.requests.load(Ordering::Relaxed),
             e.rollbacks.load(Ordering::Relaxed),
             e.exact_restores.load(Ordering::Relaxed),
             e.full_reprefills.load(Ordering::Relaxed),
+            e.parks.load(Ordering::Relaxed),
+            e.swaps.load(Ordering::Relaxed),
+            e.evictions.load(Ordering::Relaxed),
+            e.park_skips.load(Ordering::Relaxed),
+            e.parked_bytes.load(Ordering::Relaxed),
+            e.parked_entries.load(Ordering::Relaxed),
         )
     }
 }
@@ -2558,7 +2576,7 @@ mod tests {
         let mut cfg = test_cfg();
         cfg.heartbeat_interval = ms(50);
         let engine = Arc::new(FakeEngine::new(secs(60)));
-        engine.set_stats(EngineStats { committed_tokens: 1234, requests: 5, rollbacks: 2, exact_restores: 3, full_reprefills: 1 });
+        engine.set_stats(EngineStats { committed_tokens: 1234, requests: 5, rollbacks: 2, exact_restores: 3, full_reprefills: 1, parks: 4, swaps: 3, evictions: 2, park_skips: 1, parked_bytes: 1_234_567_890_123, parked_entries: 2 });
         let srv = start(cfg, true, engine.clone());
         let addr = srv.local_addr();
         // idle: nothing queued, the engine alive, the counters as the engine published them at start
@@ -2569,6 +2587,8 @@ mod tests {
         assert_eq!(h.get("status").unwrap().as_str(), Some("ok"));
         assert_eq!((num_of(&h, "queue_depth"), num_of(&h, "committed_tokens"), num_of(&h, "requests")), (0, 1234, 5), "{h:?}");
         assert_eq!((num_of(&h, "rollbacks"), num_of(&h, "exact_restores"), num_of(&h, "full_reprefills")), (2, 3, 1));
+        assert_eq!((num_of(&h, "parks"), num_of(&h, "swaps"), num_of(&h, "evictions"), num_of(&h, "park_skips")), (4, 3, 2, 1), "{h:?}");
+        assert_eq!((num_of(&h, "parked_bytes"), num_of(&h, "parked_entries")), (1_234_567_890_123, 2), "{h:?}");
         assert!(matches!(h.get("engine_busy"), Some(crate::multistream::JVal::Bool(false))), "{h:?}");
         assert!(num_of(&h, "engine_heartbeat_age_ms") < 250, "an idle engine ticks every 50 ms: {h:?}");
 
@@ -2596,7 +2616,7 @@ mod tests {
         let srv = start(test_cfg(), true, engine.clone());
         let addr = srv.local_addr();
         assert_eq!(num_of(&health_of(addr).1, "requests"), 0);
-        engine.set_stats(EngineStats { committed_tokens: 77, requests: 1, rollbacks: 0, exact_restores: 0, full_reprefills: 0 });
+        engine.set_stats(EngineStats { committed_tokens: 77, requests: 1, ..Default::default() });
         assert_eq!(exchange(addr, &post_chat_raw(&plain_body("A")), secs(2)).status, 200);
         wait_for("the stats to be published", || num_of(&health_of(addr).1, "committed_tokens") == 77);
         assert_eq!(num_of(&health_of(addr).1, "requests"), 1);

@@ -86,7 +86,9 @@
 //! Lines (one per action, to the `with_parking` log, in the order the actions happen; `req` is the request that
 //! caused it; `bytes` is the entry's, `total_bytes` and `entries` are the store's after the action):
 //! `park req=N tokens=T bytes=B total_bytes=B entries=E ms=M`,
-//! `swap req=N tokens=T lcp=L prefill=P bytes=B total_bytes=B entries=E` (`prefill` is what the request will prefill),
+//! `swap req=N tokens=T lcp=L prefill=P bytes=B total_bytes=B entries=E ms=M` (`prefill` is what the request will
+//! prefill; written once the swap is done, after the `park` of the context it set aside, and a swap that fails writes
+//! none),
 //! `evict req=N tokens=T bytes=B total_bytes=B entries=E`,
 //! `park_skip req=N tokens=T bytes=B cap=C reason=<short|too_big|no_logits|snapshot_failed|export_failed>`.
 //!
@@ -97,7 +99,7 @@
 //! The pure decisions (`common_prefix`, `plan`) need no engine. `PrefixCache` drives an `EngineContext`.
 
 use super::engine_api::{CtxError, EngineContext, SnapshotInfo};
-use super::parked::{Checkpoint, Parked, ParkedLru, MIN_PARK_TOKENS};
+use super::parked::{Checkpoint, Parked, ParkedLru, MIN_PARK_TOKENS, TOKEN_BYTES};
 use super::request::ApiError;
 use std::time::Instant;
 
@@ -210,6 +212,8 @@ pub struct PrefixReport {
     /// `PrefixStats::exact_restores`, so exact retries do not inflate the rollback rate (G1d).
     pub restore_exact: bool,
     pub full_reprefill: bool,
+    /// A parked context was swapped in for this request (gj36.3.1): `committed` and `lcp` are the swapped-in context's.
+    pub swapped: bool,
     pub logits: LogitsSource,
 }
 
@@ -292,6 +296,11 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         self.parked.total()
     }
 
+    /// How many contexts are parked.
+    pub fn parked_len(&self) -> usize {
+        self.parked.len()
+    }
+
     /// Token counts of the parked contexts, least recently parked first.
     pub fn parked_tokens(&self) -> Vec<usize> {
         self.parked.iter().map(|p| p.tokens.len()).collect()
@@ -364,6 +373,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
             Route::ParkThenStay => fit(0, req.len()).map_err(PrepareError::Guard)?,
             Route::Stay => {}
         }
+        let swapped = matches!(route, Route::Swap { .. });
         match route {
             Route::Swap { idx, at } => self.swap_in(ctx, idx, at, req, req_id).map_err(PrepareError::Ctx)?,
             Route::ParkThenStay => self.park_live(ctx, req_id),
@@ -389,6 +399,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
                     },
                     restore_exact: exact,
                     full_reprefill: plan == Plan::Full,
+                    swapped,
                     logits: if exact { LogitsSource::Restored } else { LogitsSource::Live },
                 };
                 self.stats.requests += 1;
@@ -466,7 +477,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         if self.parked.cap() == 0 || n == 0 {
             return None;
         }
-        let est = ctx.kv_size(n) + (1 + self.cks.len()) * ctx.snapshot_size();
+        let est = ctx.kv_size(n) + n * TOKEN_BYTES + (1 + self.cks.len()) * ctx.snapshot_size();
         let reason = if n < MIN_PARK_TOKENS {
             "short"
         } else if est > self.parked.cap() {
@@ -530,20 +541,13 @@ impl<S: SnapshotInfo> PrefixCache<S> {
     /// Make the parked context at `idx` the live one. It is taken out of the store first, so its bytes are free for the
     /// live context's entry; the live one is parked when it is worth it and its K/V is exchanged for the parked one's
     /// block by block (`exchange_kv`), then the snapshot at the parked context's end is restored: the K/V alone does not
-    /// put the conv state and the window ring back. `at` is where the plan on it starts prefilling.
+    /// put the conv state and the window ring back. `at` is where the plan on it starts prefilling. The `swap` line is
+    /// written once it has all succeeded.
     fn swap_in<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, idx: usize, at: usize, req: &[u32], req_id: &str) -> Result<(), CtxError> {
         let t0 = Instant::now();
         let (size, entry) = self.parked.take(idx).expect("the route names a held entry");
         let Parked { tokens, kv: mut in_kv, tip: in_tip, cks: in_cks } = entry;
-        let line = format!(
-            "swap req={req_id} tokens={} lcp={} prefill={} bytes={size} total_bytes={} entries={}",
-            tokens.len(),
-            common_prefix(&tokens, req),
-            req.len() - at,
-            self.parked.total(),
-            self.parked.len()
-        );
-        self.event(line);
+        let (n_in, lcp) = (tokens.len(), common_prefix(&tokens, req));
         let live_n = self.committed.len();
         let keep = match self.parkable(ctx, req_id) {
             Some(est) => self.tip(ctx, req_id, est).map(|t| {
@@ -553,6 +557,9 @@ impl<S: SnapshotInfo> PrefixCache<S> {
             None => None,
         };
         if let Err(e) = ctx.exchange_kv(&mut in_kv, if keep.is_some() { live_n } else { 0 }) {
+            // All or nothing: the engine's K/V and the copy are as they were, so the parked context is still good and
+            // goes back. The live context is forgotten, as after any engine failure.
+            let _ = self.parked.insert(Parked { tokens, kv: in_kv, tip: in_tip, cks: in_cks });
             self.invalidate();
             return Err(e);
         }
@@ -567,6 +574,14 @@ impl<S: SnapshotInfo> PrefixCache<S> {
             return Err(e);
         }
         self.stats.swaps += 1;
+        let line = format!(
+            "swap req={req_id} tokens={n_in} lcp={lcp} prefill={} bytes={size} total_bytes={} entries={} ms={}",
+            req.len() - at,
+            self.parked.total(),
+            self.parked.len(),
+            t0.elapsed().as_millis()
+        );
+        self.event(line);
         Ok(())
     }
 
@@ -1455,7 +1470,8 @@ mod composed {
 }
 
 /// Parked contexts (gj36.3.1): the swap, the LRU and the park/swap/evict lines, against `FakeContext`. Sizes are
-/// small and exact: 10 bytes of K/V a token and 100 a snapshot, so an entry is `10 * tokens + 100 * snapshots`.
+/// small and exact: 10 bytes of K/V a token, 4 of token list and 100 a snapshot, so an entry is
+/// `14 * tokens + 100 * snapshots`.
 #[cfg(test)]
 mod parked_tests {
     use super::*;
@@ -1559,7 +1575,7 @@ mod parked_tests {
     const GEN: usize = 50;
     /// An entry for a context of `n` tokens with `snaps` snapshots (the tip and the checkpoints).
     fn entry_bytes(n: usize, snaps: usize) -> usize {
-        n * KV + snaps * SNAP
+        n * (KV + std::mem::size_of::<u32>()) + snaps * SNAP
     }
 
     #[test]
@@ -1570,12 +1586,14 @@ mod parked_tests {
         assert_eq!((a1.prefilled_tokens, a1.full_reprefill), (FIRST, false), "the very first request is cold");
         let b1 = rig.turn(&mut b, FIRST, GEN);
         assert!(b1.full_reprefill && b1.prefilled_tokens == FIRST, "a conversation's first request is a full prefill");
+        assert!(!a1.swapped && !b1.swapped, "parking a context is not swapping one in");
         for round in 0..4 {
             for c in [&mut a, &mut b] {
                 let r = rig.turn(c, USER, GEN);
                 assert_eq!(r.prefilled_tokens, USER, "round {round}, conversation {}: only the new suffix is prefilled", c.id);
                 assert!(!r.full_reprefill && r.rollback.is_none() && !r.restore_exact, "round {round}: {r:?}");
                 assert_eq!(r.committed, r.lcp, "an append to the swapped-in context");
+                assert!(r.swapped, "the report says this request swapped a context in: {r:?}");
             }
         }
         let s = rig.cache.stats();
@@ -1602,8 +1620,8 @@ mod parked_tests {
 
     #[test]
     fn a_third_conversation_evicts_the_least_recently_parked_and_that_one_pays_a_full_prefill() {
-        // room for two entries of 3,0xx to 3,5xx tokens (30 to 35 KB each) and not for three
-        let cap = 72_000;
+        // room for two entries of 3,0xx to 3,5xx tokens (43 to 49 KB each) and not for three
+        let cap = 100_000;
         let mut rig = Rig::new(cap);
         let (mut a, mut b, mut c, mut d) = (Conv::new(1), Conv::new(2), Conv::new(3), Conv::new(4));
         // different sizes tell the entries apart
@@ -1630,11 +1648,11 @@ mod parked_tests {
 
     #[test]
     fn the_byte_cap_is_never_exceeded_and_an_entry_larger_than_the_cap_is_not_parked() {
-        let cap = 80_000;
+        let cap = 150_000;
         let mut rig = Rig::new(cap);
         let mut convs: Vec<Conv> = (1..=5).map(Conv::new).collect();
-        // the sizes: 4 conversations of 3-4K tokens (about 30-40 KB each) and a 9,000-token one (90 KB, over the cap)
-        let first = [3000, 3300, 9000, 3600, 4000];
+        // the sizes: 4 conversations of 3-4K tokens (about 43-56 KB each) and a 12,000-token one (169 KB, over the cap)
+        let first = [3000, 3300, 12000, 3600, 4000];
         let mut seen_peak = 0;
         // a fixed interleaving, every conversation more than once
         let order = [0, 1, 2, 3, 4, 0, 2, 1, 3, 4, 2, 0, 1, 1, 4, 3, 2, 0];
@@ -1823,10 +1841,16 @@ mod parked_tests {
         let all = rig.events();
         let (ie, ip) = (all.iter().position(|l| l.starts_with("evict ")).unwrap(), all.iter().rposition(|l| l.starts_with("park ")).unwrap());
         assert!(ie < ip, "{all:?}");
-        rig.turn(&mut b, USER, GEN); // swaps B in (B's entry is 2 snapshots again, its K/V is unchanged), parks C
+        rig.turn(&mut b, USER, GEN); // swaps B in, parks C
         let sw = rig.events_of("swap");
         let l = &sw[0];
-        assert_eq!((field(l, "tokens"), field(l, "lcp"), field(l, "prefill"), field(l, "bytes"), field(l, "total_bytes"), field(l, "entries")), (FIRST + GEN, FIRST + GEN, USER, one, 0, 0), "{l}");
+        // the swap line comes after the exchange succeeded: after the park of the context it set aside, and its totals
+        // are those of the store when the swap was done
+        assert_eq!((field(l, "tokens"), field(l, "lcp"), field(l, "prefill"), field(l, "bytes"), field(l, "total_bytes"), field(l, "entries")), (FIRST + GEN, FIRST + GEN, USER, one, one, 1), "{l}");
+        field(l, "ms");
+        let all = rig.events();
+        let (ip, isw) = (all.iter().rposition(|l| l.starts_with("park ")).unwrap(), all.iter().position(|l| l.starts_with("swap ")).unwrap());
+        assert!(ip < isw, "the context that was set aside is parked before the swap is reported: {all:?}");
     }
 
     #[test]
@@ -1847,19 +1871,90 @@ mod parked_tests {
     }
 
     #[test]
-    fn a_failed_exchange_forgets_the_live_context_and_reports_the_error() {
+    fn a_failed_exchange_forgets_the_live_context_keeps_the_parked_one_and_reports_no_swap() {
         let mut rig = Rig::new(1 << 20);
         let (mut a, mut b) = (Conv::new(1), Conv::new(2));
         rig.turn(&mut a, FIRST, GEN);
-        rig.turn(&mut b, FIRST, GEN);
+        rig.turn(&mut b, FIRST, GEN); // A parked, B live
         rig.ctx.fail_exchange(true);
         let req = a.request(USER);
         assert!(rig.cache.prepare(&mut rig.ctx, "x", &req).is_err());
-        assert!(rig.cache.committed().is_empty() && rig.cache.checkpoints().is_empty());
+        assert!(rig.cache.committed().is_empty() && rig.cache.checkpoints().is_empty(), "the live context is forgotten");
+        assert_eq!(rig.cache.parked_tokens(), vec![FIRST + GEN], "A's entry was not consumed: the exchange changed neither side");
+        assert!(rig.events_of("swap").is_empty(), "no swap happened, so none is reported: {:?}", rig.events());
+        assert_eq!(rig.cache.stats().swaps, 0);
         rig.ctx.fail_exchange(false);
-        // the next request is served: cold, with whatever the store still has
+        // A comes back from the store into the empty live context
+        let r = rig.turn(&mut a, USER, GEN);
+        assert_eq!((r.prefilled_tokens, r.swapped, r.committed), (USER, true, FIRST + GEN), "{r:?}");
+    }
+
+    #[test]
+    fn a_restore_refused_after_the_exchange_forgets_the_live_context_but_keeps_what_was_set_aside() {
+        let mut rig = Rig::new(1 << 20);
+        let (mut a, mut b) = (Conv::new(1), Conv::new(2));
+        rig.turn(&mut a, FIRST, GEN);
+        rig.turn(&mut b, FIRST, GEN); // A parked, B live
+        rig.ctx.refuse_restore(true);
+        let req = a.request(USER);
+        let e = rig.cache.prepare(&mut rig.ctx, "x", &req);
+        assert!(e.is_err(), "the tip of the parked context could not be restored");
+        // the K/V is A's and the recurrent state is B's: nothing may be trusted, and nothing is
+        assert!(rig.cache.committed().is_empty() && rig.cache.checkpoints().is_empty());
+        assert_eq!(rig.cache.stats().swaps, 0, "a swap that did not finish is not counted");
+        assert!(rig.events_of("swap").is_empty(), "{:?}", rig.events());
+        // B was copied out by the exchange before the restore failed, and that copy is intact
+        assert_eq!(rig.cache.parked_tokens(), vec![FIRST + GEN]);
+        rig.ctx.refuse_restore(false);
         let r = rig.turn(&mut b, USER, GEN);
-        assert!(r.prefilled_tokens > 0);
+        assert_eq!((r.prefilled_tokens, r.swapped), (USER, true), "B comes back from the store: {r:?}");
+    }
+
+    #[test]
+    fn a_new_conversation_the_guard_refuses_parks_nothing_and_leaves_the_live_context_alone() {
+        let mut rig = Rig::new(1 << 20);
+        let (mut a, mut b) = (Conv::new(1), Conv::new(2));
+        rig.turn(&mut a, FIRST, GEN); // live, long enough to be parked
+        let (committed, cks, events) = (rig.cache.committed().to_vec(), rig.cache.checkpoints(), rig.events().len());
+        let snapshots = rig.ctx.live_snapshots();
+        rig.ctx.clear_calls();
+        let req = b.request(FIRST); // unrelated: a full re-prefill, which would park A
+        let refuse = |_: usize, _: usize| Err(ApiError { status: 400, error_type: "invalid_request_error", message: "too long".into(), code: Some("context_length_exceeded") });
+        let e = rig.cache.prepare_guarded(&mut rig.ctx, "9", &req, &mut { refuse }).unwrap_err();
+        assert!(matches!(e, PrepareError::Guard(_)));
+        assert!(rig.ctx.calls().is_empty(), "no snapshot, no export, nothing: {:?}", rig.ctx.calls());
+        assert!(rig.cache.parked_tokens().is_empty(), "nothing parked");
+        assert_eq!((rig.cache.committed().to_vec(), rig.cache.checkpoints(), rig.events().len(), rig.ctx.live_snapshots()), (committed, cks, events, snapshots), "the live context keeps its checkpoints");
+        // asked again and accepted, the same request parks it
+        let r = rig.cache.prepare(&mut rig.ctx, "10", &req).unwrap();
+        assert!(r.full_reprefill);
+        assert_eq!(rig.cache.parked_tokens(), vec![FIRST + GEN]);
+    }
+
+    #[test]
+    fn the_context_set_aside_by_a_swap_makes_room_for_itself_when_it_is_bigger_than_the_one_taken_out() {
+        // The store holds C and B and is full. A is live and a little bigger than B. Swapping B in takes B's bytes
+        // back, which is not enough for A: C has to go. The cap leaves A's K/V and token list fitting after C but its
+        // snapshots 50 bytes short, so a room estimate without the snapshots comes out one entry short.
+        let c = entry_bytes(FIRST + GEN, 2);
+        let a_kv_only = entry_bytes(3200 + GEN, 0);
+        let mut rig = Rig::new(c + a_kv_only + SNAP / 2);
+        let (mut cc, mut b, mut a) = (Conv::new(3), Conv::new(2), Conv::new(1));
+        rig.turn(&mut cc, FIRST, GEN);
+        rig.turn(&mut b, FIRST, GEN); // parks C
+        rig.turn(&mut a, 3200, GEN); // parks B
+        assert_eq!(rig.cache.parked_tokens(), vec![FIRST + GEN, FIRST + GEN], "C and B");
+        assert!(rig.cache.parked_bytes() <= rig.cache.parked.cap());
+        let r = rig.turn(&mut b, USER, GEN); // swaps B in, sets A aside
+        assert_eq!((r.swapped, r.prefilled_tokens), (true, USER));
+        let ev = rig.events();
+        assert!(rig.events_of("park_skip").is_empty(), "A was kept: {ev:?}");
+        let evicted = rig.events_of("evict");
+        assert_eq!(evicted.len(), 1, "{ev:?}");
+        assert_eq!(field(&evicted[0], "tokens"), FIRST + GEN, "C, the oldest, made the room");
+        assert_eq!(field(&evicted[0], "total_bytes"), 0, "B was taken out of the store and C was the only one left: {ev:?}");
+        assert_eq!(rig.cache.parked_tokens(), vec![3200 + GEN], "A is parked");
+        assert_eq!(rig.cache.stats().park_skips, 0);
     }
 
     #[test]
