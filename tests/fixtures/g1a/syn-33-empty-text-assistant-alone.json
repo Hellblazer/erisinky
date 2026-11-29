@@ -1,0 +1,1 @@
+{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":""},{"role":"user","content":"next"},{"role":"assistant","content":null},{"role":"user","content":"again"}],"tools":[{"type":"function","function":{"name":"read_file","description":"Reads a file.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]}

@@ -22,8 +22,15 @@ Inputs to T, per fixture (all of it documented in tests/fixtures/g1a/README.md):
     string, so each non-empty one is json.loads()ed into a dict first. The Rust request
     path does the same parse (src/openai/request.rs).
   * `tools`: passed unchanged (T reads `tool.function` or the bare form itself).
-  * `reasoning_effort`: passed as a template variable only when the fixture has it.
+  * `reasoning_effort`: passed as a template variable only when the fixture has a non-null one, else
+    `reasoning.effort` when that is a non-null string (the request parser's alias).
+  * an assistant message's `reasoning` is `reasoning_content` when it has no non-null
+    `reasoning_content` (the request parser's alias; T reads only `reasoning_content`).
   * `add_generation_prompt=False`: T has no generation prompt.
+
+A fixture whose name contains `refused` is one T must refuse (`raise_exception`): its reference is the
+message, written to `<fixture>.err` (no `.txt`), and the Rust side must refuse with the same message. A
+`refused` fixture that renders, or any other fixture that raises, is a failure.
 """
 import argparse
 import hashlib
@@ -92,6 +99,10 @@ def prepare_messages(messages):
     out = []
     for m in messages:
         m = drop_nulls(m)
+        if "reasoning" in m:
+            alias = m.pop("reasoning")
+            if "reasoning_content" not in m:
+                m["reasoning_content"] = alias
         calls = m.get("tool_calls")
         if calls:
             fixed = []
@@ -110,8 +121,11 @@ def render(template, body):
     from transformers.utils.chat_template_utils import render_jinja_template
 
     kwargs = {}
-    if body.get("reasoning_effort") is not None:
-        kwargs["reasoning_effort"] = body["reasoning_effort"]
+    effort = body.get("reasoning_effort")
+    if effort is None and isinstance(body.get("reasoning"), dict):
+        effort = body["reasoning"].get("effort")
+    if effort is not None:
+        kwargs["reasoning_effort"] = effort
     tools = body.get("tools")
     rendered, _generation_indices = render_jinja_template(
         conversations=[prepare_messages(body["messages"])],
@@ -149,17 +163,27 @@ def main():
     os.makedirs(a.out, exist_ok=True)
 
     failed = []
+    refused = 0
     for n in names:
         with open(os.path.join(a.fixtures, n + ".json"), encoding="utf-8") as f:
             body = json.load(f)
+        want_refusal = "refused" in n
         try:
             text = render(template, body)
         except Exception as e:  # T raising is a reportable result, not a crash
-            failed.append((n, f"{type(e).__name__}: {e}"))
+            if want_refusal:
+                with open(os.path.join(a.out, n + ".err"), "w", encoding="utf-8", newline="") as f:
+                    f.write(str(e))
+                refused += 1
+            else:
+                failed.append((n, f"{type(e).__name__}: {e}"))
+            continue
+        if want_refusal:
+            failed.append((n, "named `refused` but T rendered it"))
             continue
         with open(os.path.join(a.out, n + ".txt"), "w", encoding="utf-8", newline="") as f:
             f.write(text)
-    print(f"rendered {len(names) - len(failed)} of {len(names)} fixtures into {a.out}", file=sys.stderr)
+    print(f"rendered {len(names) - len(failed) - refused} of {len(names)} fixtures into {a.out}, {refused} refused by T", file=sys.stderr)
     for n, why in failed:
         print(f"{n}: reference render failed: {why}", file=sys.stderr)
     return 1 if failed else 0

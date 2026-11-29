@@ -1,0 +1,1 @@
+{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"custom","name":"bare_c","description":"Typed.","parameters":{"type":"object"}},{"type":"custom","function":{"name":"nested_c","description":"Typed nested."}}]}

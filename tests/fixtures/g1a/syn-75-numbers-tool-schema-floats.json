@@ -1,0 +1,1 @@
+{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"tune","description":"Tunes.","parameters":{"type":"object","properties":{"rate":{"type":"number","minimum":0,"maximum":1.0,"default":1e2,"multipleOf":0.5},"n":{"type":"integer","default":3,"minimum":-0}}}}}]}

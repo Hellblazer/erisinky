@@ -1,0 +1,1 @@
+{"messages":[{"role":"user","content":"a"},{"role":"user","content":[{"type":"text","text":"x"},{"type":"audio_url","audio_url":{"url":"u"}}]}]}

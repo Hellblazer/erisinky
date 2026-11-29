@@ -2,14 +2,22 @@
 //! G1a token compare: the Rust renderer's prompt vs the reference render of T, as token ids.
 //!
 //! ```text
-//! g1a_tokens -m MODEL.gguf --fixtures tests/fixtures/g1a --ref DIR [FIXTURE...]
+//! g1a_tokens -m MODEL.gguf --fixtures tests/fixtures/g1a --ref DIR [--mode request|direct] [FIXTURE...]
 //! ```
 //!
-//! `DIR/<fixture>.txt` is the reference text from `tools/g1a_reference_render.py`. The Rust side renders
-//! through the path the server uses: `parse_chat_request` -> `convert::render_prompt_segments`
-//! (`render_input` + `render_segments`), not the test-only mapper. The G1a fixtures keep only `messages`,
-//! `tools` and `reasoning_effort` (no `model`), so `"model":"inkling"` is spliced in as the first member, as
-//! `tests/openai_request_path.rs` does.
+//! `DIR/<fixture>.txt` is the reference text from `tools/g1a_reference_render.py`. Two modes, two fixture
+//! directories, one reference script:
+//!
+//! * `request` (default; `tests/fixtures/g1a`): the Rust side renders through the path the server uses:
+//!   `parse_chat_request` -> `convert::render_prompt_segments` (`render_input` + `render_segments`), not the
+//!   test-only mapper. The G1a fixtures keep only `messages`, `tools` and `reasoning_effort` (no `model`), so
+//!   `"model":"inkling"` is spliced in as the first member, as `tests/openai_request_path.rs` does.
+//! * `direct` (`tests/fixtures/g1a-direct`): the constructs the request layer refuses (image and audio parts,
+//!   string and untyped parts, numeric effort, a call with no id, falsy argument forms). The fixture JSON goes
+//!   through `tests/common`'s reference mapper straight to `render_segments`, with no request parser.
+//!
+//! A fixture whose name contains `refused` is one T refuses: the reference is `DIR/<fixture>.err`, and the Rust
+//! side must refuse with the same message (a 400's message in `request` mode, the `RenderError` in `direct`).
 //!
 //! How both sides are tokenized (RDR-017: message bodies are plain text). The Rust ids are
 //! `render::tokenize_segments`: template text with control tokens parsed, message text without. Transformers
@@ -25,13 +33,18 @@
 //! One line per fixture: `<fixture> PASS`, or `<fixture> FAIL first_diff=<idx>` followed by indented lines with
 //! both id windows. A length mismatch with equal prefix is a diff at `min(len)`. A fixture the Rust renderer
 //! refuses, or with no reference text, is `FAIL` with the reason. The last line is
-//! `SUMMARY pass=<n> fail=<n> hostile=<n>`, `hostile` counting the fixtures with a control literal in message
-//! text; the exit status is 1 if any fixture failed.
+//! `SUMMARY pass=<n> fail=<n> hostile=<n> refused=<n>`, `hostile` counting the fixtures with a control literal in message
+//! text and `refused` those T refused (a PASS); the exit status is 1 if any fixture failed.
 //!
 //! Only the GGUF header is read (`Gguf::open` maps the file and parses the kv and tensor tables; no tensor is
 //! paged in). `Engine::load` is never called.
 
+#[path = "../tests/common/mod.rs"]
+mod common;
+
 use inkling::gguf::Gguf;
+use inkling::multistream::parse_json;
+use inkling::openai::render::render_segments;
 use inkling::openai::convert::render_prompt_segments;
 use inkling::openai::render::{segments_text, tokenize_segments, Segment};
 use inkling::openai::request::parse_chat_request;
@@ -58,9 +71,25 @@ fn window(tk: &Tokenizer, ids: &[u32], at: usize) -> String {
     format!("[{lo}..{hi}) of {} {:?} {:?}", ids.len(), &ids[lo..hi], text_of(tk, &ids[lo..hi]))
 }
 
-fn rust_prompt(body: &str) -> Result<Vec<Segment>, String> {
-    let req = parse_chat_request(with_model(body).as_bytes()).map_err(|e| format!("parse: {e}"))?;
-    render_prompt_segments(&req).map_err(|e| format!("render: {e}"))
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Request,
+    Direct,
+}
+
+/// The Rust render of one fixture: segments, or the refusal message.
+fn rust_prompt(mode: Mode, body: &str) -> Result<Vec<Segment>, String> {
+    match mode {
+        Mode::Request => {
+            let req = parse_chat_request(with_model(body).as_bytes()).map_err(|e| format!("parse: {e}"))?;
+            render_prompt_segments(&req).map_err(|e| e.message)
+        }
+        Mode::Direct => {
+            let d = parse_json(body).map_err(|e| format!("fixture is not JSON: {e}"))?;
+            let (msgs, tools, effort) = common::reference_input(&d);
+            render_segments(&msgs, &tools, effort.as_ref()).map_err(|e| e.0)
+        }
+    }
 }
 
 /// Number of control tokens among `ids`.
@@ -89,19 +118,25 @@ fn tokenize_like(tk: &Tokenizer, segs: &[Segment], reference: &str) -> Vec<u32> 
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: g1a_tokens -m MODEL.gguf --fixtures DIR --ref DIR [FIXTURE...]");
+    eprintln!("usage: g1a_tokens -m MODEL.gguf --fixtures DIR --ref DIR [--mode request|direct] [FIXTURE...]");
     ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let (mut model, mut fixtures, mut refs): (Option<String>, Option<PathBuf>, Option<PathBuf>) = (None, None, None);
     let mut only: Vec<String> = Vec::new();
+    let mut mode = Mode::Request;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "-m" => model = args.next(),
             "--fixtures" => fixtures = args.next().map(PathBuf::from),
             "--ref" => refs = args.next().map(PathBuf::from),
+            "--mode" => match args.next().as_deref() {
+                Some("request") => mode = Mode::Request,
+                Some("direct") => mode = Mode::Direct,
+                _ => return usage(),
+            },
             s if s.starts_with('-') => return usage(),
             _ => only.push(a),
         }
@@ -127,14 +162,40 @@ fn main() -> ExitCode {
     }
     assert!(!names.is_empty(), "{}: no fixtures", fixtures.display());
 
-    let (mut pass, mut fail, mut hostile) = (0usize, 0usize, 0usize);
+    let (mut pass, mut fail, mut hostile, mut refused) = (0usize, 0usize, 0usize, 0usize);
     for n in &names {
         let body = fs::read_to_string(fixtures.join(format!("{n}.json"))).expect("read fixture");
+        let want_refusal = n.contains("refused");
+        // T refused it: the reference is the message, and the Rust side must refuse with the same one
+        let err_path = Path::new(&refs).join(format!("{n}.err"));
+        if err_path.exists() || want_refusal {
+            let reference = fs::read_to_string(&err_path);
+            match (rust_prompt(mode, &body), reference) {
+                (Err(rust), Ok(t)) if rust == t => {
+                    println!("{n} PASS");
+                    pass += 1;
+                    refused += 1;
+                }
+                (Err(rust), Ok(t)) => {
+                    println!("{n} FAIL refusal_differs\n  rust: {rust}\n  ref:  {t}");
+                    fail += 1;
+                }
+                (Ok(_), _) => {
+                    println!("{n} FAIL rust_rendered_what_T_refused");
+                    fail += 1;
+                }
+                (Err(rust), Err(e)) => {
+                    println!("{n} FAIL no_reference_refusal ({e}); rust refused: {rust}");
+                    fail += 1;
+                }
+            }
+            continue;
+        }
         let reference = fs::read_to_string(Path::new(&refs).join(format!("{n}.txt")));
-        let (segs, reference) = match (rust_prompt(&body), reference) {
+        let (segs, reference) = match (rust_prompt(mode, &body), reference) {
             (Ok(r), Ok(t)) => (r, t),
             (Err(e), _) => {
-                println!("{n} FAIL rust_{e}");
+                println!("{n} FAIL rust_refused: {e}");
                 fail += 1;
                 continue;
             }
@@ -175,6 +236,6 @@ fn main() -> ExitCode {
             }
         }
     }
-    println!("SUMMARY pass={pass} fail={fail} hostile={hostile}");
+    println!("SUMMARY pass={pass} fail={fail} hostile={hostile} refused={refused}");
     if fail == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

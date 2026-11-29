@@ -104,6 +104,9 @@ fn without_a_control_literal_in_message_text_segments_tokenize_as_the_whole_stri
     let tk = tokenizer();
     let (mut equal, mut hostile) = (0, 0);
     for (name, text, _) in g1a_fixtures() {
+        if name.contains("refused") {
+            continue; // T refuses these: nothing renders
+        }
         let segs = segs_of(&text);
         let has_literal = segs.iter().any(|s| matches!(s, Segment::Body(b) if n_special(&tk, &tk.encode(b, true)) > 0));
         if has_literal {
@@ -114,6 +117,6 @@ fn without_a_control_literal_in_message_text_segments_tokenize_as_the_whole_stri
         assert_eq!(ids, tk.encode(&segments_text(&segs), true), "{name}");
         equal += 1;
     }
-    // non-vacuity: the two hostile fixtures are the only ones with a literal, the rest were compared
-    assert_eq!((hostile, equal), (2, 76));
+    // non-vacuity: the two hostile fixtures are the only ones with a literal; the rest, less the 3 T refuses, were compared
+    assert_eq!((hostile, equal), (2, 119));
 }

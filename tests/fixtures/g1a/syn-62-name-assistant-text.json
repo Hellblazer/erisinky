@@ -1,0 +1,1 @@
+{"messages":[{"role":"system","content":"s","name":"sysname"},{"role":"user","content":"u","name":"bob"},{"role":"assistant","content":"hello","name":"bot"},{"role":"user","content":"more"}]}

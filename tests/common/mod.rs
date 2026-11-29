@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared by the OpenAI-layer integration tests.
 //!
-//! `reference_*` is the G1a reference mapper: fixture JSON straight to `render::Message`, `ToolSpec` and
+//! `reference_*` is the G1a reference mapper (also compiled into `examples/g1a_tokens.rs` for its `direct` mode): fixture JSON straight to `render::Message`, `ToolSpec` and
 //! `Effort`, with no request parser in between. It is the oracle the request path
 //! (`parse_chat_request` -> `convert::render_input`) is compared against.
 #![allow(dead_code)]
@@ -41,13 +41,16 @@ pub fn reference_message(m: &JVal) -> Message {
         _ => Content::None,
     };
     let mut out = Message::new(role, content);
-    out.reasoning = s(m.get("reasoning_content"));
+    // `reasoning_content`, else the `reasoning` alias, as the request parser and the reference render do
+    out.reasoning = s(m.get("reasoning_content")).or_else(|| s(m.get("reasoning")));
     out.name = s(m.get("name"));
     out.tool_call_id = s(m.get("tool_call_id"));
     for tc in m.get("tool_calls").and_then(JVal::as_arr).unwrap_or(&[]) {
         let f = tc.get("function").unwrap();
-        // The request parser parses the `arguments` string (T refuses a string).
+        // The request parser parses the `arguments` string (T refuses a string); a blank one is T's `{}`, as in
+        // the reference render (tools/g1a_reference_render.py parses only a non-blank string).
         let arguments = match f.get("arguments") {
+            Some(JVal::Str(a)) if a.trim().is_empty() => JVal::Str(a.clone()),
             Some(JVal::Str(a)) => parse_json(a).expect("arguments is JSON"),
             Some(v) => v.clone(),
             None => JVal::Null,
@@ -67,8 +70,11 @@ pub fn reference_tool(t: &JVal) -> ToolSpec {
     }
 }
 
+/// `reasoning_effort`, else (when that is absent or null) `reasoning.effort`.
 pub fn reference_effort(d: &JVal) -> Option<Effort> {
-    match d.get("reasoning_effort") {
+    let top = d.get("reasoning_effort").filter(|v| !matches!(v, JVal::Null));
+    let nested = d.get("reasoning").and_then(|r| r.get("effort"));
+    match top.or(nested) {
         Some(JVal::Str(e)) => Some(Effort::Named(e.clone())),
         Some(JVal::Num(n, _)) => Some(Effort::Value(*n)),
         _ => None,
@@ -82,9 +88,18 @@ pub fn reference_input(d: &JVal) -> (Vec<Message>, Vec<ToolSpec>, Option<Effort>
     (msgs, tools, reference_effort(d))
 }
 
-/// Every `tests/fixtures/g1a/*.json`, sorted by name: `(name, file text, parsed)`.
+/// Every `tests/fixtures/g1a/*.json` (request path), sorted by name: `(name, file text, parsed)`.
 pub fn g1a_fixtures() -> Vec<(String, String, JVal)> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/g1a");
+    fixtures_in("tests/fixtures/g1a")
+}
+
+/// Every `tests/fixtures/g1a-direct/*.json` (renderer-direct set), sorted by name.
+pub fn g1a_direct_fixtures() -> Vec<(String, String, JVal)> {
+    fixtures_in("tests/fixtures/g1a-direct")
+}
+
+fn fixtures_in(rel: &str) -> Vec<(String, String, JVal)> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
     let mut v = Vec::new();
     for e in fs::read_dir(&dir).unwrap() {
         let p = e.unwrap().path();

@@ -1,0 +1,1 @@
+{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"limits","description":"Limits.","parameters":{"type":"object","exclusiveMaximum":9007199254740993,"x":-0.0,"y":1e16,"z":1.5e-7,"w":100000000000000000000,"over":1e400,"under":-1e400}}}]}

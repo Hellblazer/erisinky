@@ -1,0 +1,1 @@
+{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":"a","reasoning":"alias thought"},{"role":"user","content":"q2"}]}
