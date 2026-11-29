@@ -18,8 +18,8 @@ pub const SWA_RING_BLKS: usize = EXT / KV_BLK + 1; // 33
 pub const NTC_B: usize = 4;
 const LM_VCHUNK: usize = 16 * 64; // 1024 vocab rows per TG in k_lmhead_argmax_sg
 const LM_VSLICE: usize = 12800;   // f32 vocab slice size for GPU top-k / full-logits extraction
-const N_SWA: usize = 40;
-const N_FULL: usize = 8;
+pub const N_SWA: usize = 40;
+pub const N_FULL: usize = 8;
 const CS_SEQ_ELEMS: usize = N_SLOT * NCH * 3; // 48 * 6656 * 3 = 958,464 floats (~3.83 MiB)
 
 // ----------------------------------------------------------------------------- kernel arg structs (mirror batch.metal)

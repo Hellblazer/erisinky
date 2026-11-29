@@ -179,10 +179,32 @@ fn serve_openai_opts(o: &mut Opts) -> Result<(), String> {
     if o.kv8 { return Err("serve-openai: --kv8 is not supported (dense fp16 K/V only)".into()); }
     if o.kv_disk { return Err("serve-openai: --kv-disk is not supported (dense fp16 K/V only)".into()); }
     if !o.ctx_set { o.ctx = SERVE_OPENAI_CTX; }
+    // The dense cache has 32-bit offsets: past this the engine aborts the process on the first long prompt, so a
+    // context that cannot be served is refused at the command line (gj36.2.16 S1).
+    if o.ctx == 0 || o.ctx > engine::max_dense_ctx() {
+        return Err(format!("serve-openai: --ctx {} is outside 64..={} (the dense fp16 K/V cache has 32-bit offsets; the value is rounded up to a multiple of 64)", o.ctx, engine::max_dense_ctx()));
+    }
     if !o.effort_set { o.effort = SERVE_OPENAI_EFFORT.into(); }
     convert::parse_effort_flag(&o.effort)?;
     o.host.parse::<std::net::IpAddr>().map_err(|_| format!("--host {:?}: not an IP address", o.host))?;
     if o.model_name.is_empty() { return Err("--model-name must not be empty".into()); }
+    Ok(())
+}
+
+/// A model path that cannot be loaded is refused before the port is bound: `Engine::load` aborts the process on a bad
+/// path, which left a listening server that answered 503 and then died (gj36.2.16 minor 4). Checks that the path is a
+/// readable file that starts with the GGUF magic.
+fn check_model_file(path: &str) -> Result<(), String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("cannot open model {path}: {e}"))?;
+    if !f.metadata().map_err(|e| format!("cannot stat model {path}: {e}"))?.is_file() {
+        return Err(format!("model {path} is not a file"));
+    }
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).map_err(|e| format!("cannot read model {path}: {e}"))?;
+    if &magic != b"GGUF" {
+        return Err(format!("model {path} is not a GGUF file (no GGUF magic)"));
+    }
     Ok(())
 }
 
@@ -1172,6 +1194,7 @@ fn run_serve_openai(o: &Opts) {
     use openai_server::{ServerConfig, StaticState};
     use std::sync::{Arc, OnceLock};
 
+    if let Err(e) = check_model_file(&o.model) { eprintln!("[inkling] error: {e}"); std::process::exit(1) }
     let effort = convert::parse_effort_flag(&o.effort).expect("--effort was validated by parse");
     let host: std::net::IpAddr = o.host.parse().expect("--host was validated by parse");
     let tk: SharedTokenizer = Arc::new(OnceLock::new());
@@ -1242,7 +1265,20 @@ mod tests {
     fn an_explicit_context_survives_the_default() {
         // -c 16384 equals the generic default; it must still not be replaced by 131072
         assert_eq!(serve(&["-c", "16384"]).unwrap().ctx, 16384);
-        assert_eq!(serve(&["--ctx", "262144"]).unwrap().ctx, 262144);
+        assert_eq!(serve(&["--ctx", "262080"]).unwrap().ctx, 262080);
+    }
+
+    #[test]
+    fn serve_openai_refuses_a_context_the_dense_cache_cannot_address() {
+        let cap = engine::max_dense_ctx();
+        assert_eq!(serve(&["-c", &cap.to_string()]).unwrap().ctx, cap, "the cap itself is served");
+        for bad in [cap + 1, cap + 64, 262144, 524288, 1 << 30] {
+            let e = serve(&["-c", &bad.to_string()]).unwrap_err();
+            assert!(e.contains("--ctx") && e.contains(&cap.to_string()), "{bad}: {e}");
+        }
+        assert!(serve(&["-c", "0"]).is_err());
+        // the other commands keep their own behaviour: the cap is serve-openai's
+        assert_eq!(parse_args(&["run", "-c", "524288"]).unwrap().1.ctx, 524288);
     }
 
     #[test]
@@ -1253,6 +1289,22 @@ mod tests {
         assert!(e.contains("--kv-disk"), "{e}");
         // whichever order they come in
         assert!(serve(&["--kv-disk", "-c", "4096", "--kv8"]).is_err());
+    }
+
+    #[test]
+    fn a_model_path_that_cannot_be_loaded_is_refused_with_a_reason() {
+        let dir = std::env::temp_dir().join(format!("inkling-modelcheck-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |n: &str| dir.join(n).to_str().unwrap().to_string();
+        assert!(check_model_file(&p("missing.gguf")).unwrap_err().contains("cannot open"));
+        assert!(check_model_file(dir.to_str().unwrap()).unwrap_err().contains("not a file"));
+        std::fs::write(p("empty.gguf"), b"").unwrap();
+        assert!(check_model_file(&p("empty.gguf")).unwrap_err().contains("cannot read"));
+        std::fs::write(p("text.gguf"), b"hello world").unwrap();
+        assert!(check_model_file(&p("text.gguf")).unwrap_err().contains("not a GGUF"));
+        std::fs::write(p("ok.gguf"), b"GGUF\x03\0\0\0").unwrap();
+        assert_eq!(check_model_file(&p("ok.gguf")), Ok(()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
