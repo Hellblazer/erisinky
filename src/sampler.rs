@@ -121,6 +121,16 @@ mod tests {
     }
 
     #[test]
+    fn a_huge_logit_over_a_tiny_temperature_does_not_overflow_into_nan_weights() {
+        // f32::MAX / 1e-6 is infinity: without the clamp the softmax is NaN and the draw falls through to the last
+        // candidate, which is the wrong token
+        let mut s = Sampler::new(1e-6, 64, 0.95, 0.0, 1);
+        assert_eq!(draws(&mut s, &[f32::MAX, 1.0, 0.5], 20), vec![0; 20]);
+        let mut s = Sampler::new(1e-6, usize::MAX, 0.95, 0.0, 1);
+        assert_eq!(draws(&mut s, &[1.0, f32::MAX, 0.5], 20), vec![1; 20]);
+    }
+
+    #[test]
     fn a_temperature_below_one_in_a_million_is_greedy() {
         for t in [0.0f32, -1.0, 1e-30, 1e-7, f32::MIN_POSITIVE / 2.0, f32::NAN] {
             assert!(Sampler::new(t, 64, 0.95, 0.0, 1).greedy(), "{t}");
