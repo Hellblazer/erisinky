@@ -431,6 +431,39 @@ pub trait SnapshotInfo {
     /// True when it holds a copy of the next-token logits at that position, so a context restored from it can
     /// produce its first token with nothing prefilled.
     fn has_logits(&self) -> bool;
+    /// What the snapshot counts against the parked-context cap, in bytes (gj36.3.1).
+    fn size(&self) -> usize;
+}
+
+/// A host copy of the full-attention K/V rows for positions `0..n` (gj36.3.1). The real one is one `Vec` per
+/// `(slot, K|V, group)` block, `n * HD` fp16 values each, so it does not depend on the engine buffer's current
+/// capacity; the fake keeps the token list. Only the context that made it reads it back.
+pub struct KvCopy {
+    n: usize,
+    blocks: Vec<Vec<u8>>,
+    size: usize,
+}
+
+impl KvCopy {
+    /// Nothing: what `exchange_kv` takes when there is nothing to put in.
+    pub fn empty() -> Self {
+        KvCopy { n: 0, blocks: Vec::new(), size: 0 }
+    }
+
+    /// A copy of `n` positions that counts as `size` bytes, holding no rows. For tests of what holds copies.
+    pub fn of_size(n: usize, size: usize) -> Self {
+        KvCopy { n, blocks: Vec::new(), size }
+    }
+
+    /// Positions it covers.
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    /// Bytes it counts against the parked-context cap.
+    pub fn size(&self) -> usize {
+        self.size
+    }
 }
 
 /// What prefix reuse asks of the engine. The state it manages is the full-attention K/V (indexed by position, so
@@ -466,6 +499,20 @@ pub trait EngineContext {
     fn truncate(&mut self, n_past: usize);
     /// The greedy next token of the context as it stands. Err when its logits are not those of its position.
     fn first_token(&self) -> Result<u32, CtxError>;
+    /// Bytes `export_kv(n)` would hold, without making it (gj36.3.1: room is made before the copy is).
+    fn kv_size(&self, n: usize) -> usize;
+    /// Bytes one `snapshot` holds.
+    fn snapshot_size(&self) -> usize;
+    /// Copy the full-attention K/V rows `0..n` (the context's own, `n <= n_past`). The recurrent state is not part of
+    /// it: a context is parked with a snapshot beside the copy.
+    fn export_kv(&mut self, n: usize) -> Result<KvCopy, CtxError>;
+    /// Swap the full-attention K/V with a parked context's: write `kv`'s rows in as positions `0..kv.n()` and leave a
+    /// copy of the rows `0..live_n` that were there in its place (`live_n` is 0 to keep nothing, and then `kv` comes
+    /// back empty). `kv` must hold rows. The context's position becomes `kv.n()`. The recurrent state and
+    /// the logits are NOT touched and no longer describe the position: the caller must `restore` the snapshot taken
+    /// at `kv.n()` before anything is prefilled or sampled. All or nothing: on `Err` neither side has changed. Done
+    /// block by block so the two copies are never both whole in memory.
+    fn exchange_kv(&mut self, kv: &mut KvCopy, live_n: usize) -> Result<(), CtxError>;
 }
 
 /// One call a `FakeContext` received.
@@ -477,6 +524,10 @@ pub enum CtxCall {
     /// `pos` is the position the snapshot was taken at.
     Restore { pos: usize },
     Truncate(usize),
+    /// `export_kv(n)`.
+    Export(usize),
+    /// `exchange_kv`: `live_n` rows taken out, `n` rows put in.
+    Exchange { live_n: usize, n: usize },
 }
 
 #[derive(Default)]
@@ -492,6 +543,7 @@ pub struct FakeSnapshot {
     rec: u64,
     /// The logits tag at the snapshot's position (see `FakeContext`), when the context was set to carry them.
     logits: Option<(usize, u64)>,
+    size: usize,
     count: std::rc::Rc<SnapCount>,
 }
 
@@ -501,6 +553,9 @@ impl SnapshotInfo for FakeSnapshot {
     }
     fn has_logits(&self) -> bool {
         self.logits.is_some()
+    }
+    fn size(&self) -> usize {
+        self.size
     }
 }
 
@@ -527,6 +582,9 @@ pub struct FakeContext {
     count: std::rc::Rc<SnapCount>,
     refuse_restore: bool,
     fail_prefill: bool,
+    fail_exchange: bool,
+    kv_per_token: usize,
+    snap_size: usize,
 }
 
 fn fold_token(h: u64, t: u32) -> u64 {
@@ -548,7 +606,23 @@ impl FakeContext {
             count: Default::default(),
             refuse_restore: false,
             fail_prefill: false,
+            fail_exchange: false,
+            kv_per_token: 10,
+            snap_size: 100,
         }
+    }
+
+    /// The sizes the context reports, in bytes: K/V per token and one snapshot (default 10 and 100). A test sets them
+    /// so that a cap holds a known number of contexts.
+    pub fn with_sizes(mut self, kv_per_token: usize, snapshot: usize) -> Self {
+        self.kv_per_token = kv_per_token;
+        self.snap_size = snapshot;
+        self
+    }
+
+    /// Make every `exchange_kv` fail without changing anything.
+    pub fn fail_exchange(&mut self, yes: bool) {
+        self.fail_exchange = yes;
     }
 
     /// Everything the context received, in order.
@@ -662,7 +736,7 @@ impl EngineContext for FakeContext {
         self.count.live.set(live);
         self.count.peak.set(self.count.peak.get().max(live));
         let logits = if self.carry_logits && self.logits_valid() { self.logits } else { None };
-        Ok(FakeSnapshot { pos: self.kv.len(), rec: self.rec, logits, count: self.count.clone() })
+        Ok(FakeSnapshot { pos: self.kv.len(), rec: self.rec, logits, size: self.snap_size, count: self.count.clone() })
     }
 
     fn restore(&mut self, s: &FakeSnapshot) -> Result<(), CtxError> {
@@ -689,6 +763,50 @@ impl EngineContext for FakeContext {
             Err(CtxError::new("the logits are not those of the context's position"))
         }
     }
+
+    fn kv_size(&self, n: usize) -> usize {
+        n * self.kv_per_token
+    }
+
+    fn snapshot_size(&self) -> usize {
+        self.snap_size
+    }
+
+    fn export_kv(&mut self, n: usize) -> Result<KvCopy, CtxError> {
+        self.calls.push(CtxCall::Export(n));
+        if n > self.kv.len() {
+            return Err(CtxError::new(format!("export of {n} positions from a context of {}", self.kv.len())));
+        }
+        Ok(self.copy_of(n))
+    }
+
+    fn exchange_kv(&mut self, kv: &mut KvCopy, live_n: usize) -> Result<(), CtxError> {
+        self.calls.push(CtxCall::Exchange { live_n, n: kv.n });
+        if self.fail_exchange {
+            return Err(CtxError::new("exchange failed"));
+        }
+        if live_n > self.kv.len() {
+            return Err(CtxError::new(format!("exchange of {live_n} live positions from a context of {}", self.kv.len())));
+        }
+        let incoming: Vec<u32> = match kv.blocks.first() {
+            Some(b) if kv.n > 0 => b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            _ => return Err(CtxError::new("a K/V copy that holds no rows")),
+        };
+        let out = self.copy_of(live_n);
+        // The rows change; the recurrent state and the logits stay as they were, so the context is incoherent (and
+        // its logits are nobody's) until the snapshot taken at the incoming position is restored.
+        self.kv = incoming;
+        self.logits = None;
+        *kv = out;
+        Ok(())
+    }
+}
+
+impl FakeContext {
+    fn copy_of(&self, n: usize) -> KvCopy {
+        let rows: Vec<u8> = self.kv[..n].iter().flat_map(|t| t.to_le_bytes()).collect();
+        KvCopy { n, blocks: vec![rows], size: n * self.kv_per_token }
+    }
 }
 
 // ======================================================================================================================
@@ -701,7 +819,8 @@ use super::guard::PromptTokens;
 use super::parse::{OutputParser, Specials};
 use super::prefix::{PrefixCache, PrefixReport, PrepareError};
 use super::reqlog::{now_ms, Outcome, RequestLine};
-use crate::engine::{Engine, EXT};
+use crate::engine::{Engine, EXT, HD, N_SLOT, NKV};
+use objc2_metal::MTLBuffer;
 use crate::sampler::Sampler;
 use crate::session::Session;
 use crate::tokenizer::Tokenizer;
@@ -933,6 +1052,9 @@ impl SnapshotInfo for RealSnapshot {
     fn has_logits(&self) -> bool {
         self.logits.is_some()
     }
+    fn size(&self) -> usize {
+        self.state.0.len() + self.state.1.len() + self.logits.as_ref().map_or(0, |l| l.len() * 4)
+    }
 }
 
 /// `Engine` + `Session` behind `EngineContext`.
@@ -1031,6 +1153,83 @@ impl EngineContext for EngineCtx {
             Err(CtxError::new("the logits are not those of the context's position"))
         }
     }
+
+    fn kv_size(&self, n: usize) -> usize {
+        self.kv_blocks() * n * HD * self.eng.kvb
+    }
+
+    fn snapshot_size(&self) -> usize {
+        let (cs, ring) = self.eng.state_lens();
+        cs + ring + self.eng.n_vocab * 4
+    }
+
+    fn export_kv(&mut self, n: usize) -> Result<KvCopy, CtxError> {
+        if n > self.n_past {
+            return Err(CtxError::new(format!("export of {n} positions from a context of {}", self.n_past)));
+        }
+        Ok(self.copy_rows(n))
+    }
+
+    fn exchange_kv(&mut self, kv: &mut KvCopy, live_n: usize) -> Result<(), CtxError> {
+        let (n_in, nblk, row) = (kv.n, self.kv_blocks(), HD * self.eng.kvb);
+        if live_n > self.n_past {
+            return Err(CtxError::new(format!("exchange of {live_n} live positions from a context of {}", self.n_past)));
+        }
+        if n_in == 0 || n_in >= self.eng.max_ctx {
+            return Err(CtxError::new(format!("a K/V copy of {n_in} positions does not fit a context of {}", self.eng.max_ctx)));
+        }
+        if kv.blocks.len() != nblk || kv.blocks.iter().any(|b| b.len() != n_in * row) {
+            return Err(CtxError::new("a K/V copy of another shape"));
+        }
+        // Nothing may be in flight (the engine thread waited for the last step); growing reallocates the buffer.
+        self.eng.reserve(n_in, false);
+        let cap = self.eng.full_cap.get();
+        let buf = self.eng.kv_full.borrow();
+        let base = buf.contents().as_ptr() as *mut u8;
+        let mut size = 0;
+        for (b, rows) in kv.blocks.iter_mut().enumerate() {
+            // every `(slot, K|V, group)` block is `cap` rows of `HD` values, `cap` being the buffer's current capacity
+            let at = unsafe { base.add(b * cap * row) };
+            let mut out = vec![0u8; live_n * row];
+            unsafe {
+                std::ptr::copy_nonoverlapping(at, out.as_mut_ptr(), out.len());
+                std::ptr::copy_nonoverlapping(rows.as_ptr(), at, rows.len());
+            }
+            size += out.len();
+            *rows = out;
+        }
+        drop(buf);
+        kv.n = live_n;
+        kv.size = size;
+        self.n_past = n_in;
+        self.logits_at = None;
+        Ok(())
+    }
+}
+
+impl EngineCtx {
+    /// `(slot, K|V, group)` blocks of the full-attention cache.
+    fn kv_blocks(&self) -> usize {
+        let n_swa = self.eng.slot_kind.iter().filter(|k| k.0).count();
+        (N_SLOT - n_swa) * 2 * NKV
+    }
+
+    /// The rows `0..n` of every block, copied out of the cache.
+    fn copy_rows(&self, n: usize) -> KvCopy {
+        let row = HD * self.eng.kvb;
+        let cap = self.eng.full_cap.get();
+        let buf = self.eng.kv_full.borrow();
+        let base = buf.contents().as_ptr() as *const u8;
+        let blocks: Vec<Vec<u8>> = (0..self.kv_blocks())
+            .map(|b| {
+                let mut v = vec![0u8; n * row];
+                unsafe { std::ptr::copy_nonoverlapping(base.add(b * cap * row), v.as_mut_ptr(), v.len()) };
+                v
+            })
+            .collect();
+        let size = blocks.iter().map(Vec::len).sum();
+        KvCopy { n, blocks, size }
+    }
 }
 
 /// Options of `RealEngine` that are not the model.
@@ -1039,6 +1238,8 @@ pub struct RealOptions {
     pub token_log: Option<String>,
     /// Seed material for requests that send no `seed`.
     pub seed: u64,
+    /// Bytes of host memory for parked contexts (gj36.3.1, `--park-bytes`); 0 turns parking off.
+    pub park_bytes: usize,
 }
 
 /// The `EngineApi` of `serve-openai`: prefix reuse over an `EngineCtx`, then `Session::generate` into the sink.
@@ -1069,7 +1270,7 @@ impl RealEngine {
             specials,
             // The cache's own per-request line is silenced: this engine writes one line per request, with the
             // generation fields the cache does not know (`request_line`).
-            cache: PrefixCache::new(|_| {}),
+            cache: PrefixCache::new(|_| {}).with_parking(opts.park_bytes, |l| eprintln!("[inkling] {l}")),
             opts,
             next_id: 0,
             log: Box::new(|l| eprintln!("[inkling] {l}")),
@@ -1094,6 +1295,7 @@ impl RealEngine {
     /// fresh prefill on the same engine.
     pub fn forget(&mut self) {
         self.cache.invalidate();
+        self.cache.clear_parked();
     }
 
     fn fail(&mut self, id: &str, prompt_tokens: usize, e: ApiError) -> ApiError {

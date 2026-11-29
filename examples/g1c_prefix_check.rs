@@ -43,7 +43,7 @@ mod common;
 
 use inkling::engine::{Engine, EXT};
 use inkling::openai::convert::prompt_tokens_with;
-use inkling::openai::engine_api::{argmax, CtxError, EngineContext, EngineCtx, RealSnapshot, SharedTokenizer};
+use inkling::openai::engine_api::{argmax, CtxError, EngineContext, EngineCtx, KvCopy, RealSnapshot, SharedTokenizer};
 use inkling::openai::logit_compare::{argmax_capped, compare, Comparison, G1C_MAX_DISAGREE, G1C_MAX_WORST_KL};
 use inkling::openai::prefix::{common_prefix, PrefixCache, PrefixReport, PrefixStats};
 use inkling::openai::request::{parse_chat_request, ChatRequest, Content, Role};
@@ -195,6 +195,18 @@ impl EngineContext for NoRestore<'_> {
     }
     fn first_token(&self) -> Result<u32, CtxError> {
         self.0.first_token()
+    }
+    fn kv_size(&self, n: usize) -> usize {
+        self.0.kv_size(n)
+    }
+    fn snapshot_size(&self) -> usize {
+        self.0.snapshot_size()
+    }
+    fn export_kv(&mut self, n: usize) -> Result<KvCopy, CtxError> {
+        self.0.export_kv(n)
+    }
+    fn exchange_kv(&mut self, kv: &mut KvCopy, live_n: usize) -> Result<(), CtxError> {
+        self.0.exchange_kv(kv, live_n)
     }
 }
 

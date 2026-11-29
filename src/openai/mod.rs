@@ -3,6 +3,7 @@ pub mod engine_api;
 pub mod guard;
 pub mod launch;
 pub mod logit_compare;
+pub mod parked;
 pub mod parse;
 pub mod prefix;
 pub mod render;
