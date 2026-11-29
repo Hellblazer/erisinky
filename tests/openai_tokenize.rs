@@ -120,3 +120,57 @@ fn without_a_control_literal_in_message_text_segments_tokenize_as_the_whole_stri
     // non-vacuity: the two hostile fixtures are the only ones with a literal; the rest, less the 3 T refuses, were compared
     assert_eq!((hostile, equal), (2, 121));
 }
+
+/// The head of the prompt (bead eza3): splitting the render at its end gives the ids of the whole prompt, in every
+/// fixture and every captured qwen-code request, and the head is the tool declaration that every request of every
+/// captured session shares (the system message after it differs from session to session).
+#[test]
+#[ignore = "needs INKLING_GGUF=<path to an Inkling-2-Mini gguf>"]
+fn the_head_split_gives_the_ids_of_the_whole_prompt_and_a_head_every_captured_request_shares() {
+    use inkling::openai::convert::prompt_tokens_head_with;
+    let tk = tokenizer();
+    let (mut compared, mut with_head) = (0, 0);
+    for (name, text, _) in g1a_fixtures() {
+        if name.contains("refused") {
+            continue;
+        }
+        let req = parse_chat_request(with_model(&text).as_bytes()).unwrap();
+        let (ids, head) = prompt_tokens_head_with(&tk, &req, None).unwrap();
+        assert_eq!(ids, prompt_tokens(&tk, &req).unwrap(), "{name}: the split changed the ids");
+        assert!(head <= ids.len(), "{name}");
+        compared += 1;
+        with_head += (head > 0) as usize;
+    }
+    assert!(compared > 100 && with_head > 0, "compared {compared}, with a head {with_head}");
+
+    let mut shared: Option<(Vec<u32>, Vec<Vec<u32>>)> = None;
+    let mut firsts: Vec<Vec<u32>> = Vec::new();
+    for run in ["run-1", "run-2", "run-3"] {
+        let path = format!("{}/tests/fixtures/qwen-code-0.15.6/{run}.jsonl", env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let mut n = 0;
+        for l in text.lines().filter(|l| !l.trim().is_empty()) {
+            let req = parse_chat_request(common::body_of(l).as_bytes()).unwrap();
+            let (ids, head) = prompt_tokens_head_with(&tk, &req, Some(0.9)).unwrap();
+            assert_eq!(ids, inkling::openai::convert::prompt_tokens_with(&tk, &req, Some(0.9)).unwrap(), "{run}: the split changed the ids");
+            assert!(head >= 2048 && head < ids.len(), "{run}: head {head} of {}", ids.len());
+            match &shared {
+                None => shared = Some((ids[..head].to_vec(), Vec::new())),
+                Some((h, _)) => assert!(h.len() == head && ids[..head] == h[..], "{run}: request {n} has another head"),
+            }
+            if n == 0 {
+                firsts.push(ids);
+            }
+            n += 1;
+        }
+        println!("{run}: {n} requests, head {} tokens", shared.as_ref().unwrap().0.len());
+    }
+    // The sessions share the tools and diverge inside their system message: no head can be longer than the tools.
+    let head = shared.unwrap().0.len();
+    for w in firsts.windows(2) {
+        let lcp = w[0].iter().zip(&w[1]).take_while(|(a, b)| a == b).count();
+        println!("two sessions share {lcp} tokens, the head is {head}");
+        assert!(lcp >= head, "the sessions share the whole head");
+        assert!(lcp < head + 3000, "and not much more: the system message is session-specific");
+    }
+}

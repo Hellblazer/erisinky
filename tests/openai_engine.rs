@@ -62,7 +62,7 @@ fn the_real_engine_generates_reuses_prefixes_and_matches_a_cold_prefill() {
     let prompts = ServerPrompts { tk: tk.clone(), default_effort: Some(0.2) };
     let lines = Rc::new(RefCell::new(Vec::<String>::new()));
     let sink = lines.clone();
-    let mut e = RealEngine::new(eng, tk, RealOptions { token_log: None, seed: 7, park_bytes: 0 }).unwrap().with_log(move |l| sink.borrow_mut().push(l.to_string()));
+    let mut e = RealEngine::new(eng, tk, RealOptions { token_log: None, seed: 7, park_bytes: 0, pin_head: true }).unwrap().with_log(move |l| sink.borrow_mut().push(l.to_string()));
     let max_ctx = 4096;
 
     let run = |e: &mut RealEngine, messages: &str, extra: &str| -> (Collect, String, FinishReason) {
@@ -134,7 +134,7 @@ fn the_real_engine_generates_reuses_prefixes_and_matches_a_cold_prefill() {
     assert_eq!(e.ctx().logits_at(), Some(e.ctx().n_past()));
     let committed = e.cache().committed().to_vec();
     let req = parse_chat_request(format!(r#"{{"model":"m","messages":{p1},"temperature":0,"max_tokens":8}}"#).as_bytes()).unwrap();
-    let same = Prompt { ids: committed.clone(), max_tokens: 8, clamp: false };
+    let same = Prompt { ids: committed.clone(), max_tokens: 8, clamp: false, head: 0 };
     let mut c = Collect::default();
     let sum = e.generate(&req, &same, &mut c).expect("a request equal to the context is served");
     assert!(sum.completion_tokens >= 1, "{sum:?}");

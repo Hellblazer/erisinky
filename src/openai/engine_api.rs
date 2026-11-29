@@ -68,6 +68,12 @@ pub struct EngineStats {
     /// Bytes the parked contexts hold now, and how many there are.
     pub parked_bytes: usize,
     pub parked_entries: usize,
+    /// The pinned head (bead eza3, `prefix::PrefixCache`): snapshots taken, requests served from it, and the tokens
+    /// and host bytes it holds now (0 when there is none). Its bytes are not in `parked_bytes`.
+    pub pins: usize,
+    pub pin_restores: usize,
+    pub pin_tokens: usize,
+    pub pin_bytes: usize,
 }
 
 /// What a running job sees of its client. Both methods are cheap and never block.
@@ -861,6 +867,13 @@ impl PromptTokens for ServerPrompts {
             None => Err(server_error(503, "model is not loaded yet")),
         }
     }
+
+    fn tokens_with_head(&self, req: &ChatRequest) -> Result<(Vec<u32>, usize), ApiError> {
+        match self.tk.get() {
+            Some(tk) => super::convert::prompt_tokens_head_with(tk, req, self.default_effort),
+            None => Err(server_error(503, "model is not loaded yet")),
+        }
+    }
 }
 
 fn server_error(status: u16, message: impl Into<String>) -> ApiError {
@@ -1248,6 +1261,8 @@ pub struct RealOptions {
     pub seed: u64,
     /// Bytes of host memory for parked contexts (gj36.3.1, `--park-bytes`); 0 turns parking off.
     pub park_bytes: usize,
+    /// Keep a snapshot at the end of the tool declaration (bead eza3, `--no-pin-head` turns it off).
+    pub pin_head: bool,
 }
 
 /// The `EngineApi` of `serve-openai`: prefix reuse over an `EngineCtx`, then `Session::generate` into the sink.
@@ -1278,7 +1293,7 @@ impl RealEngine {
             specials,
             // The cache's own per-request line is silenced: this engine writes one line per request, with the
             // generation fields the cache does not know (`request_line`).
-            cache: PrefixCache::new(|_| {}).with_parking(opts.park_bytes, |l| eprintln!("[inkling] {l}")),
+            cache: PrefixCache::new(|_| {}).with_parking(opts.park_bytes, |l| eprintln!("[inkling] {l}")).with_pin(opts.pin_head),
             opts,
             next_id: 0,
             log: Box::new(|l| eprintln!("[inkling] {l}")),
@@ -1304,6 +1319,7 @@ impl RealEngine {
     pub fn forget(&mut self) {
         self.cache.invalidate();
         self.cache.clear_parked();
+        self.cache.clear_pin();
     }
 
     fn fail(&mut self, id: &str, prompt_tokens: usize, e: ApiError) -> ApiError {
@@ -1335,6 +1351,10 @@ impl EngineApi for RealEngine {
             park_skips: s.park_skips,
             parked_bytes: self.cache.parked_bytes(),
             parked_entries: self.cache.parked_len(),
+            pins: s.pins,
+            pin_restores: s.pin_restores,
+            pin_tokens: self.cache.pin_tokens(),
+            pin_bytes: self.cache.pin_bytes(),
         }
     }
 
@@ -1347,7 +1367,7 @@ impl EngineApi for RealEngine {
         // Prefix reuse. `fit` runs once the plan is chosen and before the engine is touched, with the position and
         // suffix the plan leaves; its last answer is the budget to generate under.
         let mut budget = 0usize;
-        let prepared = self.cache.prepare_guarded(&mut self.ctx, &id, &prompt.ids, &mut |n_past, new| {
+        let prepared = self.cache.prepare_guarded_headed(&mut self.ctx, &id, &prompt.ids, prompt.head, &mut |n_past, new| {
             budget = prompt.fit(n_past, new, max_ctx)?;
             Ok(())
         });

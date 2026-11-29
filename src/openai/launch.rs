@@ -24,6 +24,8 @@ pub struct LaunchOptions {
     pub seed: u64,
     /// `--park-bytes`: the parked-context cap in bytes (gj36.3.1).
     pub park_bytes: usize,
+    /// `--no-pin-head` turns this off: keep the snapshot at the end of the tool declaration (bead eza3).
+    pub pin_head: bool,
 }
 
 /// Everything the flags configure, ready to hand to the server and the engine factory.
@@ -64,7 +66,7 @@ pub fn wire(o: &LaunchOptions) -> Result<Wiring, String> {
     let state = Arc::new(StaticState::new(&o.model_name, o.ctx, &render::format_effort(effort)));
     let prompts = Arc::new(ServerPrompts { tk: tk.clone(), default_effort: Some(effort) });
     let cfg = ServerConfig { bind: SocketAddr::new(host, o.port), ..ServerConfig::default() };
-    let real = RealOptions { token_log: o.token_log.clone(), seed: o.seed, park_bytes: o.park_bytes };
+    let real = RealOptions { token_log: o.token_log.clone(), seed: o.seed, park_bytes: o.park_bytes, pin_head: o.pin_head };
     Ok(Wiring { cfg, state, prompts, tk, real, effort })
 }
 
@@ -97,6 +99,7 @@ mod tests {
             token_log: None,
             seed: 5,
             park_bytes: 4 << 30,
+            pin_head: true,
         }
     }
 
@@ -133,6 +136,8 @@ mod tests {
         assert_eq!(w.real.token_log.as_deref(), Some("/t.log"));
         assert_eq!(w.real.seed, 5);
         assert_eq!(w.real.park_bytes, 4 << 30);
+        assert!(w.real.pin_head);
+        assert!(!wire(&LaunchOptions { pin_head: false, ..opts() }).unwrap().real.pin_head);
         assert_eq!(wire(&LaunchOptions { park_bytes: 0, ..opts() }).unwrap().real.park_bytes, 0, "0 is how parking is turned off");
         assert_eq!(w.cfg.bind, "0.0.0.0:9100".parse().unwrap());
         assert_eq!((w.state.model.as_str(), w.state.n_ctx, w.state.effort.as_str()), ("x", 65024, "0.2"));
