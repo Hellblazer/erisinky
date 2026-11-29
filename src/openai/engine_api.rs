@@ -891,6 +891,13 @@ impl EngineCtx {
     pub fn n_past(&self) -> usize {
         self.n_past
     }
+
+    /// The engine under the context, for a harness that steps and reads logits itself (`examples/g1c_prefix_check.rs`).
+    /// A caller that steps the engine past `n_past` leaves the context's own bookkeeping behind: `reset` or `prefill`
+    /// from 0 before using the context again.
+    pub fn engine(&self) -> &Engine {
+        &self.eng
+    }
 }
 
 impl EngineContext for EngineCtx {

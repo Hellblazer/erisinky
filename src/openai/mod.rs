@@ -1,6 +1,7 @@
 pub mod convert;
 pub mod engine_api;
 pub mod guard;
+pub mod logit_compare;
 pub mod parse;
 pub mod prefix;
 pub mod render;
