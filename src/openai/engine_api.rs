@@ -296,3 +296,230 @@ impl EngineApi for Arc<FakeEngine> {
         self.run(req, sink)
     }
 }
+
+// ======================================================================================================================
+// gj36.2.13: the context operations prefix reuse needs. A separate block (and a separate trait, so the object-safe
+// `EngineApi` and its impls stay as they are); `prefix.rs` holds the logic that drives it.
+// ======================================================================================================================
+
+/// A failed context operation. The prefix logic treats any of them as "the engine state is unknown" and starts the
+/// next request from an empty context, except a refused `restore`, which only loses that checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CtxError(pub String);
+
+impl CtxError {
+    pub fn new(msg: impl Into<String>) -> Self {
+        CtxError(msg.into())
+    }
+}
+
+impl std::fmt::Display for CtxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// What prefix reuse asks of the engine. The state it manages is the full-attention K/V (indexed by position, so
+/// `truncate` rewinds it by itself) plus the recurrent state (conv state and the sliding-window ring), which no
+/// truncate can rewind: only `restore` of a snapshot taken at that exact position does. The real implementation
+/// (gj36.2.14) maps as follows:
+/// - `reset`: `Engine::reset()` (zeroes the conv state). `prefill(.., 0)` follows, as `Session::new` does.
+/// - `prefill(toks, from)`: `Session::resume(eng, tk, from)` then `Session::prefill(toks)`. `toks` is never empty and
+///   `from` equals the context's `n_past`. The next-token logits are those of the last prefilled token.
+/// - `snapshot`: `Engine::snapshot()`, about 164 MiB at a full window.
+/// - `restore`: `Engine::restore()` after checking that both buffers have the snapshot's lengths (`restore` itself
+///   copies the snapshot's length without checking). On a mismatch, return `Err` and leave the engine untouched.
+///   It restores the recurrent state only: no logits, no `n_past`.
+/// - `truncate(n)`: set the context's `n_past` to `n` (the next `Session::resume` takes it). Valid only right after a
+///   `restore` of the snapshot taken at `n`, or at the current `n_past`.
+pub trait EngineContext {
+    type Snapshot;
+    /// Forget everything: the next `prefill` starts at position 0.
+    fn reset(&mut self);
+    /// Feed `toks` (at least one) at positions `from..from + toks.len()`. `from` is the context's current `n_past`.
+    fn prefill(&mut self, toks: &[u32], from: usize) -> Result<(), CtxError>;
+    /// Copy the recurrent state at the current position.
+    fn snapshot(&mut self) -> Result<Self::Snapshot, CtxError>;
+    /// Put the recurrent state back as it was when `s` was taken. All or nothing.
+    fn restore(&mut self, s: &Self::Snapshot) -> Result<(), CtxError>;
+    /// Move the context position back to `n_past`.
+    fn truncate(&mut self, n_past: usize);
+}
+
+/// One call a `FakeContext` received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CtxCall {
+    Reset,
+    Prefill { from: usize, len: usize },
+    Snapshot,
+    /// `pos` is the position the snapshot was taken at.
+    Restore { pos: usize },
+    Truncate(usize),
+}
+
+#[derive(Default)]
+struct SnapCount {
+    live: std::cell::Cell<usize>,
+    peak: std::cell::Cell<usize>,
+}
+
+/// A snapshot of a `FakeContext`: no 164 MiB, only the recurrent hash and the position it was taken at. Counts itself
+/// in the context's live-snapshot gauge while it exists.
+pub struct FakeSnapshot {
+    pos: usize,
+    rec: u64,
+    count: std::rc::Rc<SnapCount>,
+}
+
+impl FakeSnapshot {
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+}
+
+impl Drop for FakeSnapshot {
+    fn drop(&mut self) {
+        self.count.live.set(self.count.live.get() - 1);
+    }
+}
+
+/// An `EngineContext` that records its calls and models the part of the real state that matters: the K/V is the token
+/// list (positions rewind by themselves), the recurrent state is an order-dependent hash of every token fed, which
+/// no `truncate` can undo. `prefill` refuses to run unless the hash is that of the tokens in the context, so a
+/// rewind without a matching `restore` fails the way it would corrupt the real model, loudly.
+pub struct FakeContext {
+    kv: Vec<u32>,
+    rec: u64,
+    calls: Vec<CtxCall>,
+    count: std::rc::Rc<SnapCount>,
+    refuse_restore: bool,
+    fail_prefill: bool,
+}
+
+fn fold_token(h: u64, t: u32) -> u64 {
+    (h.rotate_left(7) ^ (t as u64 + 1)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+fn fold_all(toks: &[u32]) -> u64 {
+    toks.iter().fold(0, |h, &t| fold_token(h, t))
+}
+
+impl FakeContext {
+    pub fn new() -> Self {
+        FakeContext {
+            kv: Vec::new(),
+            rec: 0,
+            calls: Vec::new(),
+            count: Default::default(),
+            refuse_restore: false,
+            fail_prefill: false,
+        }
+    }
+
+    /// Everything the context received, in order.
+    pub fn calls(&self) -> &[CtxCall] {
+        &self.calls
+    }
+
+    pub fn clear_calls(&mut self) {
+        self.calls.clear();
+    }
+
+    /// The tokens whose K/V the context holds.
+    pub fn kv(&self) -> &[u32] {
+        &self.kv
+    }
+
+    pub fn n_past(&self) -> usize {
+        self.kv.len()
+    }
+
+    /// True when the recurrent state is the one the tokens in the context produce.
+    pub fn coherent(&self) -> bool {
+        self.rec == fold_all(&self.kv)
+    }
+
+    /// Snapshots alive now, and the most there ever were at once.
+    pub fn live_snapshots(&self) -> usize {
+        self.count.live.get()
+    }
+
+    pub fn peak_snapshots(&self) -> usize {
+        self.count.peak.get()
+    }
+
+    /// Make every `restore` fail (all or nothing, nothing changes), as a length mismatch would.
+    pub fn refuse_restore(&mut self, yes: bool) {
+        self.refuse_restore = yes;
+    }
+
+    /// Make every `prefill` fail.
+    pub fn fail_prefill(&mut self, yes: bool) {
+        self.fail_prefill = yes;
+    }
+
+    /// Generation: feed tokens one by one, as the decode steps do. Panics on an incoherent state.
+    pub fn step(&mut self, toks: &[u32]) {
+        assert!(self.coherent(), "decode step on an incoherent recurrent state");
+        for &t in toks {
+            self.kv.push(t);
+            self.rec = fold_token(self.rec, t);
+        }
+    }
+}
+
+impl Default for FakeContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EngineContext for FakeContext {
+    type Snapshot = FakeSnapshot;
+
+    fn reset(&mut self) {
+        self.calls.push(CtxCall::Reset);
+        self.kv.clear();
+        self.rec = 0;
+    }
+
+    fn prefill(&mut self, toks: &[u32], from: usize) -> Result<(), CtxError> {
+        self.calls.push(CtxCall::Prefill { from, len: toks.len() });
+        if toks.is_empty() {
+            return Err(CtxError::new("prefill of no tokens"));
+        }
+        if self.fail_prefill {
+            return Err(CtxError::new("prefill failed"));
+        }
+        if from != self.kv.len() {
+            return Err(CtxError::new(format!("prefill from {from} but the context is at {}", self.kv.len())));
+        }
+        if !self.coherent() {
+            return Err(CtxError::new("recurrent state is not the state of the K/V (rewound without a restore)"));
+        }
+        self.step(toks);
+        Ok(())
+    }
+
+    fn snapshot(&mut self) -> Result<FakeSnapshot, CtxError> {
+        self.calls.push(CtxCall::Snapshot);
+        let live = self.count.live.get() + 1;
+        self.count.live.set(live);
+        self.count.peak.set(self.count.peak.get().max(live));
+        Ok(FakeSnapshot { pos: self.kv.len(), rec: self.rec, count: self.count.clone() })
+    }
+
+    fn restore(&mut self, s: &FakeSnapshot) -> Result<(), CtxError> {
+        self.calls.push(CtxCall::Restore { pos: s.pos });
+        if self.refuse_restore {
+            return Err(CtxError::new("snapshot does not fit the live buffers"));
+        }
+        self.rec = s.rec;
+        Ok(())
+    }
+
+    fn truncate(&mut self, n_past: usize) {
+        self.calls.push(CtxCall::Truncate(n_past));
+        self.kv.truncate(n_past);
+    }
+}
