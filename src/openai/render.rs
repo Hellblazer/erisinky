@@ -685,6 +685,22 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_builder_merges_neighbours_of_one_kind_and_drops_empty_text() {
+        // Neighbouring Bodies must be one segment, or each would be tokenized apart and a pre-token could split.
+        let mut p = Prompt::default();
+        p.template("");
+        p.body("");
+        p.template("<|a|>");
+        p.template("<|b|>");
+        p.body("x");
+        p.body("y");
+        p.body("");
+        p.template("<|c|>");
+        p.body("z");
+        assert_eq!(p.segs, [t("<|a|><|b|>"), b("xy"), t("<|c|>"), b("z")]);
+    }
+
+    #[test]
     fn every_body_is_bounded_by_template_control_literals() {
         // The reason tokenizing the segments apart equals tokenizing the whole string: no plain-text run is
         // split between a Template and a Body, and no two Bodies touch.
@@ -951,7 +967,11 @@ mod tests {
 
     #[test]
     fn numbers_built_in_code_have_no_lexeme_and_print_as_ints_or_float_reprs() {
-        for (n, want) in [(1.0, "1"), (-7.0, "-7"), (0.0, "0"), (2.5, "2.5"), (1e20, "1e+20"), (0.00001, "1e-05")] {
+        for (n, want) in [
+            (1.0, "1"), (-7.0, "-7"), (0.0, "0"), (2.5, "2.5"), (1e20, "1e+20"), (0.00001, "1e-05"),
+            // integral values print as ints below the i64 range and as float reprs from there
+            (1e16, "10000000000000000"), (9.1e18, "9100000000000000000"), (1e19, "1e+19"), (-1e19, "-1e+19"),
+        ] {
             let mut out = String::new();
             json_num(n, None, &mut out);
             assert_eq!(out, want, "{n:e}");
