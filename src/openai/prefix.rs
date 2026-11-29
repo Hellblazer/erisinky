@@ -125,19 +125,35 @@ pub enum LogitsSource {
 pub struct PrefixReport {
     pub prompt_tokens: usize,
     pub prefilled_tokens: usize,
-    /// Tokens of context given up, `committed.len() - pos`. `None` when no checkpoint was restored.
+    /// Tokens the context held before this request (the committed list).
+    pub committed: usize,
+    /// Longest common prefix of the request and the committed list: where this request first differs from what the
+    /// context held. Equal to `committed` for an append; a rollback or full re-prefill means it is less. With the
+    /// previous request's `prompt_tokens` it tells a changed prompt (`lcp` below it) from a re-tokenized generation
+    /// (`lcp` at or past it).
+    pub lcp: usize,
+    /// Tokens of context given up, `committed - pos`, when a checkpoint was restored and the request still had
+    /// tokens to prefill. `None` otherwise, an end-of-request restore included (`restore_exact`).
     pub rollback: Option<usize>,
+    /// The request's end is a checkpoint with logits: restored, nothing prefilled (a retry of the same prompt).
+    /// Not a rollback: the generation after the checkpoint is given up, the prompt is unchanged. It is counted in
+    /// `PrefixStats::exact_restores`, so exact retries do not inflate the rollback rate (G1d).
+    pub restore_exact: bool,
     pub full_reprefill: bool,
     pub logits: LogitsSource,
 }
 
 impl PrefixReport {
-    /// `prompt_tokens=N prefilled_tokens=M rollback=<depth|none> full_reprefill=<yes|no>`: the keys and order the
-    /// request log line of gj36.2.14 carries, which P3 parses.
+    /// `prompt_tokens=N prefilled_tokens=M committed=C lcp=L rollback=<depth|none> restore=<exact|none>
+    /// full_reprefill=<yes|no>`: the prefix half of the request log line (`reqlog`), which P3 parses.
     pub fn fields(&self) -> String {
         let rollback = self.rollback.map_or("none".to_string(), |d| d.to_string());
+        let restore = if self.restore_exact { "exact" } else { "none" };
         let full = if self.full_reprefill { "yes" } else { "no" };
-        format!("prompt_tokens={} prefilled_tokens={} rollback={rollback} full_reprefill={full}", self.prompt_tokens, self.prefilled_tokens)
+        format!(
+            "prompt_tokens={} prefilled_tokens={} committed={} lcp={} rollback={rollback} restore={restore} full_reprefill={full}",
+            self.prompt_tokens, self.prefilled_tokens, self.committed, self.lcp
+        )
     }
 
     /// `req=<id> ` followed by `fields()`.
@@ -151,7 +167,10 @@ impl PrefixReport {
 pub struct PrefixStats {
     pub requests: usize,
     pub cold_starts: usize,
+    /// Checkpoint restores that still left tokens to prefill. A restore at the request's end is `exact_restores`.
     pub rollbacks: usize,
+    /// Restores at the request's end (`PrefixReport::restore_exact`).
+    pub exact_restores: usize,
     pub full_reprefills: usize,
 }
 
@@ -234,19 +253,26 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         let lcp = common_prefix(&self.committed, req);
         match self.apply(ctx, req, lcp, fit) {
             Ok((start, plan)) => {
+                // A restore at the request's very end prefills nothing: the prompt is unchanged and only the
+                // generation after it is given up. That is a retry, not a rollback.
+                let exact = matches!(plan, Plan::Rollback { .. }) && start == req.len();
                 let report = PrefixReport {
                     prompt_tokens: req.len(),
                     prefilled_tokens: req.len() - start,
+                    committed: before,
+                    lcp,
                     rollback: match plan {
-                        Plan::Rollback { pos } => Some(before - pos),
+                        Plan::Rollback { pos } if !exact => Some(before - pos),
                         _ => None,
                     },
+                    restore_exact: exact,
                     full_reprefill: plan == Plan::Full,
-                    logits: if matches!(plan, Plan::Rollback { .. }) && start == req.len() { LogitsSource::Restored } else { LogitsSource::Live },
+                    logits: if exact { LogitsSource::Restored } else { LogitsSource::Live },
                 };
                 self.stats.requests += 1;
                 match plan {
                     Plan::Cold => self.stats.cold_starts += 1,
+                    Plan::Rollback { .. } if exact => self.stats.exact_restores += 1,
                     Plan::Rollback { .. } => self.stats.rollbacks += 1,
                     Plan::Full => self.stats.full_reprefills += 1,
                     Plan::Same | Plan::Append { .. } => {}
@@ -490,21 +516,44 @@ mod tests {
         let g = seq(200, 5);
         // cold
         r.turn("a1", &p, &g);
-        assert_eq!(r.last_line(), "req=a1 prompt_tokens=10 prefilled_tokens=10 rollback=none full_reprefill=no");
-        // append
+        assert_eq!(r.last_line(), "req=a1 prompt_tokens=10 prefilled_tokens=10 committed=0 lcp=0 rollback=none restore=none full_reprefill=no");
+        // append: the committed list (15) is a prefix of the request
         r.turn("a2", &cat(&[&p, &g, &[300, 301]]), &seq(400, 3));
-        assert_eq!(r.last_line(), "req=a2 prompt_tokens=17 prefilled_tokens=2 rollback=none full_reprefill=no");
+        assert_eq!(r.last_line(), "req=a2 prompt_tokens=17 prefilled_tokens=2 committed=15 lcp=15 rollback=none restore=none full_reprefill=no");
         // rollback: committed is 20 long, prompt checkpoints at 10 and 17, diverge at 18
         let req = cat(&[&p, &g, &[300, 301], &[400], &[777], &seq(500, 2)]);
         r.turn("a3", &req, &[]);
-        assert_eq!(r.last_line(), "req=a3 prompt_tokens=21 prefilled_tokens=4 rollback=3 full_reprefill=no");
+        assert_eq!(r.last_line(), "req=a3 prompt_tokens=21 prefilled_tokens=4 committed=20 lcp=18 rollback=3 restore=none full_reprefill=no");
         // full re-prefill
         r.turn("a4", &seq(900, 6), &seq(950, 2));
-        assert_eq!(r.last_line(), "req=a4 prompt_tokens=6 prefilled_tokens=6 rollback=none full_reprefill=yes");
-        // exact retry: a restore alone, two generated tokens given up
+        assert_eq!(r.last_line(), "req=a4 prompt_tokens=6 prefilled_tokens=6 committed=21 lcp=0 rollback=none restore=none full_reprefill=yes");
+        // exact retry: a restore alone, two generated tokens given up. Not a rollback: restore=exact.
         r.turn("a5", &seq(900, 6), &[]);
-        assert_eq!(r.last_line(), "req=a5 prompt_tokens=6 prefilled_tokens=0 rollback=2 full_reprefill=no");
+        assert_eq!(r.last_line(), "req=a5 prompt_tokens=6 prefilled_tokens=0 committed=8 lcp=6 rollback=none restore=exact full_reprefill=no");
         assert_eq!(r.lines.borrow().len(), 5, "one line per request");
+    }
+
+    #[test]
+    fn exact_retries_are_counted_apart_from_rollbacks() {
+        let mut r = Rig::new();
+        let p = seq(100, 10);
+        let g = seq(200, 5);
+        r.turn("1", &p, &g);
+        let rep = r.turn("2", &p, &g);
+        assert!(rep.restore_exact);
+        assert_eq!((rep.rollback, rep.prefilled_tokens, rep.logits), (None, 0, LogitsSource::Restored));
+        let rep = r.turn("3", &p, &g);
+        assert!(rep.restore_exact, "and again");
+        let s = r.cache.stats();
+        assert_eq!((s.rollbacks, s.exact_restores, s.full_reprefills), (0, 2, 0), "two retries, no rollback");
+        // a real rollback still counts as one: diverge inside the generation, with a new turn after it
+        let req = cat(&[&p, &g[..2], &[999, 998], &seq(300, 4)]);
+        let rep = r.turn("4", &req, &[]);
+        assert!(!rep.restore_exact);
+        assert_eq!(rep.rollback, Some(5));
+        assert_eq!((rep.committed, rep.lcp), (15, 12));
+        let s = r.cache.stats();
+        assert_eq!((s.rollbacks, s.exact_restores), (1, 2));
     }
 
     #[test]
@@ -567,7 +616,8 @@ mod tests {
         r.ctx.clear_calls();
         let rep = r.turn("2", &p, &seq(300, 3));
         assert_eq!(rep.prefilled_tokens, 0);
-        assert_eq!(rep.rollback, Some(5));
+        assert_eq!((rep.rollback, rep.restore_exact), (None, true), "a restore at the request's end is not a rollback");
+        assert_eq!((rep.committed, rep.lcp), (15, 10), "the five generated tokens were given up");
         assert!(!rep.full_reprefill);
         assert_eq!(rep.logits, LogitsSource::Restored);
         assert_eq!(r.non_snapshot_calls(), vec![CtxCall::Restore { pos: 10 }, CtxCall::Truncate(10)], "no prefill, no reset");
@@ -577,7 +627,7 @@ mod tests {
         assert_eq!((rep.prefilled_tokens, rep.logits), (0, LogitsSource::Restored));
         assert_eq!(r.non_snapshot_calls(), vec![CtxCall::Restore { pos: 10 }, CtxCall::Truncate(10)]);
         let s = r.cache.stats();
-        assert_eq!((s.rollbacks, s.full_reprefills), (2, 0));
+        assert_eq!((s.rollbacks, s.exact_restores, s.full_reprefills), (0, 2, 0));
     }
 
     #[test]
@@ -1049,7 +1099,7 @@ mod composed {
         let calls = c.calls();
         assert_eq!(calls, vec![CtxCall::Restore { pos: 60 }, CtxCall::Truncate(60)]);
         assert!(!calls.iter().any(|c| matches!(c, CtxCall::Prefill { .. })), "Session::prefill asserts on an empty input");
-        assert_eq!(c.cache.stats().rollbacks, 1);
+        assert_eq!((c.cache.stats().rollbacks, c.cache.stats().exact_restores), (0, 1));
         // A request equal to the committed list is `Same`: also an empty suffix, also no prefill.
         c.ctx.clear_calls();
         c.guard_calls.clear();

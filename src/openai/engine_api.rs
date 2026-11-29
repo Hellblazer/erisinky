@@ -648,6 +648,7 @@ impl EngineContext for FakeContext {
 use super::guard::PromptTokens;
 use super::parse::{OutputParser, Specials};
 use super::prefix::{PrefixCache, PrefixReport, PrepareError};
+use super::reqlog::{now_ms, Outcome, RequestLine};
 use crate::engine::{Engine, EXT};
 use crate::sampler::Sampler;
 use crate::session::Session;
@@ -786,26 +787,6 @@ pub struct DecodeReport {
     pub finish: FinishReason,
 }
 
-/// The one `key=value` line P3 parses: `req=<id>`, then `PrefixReport::fields()` (prompt_tokens, prefilled_tokens,
-/// rollback, full_reprefill), then the generation fields.
-pub fn request_line(id: &str, prefix: &PrefixReport, d: &DecodeReport) -> String {
-    let tok_s = if d.decode_secs > 0.0 { d.decode_tokens as f64 / d.decode_secs } else { 0.0 };
-    format!(
-        "req={id} {} prompt_s={:.3} decode_tokens={} decode_tok_s={:.2} peak_ctx={} finish_reason={}",
-        prefix.fields(),
-        d.prompt_secs,
-        d.decode_tokens,
-        tok_s,
-        d.peak_ctx,
-        d.finish.as_str()
-    )
-}
-
-/// The line for a request that ended in an error before it produced a reply.
-pub fn error_line(id: &str, prompt_tokens: usize, e: &ApiError) -> String {
-    format!("req={id} prompt_tokens={prompt_tokens} finish_reason=error error_status={}", e.status)
-}
-
 /// Sits between `Session::generate`'s `on_token` and the sink: records the ids, feeds the output parser, checks for a
 /// cancel before each token, and works out how the generation ended. `Session::generate` stops on the end-of-sampling
 /// token before it calls `on_token` for it, so the stop token is added in `finish` from the count `generate` returns.
@@ -816,11 +797,12 @@ pub struct TurnTap<'a> {
     eos: u32,
     tokens: Vec<u32>,
     calls: usize,
+    cancelled: bool,
 }
 
 impl<'a> TurnTap<'a> {
     pub fn new(sp: Specials, sink: &'a mut dyn JobSink, decode: &'a dyn Fn(u32) -> Vec<u8>) -> Self {
-        TurnTap { parser: OutputParser::new(sp), sink, decode, eos: sp.eos, tokens: Vec::new(), calls: 0 }
+        TurnTap { parser: OutputParser::new(sp), sink, decode, eos: sp.eos, tokens: Vec::new(), calls: 0, cancelled: false }
     }
 
     /// The `on_token` closure body. The token is recorded first, whatever the answer, because the engine has already
@@ -830,6 +812,7 @@ impl<'a> TurnTap<'a> {
         self.calls += 1;
         self.tokens.push(t);
         if self.sink.cancelled() {
+            self.cancelled = true;
             return false;
         }
         let bytes = (self.decode)(t);
@@ -837,6 +820,11 @@ impl<'a> TurnTap<'a> {
             self.sink.delta(d);
         }
         true
+    }
+
+    /// True when `on_token` met a cancel and stopped the generation.
+    pub fn was_cancelled(&self) -> bool {
+        self.cancelled
     }
 
     /// `generated` is what `Session::generate` returned: how many tokens it sampled. More than `on_token` saw means it
@@ -1030,8 +1018,16 @@ impl RealEngine {
     }
 
     fn fail(&mut self, id: &str, prompt_tokens: usize, e: ApiError) -> ApiError {
-        (self.log)(&error_line(id, prompt_tokens, &e));
+        let line = RequestLine { ts_ms: now_ms(), id: Some(id), outcome: Outcome::Error, status: Some(e.status), prompt_tokens: Some(prompt_tokens), prefix: None, gen: None };
+        (self.log)(&line.render());
         e
+    }
+
+    /// One request line, at the end of a request that got as far as the engine's prefix step.
+    fn ok_line(&mut self, id: &str, outcome: Outcome, prefix: &PrefixReport, d: &DecodeReport) {
+        let status = (outcome == Outcome::Ok).then_some(200);
+        let line = RequestLine { ts_ms: now_ms(), id: Some(id), outcome, status, prompt_tokens: None, prefix: Some(prefix), gen: Some(d) };
+        (self.log)(&line.render());
     }
 }
 
@@ -1065,7 +1061,7 @@ impl EngineApi for RealEngine {
         if sink.cancelled() {
             let _ = self.cache.finish(&[], self.ctx.n_past);
             let d = DecodeReport { prompt_secs, decode_tokens: 0, decode_secs: 0.0, peak_ctx: self.ctx.n_past, finish: FinishReason::Length };
-            (self.log)(&request_line(&id, &prefix, &d));
+            self.ok_line(&id, Outcome::Cancelled, &prefix, &d);
             return Ok(GenSummary { finish: FinishReason::Length, prompt_tokens: n_prompt, completion_tokens: 0 });
         }
 
@@ -1089,6 +1085,7 @@ impl EngineApi for RealEngine {
         // `max_tokens` counts thinking tokens, and `generate` always emits one token, so the floor is 1.
         let n = sess.generate(first, budget.max(1), &mut sampler, |t| tap.on_token(t));
         let (n_past, decode_secs) = (sess.n_past, sess.stats.gen_time.as_secs_f64());
+        let cancelled = tap.was_cancelled();
         let (tokens, finish) = tap.finish(n);
         self.ctx.n_past = n_past;
         self.ctx.logits_at = Some(n_past);
@@ -1102,7 +1099,8 @@ impl EngineApi for RealEngine {
             }
         }
         let d = DecodeReport { prompt_secs, decode_tokens: n, decode_secs, peak_ctx: n_past, finish };
-        (self.log)(&request_line(&id, &prefix, &d));
+        let outcome = if cancelled { Outcome::Cancelled } else { Outcome::Ok };
+        self.ok_line(&id, outcome, &prefix, &d);
         Ok(GenSummary { finish, prompt_tokens: n_prompt, completion_tokens: n })
     }
 }
@@ -1184,38 +1182,6 @@ mod real_tests {
     fn stored_logits_of_the_wrong_length_are_refused() {
         let e = check_restore((100, 200), (100, 200), Some(7), 8).unwrap_err();
         assert!(e.0.contains("logits"), "{e}");
-    }
-
-    // ---- the request log line
-
-    fn prefix(prompt: usize, prefilled: usize, rollback: Option<usize>, full: bool) -> PrefixReport {
-        PrefixReport { prompt_tokens: prompt, prefilled_tokens: prefilled, rollback, full_reprefill: full, logits: crate::openai::prefix::LogitsSource::Live }
-    }
-
-    #[test]
-    fn the_request_line_is_the_prefix_fields_then_the_generation_fields_in_a_fixed_order() {
-        let d = DecodeReport { prompt_secs: 1.5, decode_tokens: 120, decode_secs: 3.0, peak_ctx: 4321, finish: FinishReason::ToolCalls };
-        let l = request_line("7", &prefix(900, 40, Some(12), false), &d);
-        assert_eq!(
-            l,
-            "req=7 prompt_tokens=900 prefilled_tokens=40 rollback=12 full_reprefill=no prompt_s=1.500 decode_tokens=120 decode_tok_s=40.00 \
-             peak_ctx=4321 finish_reason=tool_calls"
-        );
-        // no rollback, a full re-prefill, and the other two finish reasons
-        let d = DecodeReport { prompt_secs: 0.0, decode_tokens: 0, decode_secs: 0.0, peak_ctx: 10, finish: FinishReason::Length };
-        let l = request_line("8", &prefix(10, 10, None, true), &d);
-        assert_eq!(
-            l,
-            "req=8 prompt_tokens=10 prefilled_tokens=10 rollback=none full_reprefill=yes prompt_s=0.000 decode_tokens=0 decode_tok_s=0.00 \
-             peak_ctx=10 finish_reason=length"
-        );
-        assert!(request_line("9", &prefix(1, 1, None, false), &DecodeReport { finish: FinishReason::Stop, ..d }).ends_with("finish_reason=stop"));
-    }
-
-    #[test]
-    fn an_error_line_names_the_status() {
-        let e = ApiError::context_length_exceeded("too long");
-        assert_eq!(error_line("3", 500, &e), "req=3 prompt_tokens=500 finish_reason=error error_status=400");
     }
 
     // ---- the token log

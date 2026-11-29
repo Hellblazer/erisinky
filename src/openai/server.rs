@@ -36,6 +36,7 @@
 use super::engine_api::{EngineApi, GenSummary, JobSink};
 use super::guard::{Prompt, PromptTokens};
 use super::parse::{json_string, Delta};
+use super::reqlog::{unserved_line, Outcome};
 use super::request::{parse_chat_request, ApiError, ChatRequest, MAX_BODY_BYTES};
 use super::sse::{self, Accum, ChunkMeta, Usage};
 use std::io::{ErrorKind, Read, Write};
@@ -144,6 +145,9 @@ pub struct StaticState {
     pub effort: String,
     pub build_info: String,
     pub loaded: AtomicBool,
+    /// Where the server's own request lines go (`reqlog`): requests it refused before queueing and jobs it skipped.
+    /// The engine writes the lines of the requests it served. Stderr as `[inkling] <line>` unless replaced.
+    log: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 impl StaticState {
@@ -155,7 +159,19 @@ impl StaticState {
             effort: effort.to_string(),
             build_info: build_info(),
             loaded: AtomicBool::new(false),
+            log: Box::new(|l| eprintln!("[inkling] {l}")),
         }
+    }
+
+    /// Send the server's request lines to `log` instead of stderr.
+    pub fn with_log(mut self, log: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.log = Box::new(log);
+        self
+    }
+
+    /// Write one request line for a request that never reached the engine (`reqlog::unserved_line`).
+    fn note_unserved(&self, outcome: Outcome, status: Option<u16>, prompt_tokens: Option<usize>) {
+        (self.log)(&unserved_line(outcome, status, prompt_tokens));
     }
 
     pub fn set_loaded(&self, loaded: bool) {
@@ -353,11 +369,13 @@ impl JobSink for ChannelSink<'_> {
 
 /// The engine thread: build the engine here (it may not be `Send`), then run jobs in arrival order until the queue
 /// closes. A job whose client left while it waited is skipped without touching the engine.
-fn engine_main(queue: Arc<JobQueue>, make_engine: impl FnOnce() -> Box<dyn EngineApi>) {
+fn engine_main(queue: Arc<JobQueue>, state: Arc<StaticState>, make_engine: impl FnOnce() -> Box<dyn EngineApi>) {
     let mut engine = make_engine();
     while let Some(job) = queue.next() {
         let Job { req, prompt, cancel, tx } = job;
-        if !cancel.load(Ordering::SeqCst) {
+        if cancel.load(Ordering::SeqCst) {
+            state.note_unserved(Outcome::Skipped, None, Some(prompt.ids.len()));
+        } else {
             let result = engine.generate(&req, &prompt, &mut ChannelSink { cancel: &cancel, tx: &tx });
             drop((req, prompt));
             let _ = tx.send(match result {
@@ -452,7 +470,8 @@ where
     let parse_gate = Gate::new(cfg.max_parses.max(1));
     let queue = JobQueue::new(cfg.max_queue);
     let engine_queue = queue.clone();
-    std::thread::Builder::new().name("openai-engine".into()).spawn(move || engine_main(engine_queue, make_engine))?;
+    let engine_state = state.clone();
+    std::thread::Builder::new().name("openai-engine".into()).spawn(move || engine_main(engine_queue, engine_state, make_engine))?;
     let ctx = Arc::new(Ctx { cfg, state, queue: queue.clone(), parse_gate: parse_gate.clone(), prompts });
     let stop_flag = stop.clone();
     let join = std::thread::Builder::new().name("openai-accept".into()).spawn(move || {
@@ -711,6 +730,14 @@ fn handle_connection(mut stream: TcpStream, ctx: &Ctx) {
     finish(&mut stream);
 }
 
+/// A refusal of a chat request, with its request line (a head that never arrived has no request to log).
+fn refuse_with_line(stream: &mut TcpStream, ctx: &Ctx, r: Refusal) {
+    if let Refusal::Reply { status, .. } = &r {
+        ctx.state.note_unserved(Outcome::Refused, Some(*status), None);
+    }
+    reply_refusal(stream, r)
+}
+
 fn reply_refusal(stream: &mut TcpStream, r: Refusal) {
     if let Refusal::Reply { status, error_type, message } = r {
         write_error(stream, status, error_type, &message, &[]);
@@ -751,9 +778,10 @@ fn serve(stream: &mut TcpStream, ctx: &Ctx) {
 fn chat(stream: &mut TcpStream, head: &mut Head, ctx: &Ctx) {
     let len = match declared_length(head) {
         Ok(n) => n,
-        Err(r) => return reply_refusal(stream, r),
+        Err(r) => return refuse_with_line(stream, ctx, r),
     };
     if !ctx.state.is_loaded() {
+        ctx.state.note_unserved(Outcome::Refused, Some(503), None);
         return write_error(stream, 503, "server_error", "model is not loaded yet", &[("Retry-After", "1")]);
     }
     if head.header_values("expect").any(|v| v.eq_ignore_ascii_case("100-continue")) {
@@ -762,13 +790,14 @@ fn chat(stream: &mut TcpStream, head: &mut Head, ctx: &Ctx) {
     }
     let body = match read_body(stream, head, len, &ctx.cfg) {
         Ok(b) => b,
-        Err(r) => return reply_refusal(stream, r),
+        Err(r) => return refuse_with_line(stream, ctx, r),
     };
     // The permit covers parse, render and tokenize: it is gone before the engine is called, so a long generation
     // never holds one and a queue of generations cannot starve parsing. Tokenizing a full context takes real CPU
     // (the engine thread wants a core), which is why it is inside the cap and not beside it.
     let prepared = {
         let Some(_permit) = ctx.parse_gate.acquire_timeout(ctx.cfg.parse_wait) else {
+            ctx.state.note_unserved(Outcome::Refused, Some(503), None);
             return write_error(stream, 503, "server_error", "too many requests are being parsed; retry", &[("Retry-After", "1")]);
         };
         parse_chat_request(&body).and_then(|req| {
@@ -779,12 +808,19 @@ fn chat(stream: &mut TcpStream, head: &mut Head, ctx: &Ctx) {
     drop(body);
     let (req, ids) = match prepared {
         Ok(r) => r,
-        Err(e) => return write_api_error(stream, &e),
+        Err(e) => {
+            ctx.state.note_unserved(Outcome::Refused, Some(e.status), None);
+            return write_api_error(stream, &e);
+        }
     };
     // The guard: before a single response byte, so an overflow is a 400 and not an error inside an open stream.
+    let n_prompt = ids.len();
     let prompt = match Prompt::for_request(&req, ids, ctx.cfg.default_max_tokens, ctx.state.n_ctx) {
         Ok(p) => p,
-        Err(e) => return write_api_error(stream, &e),
+        Err(e) => {
+            ctx.state.note_unserved(Outcome::Refused, Some(e.status), Some(n_prompt));
+            return write_api_error(stream, &e);
+        }
     };
     let streaming = req.stream;
     let include_usage = req.stream_options.include_usage;
@@ -793,9 +829,13 @@ fn chat(stream: &mut TcpStream, head: &mut Head, ctx: &Ctx) {
     match ctx.queue.admit(Job { req, prompt, cancel: cancel.clone(), tx }) {
         Ok(()) => {}
         Err(Refused::Full) => {
+            ctx.state.note_unserved(Outcome::Refused, Some(503), Some(n_prompt));
             return write_error(stream, 503, "server_error", "too many requests are queued; retry later", &[("Retry-After", "5")]);
         }
-        Err(Refused::Closed) => return write_error(stream, 503, "server_error", "the server is shutting down", &[]),
+        Err(Refused::Closed) => {
+            ctx.state.note_unserved(Outcome::Refused, Some(503), Some(n_prompt));
+            return write_error(stream, 503, "server_error", "the server is shutting down", &[]);
+        }
     }
     // However this thread leaves, the job is told: a finished job ignores the flag, an unfinished one stops.
     let _cancel = CancelOnDrop(cancel);
@@ -2286,6 +2326,97 @@ mod tests {
         let third = exchange(addr, &post_chat_raw(&guarded_body(false, Some(5))), secs(3));
         assert_context_error(&third);
         assert!(srv.parse_gate().try_acquire().is_some());
+        srv.shutdown();
+    }
+
+    // ---- the request line of requests the engine never served (gj36.2.17 S3) ----
+
+    type Lines = Arc<Mutex<Vec<String>>>;
+
+    fn logging_state(n_ctx: usize) -> (Arc<StaticState>, Lines) {
+        let lines: Lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let st = Arc::new(StaticState::new("inkling-test", n_ctx, "medium").with_log(move |l| sink.lock().unwrap().push(l.to_string())));
+        st.set_loaded(true);
+        (st, lines)
+    }
+
+    fn line_keys(line: &str) -> Vec<&str> {
+        line.split(' ').map(|kv| kv.split_once('=').unwrap_or_else(|| panic!("{kv} in {line}")).0).collect()
+    }
+
+    fn field_of<'a>(line: &'a str, key: &str) -> &'a str {
+        line.split(' ').find_map(|kv| kv.strip_prefix(&format!("{key}="))).unwrap_or_else(|| panic!("no {key} in {line}"))
+    }
+
+    #[test]
+    fn a_refused_chat_request_leaves_one_line_with_the_same_keys_as_a_served_one() {
+        let p = guarded_len();
+        let (st, lines) = logging_state(p + 100);
+        let srv = spawn(test_cfg(), st, Arc::new(ByteTokens), quick_engine()).unwrap();
+        let addr = srv.local_addr();
+        let t0 = crate::openai::reqlog::now_ms();
+        // too long for the context: 400, prompt length known
+        assert_context_error(&exchange(addr, &post_chat_raw(&guarded_body(false, Some(101))), secs(2)));
+        // not JSON: 400, no prompt
+        assert_eq!(exchange(addr, &post_chat_raw("{"), secs(2)).status, 400);
+        // no Content-Length: 411
+        assert_eq!(exchange(addr, b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n", secs(2)).status, 411);
+        let l = lines.lock().unwrap().clone();
+        assert_eq!(l.len(), 3, "{l:?}");
+        for line in &l {
+            assert_eq!(line_keys(line), crate::openai::reqlog::KEYS, "{line}");
+            assert_eq!((field_of(line, "outcome"), field_of(line, "req"), field_of(line, "finish_reason")), ("refused", "-", "refused"), "{line}");
+            assert!(field_of(line, "ts").parse::<u64>().unwrap() >= t0, "{line}");
+        }
+        assert_eq!((field_of(&l[0], "status"), field_of(&l[0], "prompt_tokens")), ("400", p.to_string().as_str()), "{}", l[0]);
+        assert_eq!((field_of(&l[1], "status"), field_of(&l[1], "prompt_tokens")), ("400", "-"), "{}", l[1]);
+        assert_eq!(field_of(&l[2], "status"), "411");
+        srv.shutdown();
+    }
+
+    #[test]
+    fn a_request_refused_because_the_queue_is_full_leaves_a_line_with_its_prompt_length() {
+        let mut cfg = test_cfg();
+        cfg.max_queue = 1;
+        let (st, lines) = logging_state(131072);
+        let engine = Arc::new(FakeEngine::new(secs(60)));
+        let srv = spawn(cfg, st, Arc::new(ByteTokens), engine.clone()).unwrap();
+        let addr = srv.local_addr();
+        let _a = open_stream(addr, &stream_body("A", false), secs(2));
+        wait_for("A to run", || engine.entered() == 1);
+        let r = exchange(addr, &post_chat_raw(&plain_body("B")), secs(2));
+        assert_eq!(r.status, 503);
+        let l = lines.lock().unwrap().clone();
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!((field_of(&l[0], "outcome"), field_of(&l[0], "status")), ("refused", "503"), "{}", l[0]);
+        assert!(field_of(&l[0], "prompt_tokens").parse::<usize>().unwrap() > 0, "{}", l[0]);
+        engine.release();
+        srv.shutdown();
+    }
+
+    #[test]
+    fn a_job_skipped_because_its_client_left_while_it_waited_leaves_a_skipped_line() {
+        let mut cfg = test_cfg();
+        cfg.disconnect_poll = ms(50);
+        let (st, lines) = logging_state(131072);
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO));
+        engine.push_script(FakeScript::tokens(1, Duration::ZERO).with_prefill(secs(1))); // A
+        let srv = spawn(cfg, st, Arc::new(ByteTokens), engine.clone()).unwrap();
+        let addr = srv.local_addr();
+        let mut a = open_stream(addr, &stream_body("A", false), secs(2));
+        wait_for("A to run", || engine.entered() == 1);
+        let b = open_stream(addr, &stream_body("B", false), secs(2));
+        wait_for("B to queue", || srv.queued() == 1);
+        drop(b);
+        assert_eq!(a.all(secs(10)).last(), Some(&Frame::Done));
+        wait_for("B to be skipped", || !lines.lock().unwrap().is_empty());
+        let l = lines.lock().unwrap().clone();
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!(line_keys(&l[0]), crate::openai::reqlog::KEYS, "{}", l[0]);
+        assert_eq!((field_of(&l[0], "outcome"), field_of(&l[0], "finish_reason"), field_of(&l[0], "status")), ("skipped", "skipped", "-"), "{}", l[0]);
+        assert!(field_of(&l[0], "prompt_tokens").parse::<usize>().unwrap() > 0);
+        assert_eq!(engine.started_order(), ["A"], "B never reached the engine");
         srv.shutdown();
     }
 }

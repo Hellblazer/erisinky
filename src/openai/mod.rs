@@ -6,6 +6,7 @@ pub mod logit_compare;
 pub mod parse;
 pub mod prefix;
 pub mod render;
+pub mod reqlog;
 pub mod request;
 pub mod server;
 pub mod sse;

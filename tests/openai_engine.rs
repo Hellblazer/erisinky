@@ -85,12 +85,15 @@ fn the_real_engine_generates_reuses_prefixes_and_matches_a_cold_prefill() {
     let (a1, l1, _) = run(&mut e, &p1, "");
     assert_eq!(num(&l1, "prefilled_tokens"), num(&l1, "prompt_tokens"), "{l1}");
     assert_eq!(field(&l1, "rollback"), "none");
+    assert_eq!((num(&l1, "committed"), num(&l1, "lcp")), (0, 0), "a cold start: {l1}");
     assert!(!a1.content.is_empty() || !a1.reasoning.is_empty(), "no output: {l1}");
 
     // 2. the same request again: a restore of the checkpoint at the prompt's end, nothing prefilled, same greedy reply
     let (a2, l2, _) = run(&mut e, &p1, "");
     assert_eq!(num(&l2, "prefilled_tokens"), 0, "{l2}");
-    assert_ne!(field(&l2, "rollback"), "none", "{l2}");
+    assert_eq!((field(&l2, "restore"), field(&l2, "rollback")), ("exact".to_string(), "none".to_string()), "an end-of-request restore is not a rollback: {l2}");
+    assert_eq!(num(&l2, "lcp"), num(&l2, "prompt_tokens"), "{l2}");
+    assert!(num(&l2, "committed") > num(&l2, "lcp"), "the generation after the checkpoint was given up: {l2}");
     assert_eq!((&a2.reasoning, &a2.content), (&a1.reasoning, &a1.content), "an exact retry must reproduce the greedy reply");
 
     // 3. a longer conversation that shares p1 as its prefix: only the new part is prefilled
@@ -121,4 +124,15 @@ fn the_real_engine_generates_reuses_prefixes_and_matches_a_cold_prefill() {
     assert!(sum.completion_tokens < 50, "cancel was not honoured: {sum:?}");
     let (a3, _, _) = run(&mut e, &p1, "");
     assert_eq!((&a3.reasoning, &a3.content), (&a1.reasoning, &a1.content), "after a cancel the next greedy reply is unchanged");
+
+    // 7. one line per request, every one with the same keys and a clock
+    let all = lines.borrow().clone();
+    assert_eq!(all.len(), 8, "run() x7 (cold, retry, reuse, cold again, two sampled, one after the cancel) + the cancelled one: {all:?}");
+    for l in &all {
+        let keys: Vec<&str> = l.split(' ').map(|kv| kv.split_once('=').unwrap().0).collect();
+        assert_eq!(keys, inkling::openai::reqlog::KEYS, "{l}");
+        assert!(field(l, "ts").parse::<u64>().unwrap() > 1_700_000_000_000, "{l}");
+    }
+    let outcomes: Vec<String> = all.iter().map(|l| field(l, "outcome")).collect();
+    assert_eq!(outcomes, ["ok", "ok", "ok", "ok", "ok", "ok", "cancelled", "ok"], "the request the client left is the one marked cancelled");
 }
