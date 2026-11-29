@@ -10,8 +10,9 @@
 //!   `Effort::Value` is never produced; only `Effort::Named` is.
 //! * Renderer, kept: an unknown effort name, and every other refusal T raises, comes back as
 //!   `RenderError` from `render_chat` and is a 400 here (`render_prompt`).
-//! * The request layer has no `name` field on a message, so `render::Message::name` is always `None` here;
-//!   T uses a message `name` only for a tool or assistant header.
+//! * A message `name` is read on assistant and tool messages (`request::Message::name`) and passed through as
+//!   `render::Message::name`; T uses it only for a tool or assistant header and refuses an assistant `name` that
+//!   differs from one of its tool calls, which comes back as a 400 here.
 //!
 //! Tool declarations arrive as raw JSON (`ChatRequest::tools`); this module reads them the way the G1a
 //! reference mapper does: `{type, function: {name, description, parameters}}`, or the bare form with those
@@ -59,6 +60,7 @@ fn message(m: &request::Message) -> Message {
     };
     let mut out = Message::new(role(m.role), content);
     out.reasoning = m.reasoning.clone();
+    out.name = m.name.clone();
     out.tool_call_id = m.tool_call_id.clone();
     out.tool_calls = m
         .tool_calls
@@ -140,6 +142,39 @@ mod tests {
         assert_eq!(m[3].content, Content::Text(String::new()));
         assert_eq!(m[3].tool_call_id.as_deref(), Some("c1"));
         assert!(m.iter().all(|x| x.name.is_none()));
+    }
+
+    #[test]
+    fn name_reaches_the_renderer_and_the_headers() {
+        let r = msgs(
+            r#"{"role": "assistant", "content": "hi", "name": "bot"},
+               {"role": "assistant", "content": null, "name": "f", "tool_calls": [
+                   {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+               {"role": "tool", "content": "out", "tool_call_id": "c1", "name": "custom"},
+               {"role": "user", "content": "u", "name": "ignored"}"#,
+        );
+        let (m, _, _) = render_input(&r).unwrap();
+        assert_eq!(
+            m.iter().map(|x| x.name.as_deref()).collect::<Vec<_>>(),
+            [Some("bot"), Some("f"), Some("custom"), None]
+        );
+        let p = render_prompt(&r).unwrap();
+        assert!(p.contains("<|message_model|>bot<|content_text|>hi<|end_message|>"), "{p}");
+        assert!(p.contains("<|message_model|>f<|content_invoke_tool_json|>"), "{p}");
+        // an explicit tool `name` wins over the name of the call that carries the id
+        assert!(p.contains("<|message_tool|>custom<|content_text|>out<|end_message|>"), "{p}");
+        assert!(p.contains("<|message_user|><|content_text|>u<|end_message|>"), "{p}");
+    }
+
+    #[test]
+    fn an_assistant_name_that_differs_from_its_tool_call_is_a_400() {
+        let r = msgs(
+            r#"{"role": "assistant", "content": null, "name": "bot", "tool_calls": [
+                   {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}"#,
+        );
+        let e = render_prompt(&r).unwrap_err();
+        assert_eq!((e.status, e.error_type), (400, "invalid_request_error"));
+        assert!(e.message.contains("assistant name bot does not match its tool call f"), "{}", e.message);
     }
 
     #[test]

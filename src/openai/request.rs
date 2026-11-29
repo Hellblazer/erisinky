@@ -2,7 +2,7 @@
 //!
 //! `parse_chat_request` is the one entry point. It checks the size first (over `MAX_BODY_BYTES` is a 413, the body is
 //! never truncated), then requires strict UTF-8, then runs the crate's own `parse_json`. Only the keys named here are
-//! read; every other key is ignored. A JSON `null` counts as an absent field. Each tool call's `arguments` string is
+//! read; every other key is ignored (a message `name` is read on assistant and tool messages only). A JSON `null` counts as an absent field. Each tool call's `arguments` string is
 //! parsed to an object and kept twice, as written (`arguments_raw`) and as a `JVal` (key order preserved), because the
 //! chat template renders the object and G1a compares that rendering byte for byte.
 
@@ -99,6 +99,9 @@ pub struct Message {
     pub content: Content,
     /// From `reasoning_content`, else `reasoning`.
     pub reasoning: Option<String>,
+    /// `name`, read on assistant and tool messages only: T appends it to those two headers (T:52-53, 65-66) and
+    /// ignores it on the other roles, so a user or system `name` is not read at all.
+    pub name: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
 }
@@ -250,7 +253,11 @@ fn parse_message(m: &JVal, i: usize) -> Result<Message, ApiError> {
     }
 
     let tool_call_id = opt_str(m, "tool_call_id", &format!("{at}.tool_call_id"))?;
-    Ok(Message { role, content, reasoning, tool_calls, tool_call_id })
+    let name = match role {
+        Role::Assistant | Role::Tool => opt_str(m, "name", &format!("{at}.name"))?,
+        Role::System | Role::User => None,
+    };
+    Ok(Message { role, content, reasoning, name, tool_calls, tool_call_id })
 }
 
 fn parse_tool_call(c: &JVal, at: &str) -> Result<ToolCall, ApiError> {
@@ -764,6 +771,24 @@ mod tests {
         );
         assert_eq!(r.messages.len(), 1);
         assert_eq!(r.messages[0].content.text(), "hi");
+        // T ignores `name` on a user or system message, so it is not read there, whatever its type
+        assert_eq!(r.messages[0].name, None);
+        let r = ok(r#"{"model": "m", "messages": [{"role": "system", "content": "s", "name": 7}, {"role": "user", "content": "u", "name": ["x"]}]}"#);
+        assert!(r.messages.iter().all(|m| m.name.is_none()));
+    }
+
+    #[test]
+    fn field_name_on_assistant_and_tool_messages() {
+        let r = ok(r#"{"model": "m", "messages": [
+            {"role": "assistant", "content": "a", "name": "bot"},
+            {"role": "tool", "content": "t", "tool_call_id": "c", "name": "read_file"},
+            {"role": "tool", "content": "t", "name": null},
+            {"role": "assistant", "content": "a", "name": ""},
+            {"role": "assistant", "content": "a"}]}"#);
+        let names: Vec<Option<&str>> = r.messages.iter().map(|m| m.name.as_deref()).collect();
+        assert_eq!(names, [Some("bot"), Some("read_file"), None, Some(""), None]);
+        assert_400(&bad(&msg(r#"{"role": "assistant", "content": "a", "name": 5}"#)));
+        assert_400(&bad(&msg(r#"{"role": "tool", "content": "a", "name": {"a": 1}}"#)));
     }
 
     #[test]
