@@ -35,8 +35,12 @@ impl JobSink for Collect {
     }
 }
 
+fn word<'a>(line: &'a str, key: &str) -> &'a str {
+    line.split(' ').find_map(|kv| kv.strip_prefix(&format!("{key}="))).unwrap_or_else(|| panic!("no {key} in {line}"))
+}
+
 fn num(line: &str, key: &str) -> usize {
-    line.split(' ').find_map(|kv| kv.strip_prefix(&format!("{key}="))).unwrap_or_else(|| panic!("no {key} in {line}")).parse().unwrap()
+    word(line, key).parse().unwrap()
 }
 
 /// About `n` sentences of text that no other conversation shares (the number is the conversation's).
@@ -111,7 +115,7 @@ fn a_swapped_back_context_prefills_what_a_live_one_would_and_replies_the_same() 
     assert_eq!(num(&lappy, "prefilled_tokens"), num(&lappx, "prefilled_tokens"), "{lappx}\n{lappy}");
     assert_eq!((num(&lappy, "committed"), num(&lappy, "lcp")), (num(&lappx, "committed"), num(&lappx, "lcp")), "{lappy}");
     assert_eq!(appy, appx, "the swapped-back context carries on as the live one did");
-    assert!(lappy.ends_with(" swapped=yes") && lappx.ends_with(" swapped=no"), "the request line says which request swapped:\n{lappx}\n{lappy}");
+    assert!((word(&lappy, "swapped"), word(&lappx, "swapped")) == ("yes", "no"), "the request line says which request swapped:\n{lappx}\n{lappy}");
     let es = e.stats();
     assert_eq!((es.parks, es.swaps, es.evictions, es.park_skips, es.parked_entries), (2, 1, 0, 0, 1), "/health's numbers: {es:?}");
     assert_eq!(es.parked_bytes, e.cache().parked_bytes());
