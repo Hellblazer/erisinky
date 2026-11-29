@@ -597,6 +597,8 @@ pub struct FakeContext {
     refuse_restore: bool,
     fail_prefill: bool,
     fail_exchange: bool,
+    fail_snapshot: bool,
+    snapshot_skew: usize,
     kv_per_token: usize,
     snap_size: usize,
 }
@@ -621,6 +623,8 @@ impl FakeContext {
             refuse_restore: false,
             fail_prefill: false,
             fail_exchange: false,
+            fail_snapshot: false,
+            snapshot_skew: 0,
             kv_per_token: 10,
             snap_size: 100,
         }
@@ -637,6 +641,17 @@ impl FakeContext {
     /// Make every `exchange_kv` fail without changing anything.
     pub fn fail_exchange(&mut self, yes: bool) {
         self.fail_exchange = yes;
+    }
+
+    /// Make every `snapshot` fail (the engine cannot make one).
+    pub fn fail_snapshot(&mut self, yes: bool) {
+        self.fail_snapshot = yes;
+    }
+
+    /// Make every `snapshot` report a position `n` past the context's own (0 is honest), as an engine that moved on
+    /// between the prefill and the snapshot would.
+    pub fn skew_snapshot_pos(&mut self, n: usize) {
+        self.snapshot_skew = n;
     }
 
     /// Everything the context received, in order.
@@ -746,11 +761,14 @@ impl EngineContext for FakeContext {
 
     fn snapshot(&mut self) -> Result<FakeSnapshot, CtxError> {
         self.calls.push(CtxCall::Snapshot);
+        if self.fail_snapshot {
+            return Err(CtxError::new("snapshot failed"));
+        }
         let live = self.count.live.get() + 1;
         self.count.live.set(live);
         self.count.peak.set(self.count.peak.get().max(live));
         let logits = if self.carry_logits && self.logits_valid() { self.logits } else { None };
-        Ok(FakeSnapshot { pos: self.kv.len(), rec: self.rec, logits, size: self.snap_size, count: self.count.clone() })
+        Ok(FakeSnapshot { pos: self.kv.len() + self.snapshot_skew, rec: self.rec, logits, size: self.snap_size, count: self.count.clone() })
     }
 
     fn restore(&mut self, s: &FakeSnapshot) -> Result<(), CtxError> {
