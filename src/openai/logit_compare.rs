@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! Position-by-position comparison of two runs' logits (RDR-017 gate G1c, bead gj36.2.15): argmax agreement and
 //! KL(reference || other), with the same formula `inkling check --ref` uses (`main.rs` `check`): the engine's raw
 //! logits go through the softcap, then a log-sum-exp. The sums are done in f64 so the number is the divergence of the

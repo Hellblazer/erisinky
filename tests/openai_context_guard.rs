@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! The context-length guard with the real vocab (run with `INKLING_GGUF=<gguf> cargo test --release --test
-//! openai_context_guard -- --ignored`): one `Arc<Tokenizer>` shared by the connection threads, the counted length
+//! The context-length guard with the real vocab (ignored; the command is in `tests/common/mod.rs`): one `Arc<Tokenizer>` shared by the connection threads, the counted length
 //! equal to the length the engine is handed, and the 400 for a prompt that cannot fit. Everything that needs no
 //! vocab is in `src/openai/guard.rs` and `src/openai/server.rs`. The `Engine` is never loaded: a `FakeEngine`
 //! stands in for it.
+
+mod common;
 
 use inkling::gguf::Gguf;
 use inkling::openai::convert::prompt_tokens;
@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn tokenizer() -> Tokenizer {
-    let p = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
+    let p = common::gguf();
     let g = Gguf::open(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
     Tokenizer::load(&g)
 }

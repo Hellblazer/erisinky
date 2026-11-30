@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! G1a token compare: the Rust renderer's prompt vs the reference render of T, as token ids.
 //!
 //! ```text

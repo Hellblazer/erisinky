@@ -24,8 +24,9 @@
 //!   factory given to `server::spawn_with` and never cross threads; `EngineApi` therefore has no `Send` bound.
 //!   `generate` takes `&mut self`, so the implementation keeps the context state (`n_past`, the checkpoints of
 //!   gj36.2.13) as plain fields and makes a `Session::resume` per job.
-//! - Prefill is one call into the engine and is not interruptible; a client that leaves during prefill is noticed
-//!   at the first `cancelled()` check, which is the first token.
+//! - Prefill is made in chunks and `cancelled()` is asked before each (`EngineContext::prefill_until`), so a client that
+//!   leaves during prefill is noticed at the next chunk boundary, and each of those checks marks the engine alive for
+//!   `/health`.
 
 use super::guard::Prompt;
 use super::parse::{Delta, FinishReason};
@@ -46,8 +47,8 @@ pub struct GenSummary {
     pub cached_tokens: usize,
 }
 
-/// What the engine reports about itself between jobs, for `/health`. The server copies it into atomics after every job,
-/// so `/health` reads numbers and never asks the engine thread.
+/// What the engine reports about itself between jobs, for `/health`. The server publishes it as one snapshot behind a
+/// mutex after every job, so `/health` reads numbers and never asks the engine thread.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EngineStats {
     /// Tokens the context holds now.
@@ -90,7 +91,8 @@ pub struct EngineStats {
 /// What a running job sees of its client. Both methods are cheap and never block.
 pub trait JobSink {
     /// True once the client is gone (a write failed, or its socket closed) or the server is dropping the job.
-    /// The engine checks it before every token and stops at once; whatever it returns afterwards is discarded.
+    /// The engine checks it before every prefill chunk and before every token and stops at once; whatever it returns
+    /// afterwards is discarded. Each call also marks the engine alive for `/health`.
     fn cancelled(&self) -> bool;
     /// Hand one parsed delta to the client's connection thread. Never blocks on the client.
     fn delta(&mut self, d: Delta);
@@ -136,6 +138,9 @@ pub struct FakeScript {
     pub cached_tokens: usize,
     /// Fail after `fail_after` tokens with this error instead of finishing.
     pub fail: Option<(usize, ApiError)>,
+    /// The prefill never asks the sink whether the client is gone (a hung engine, or one call with no chunk
+    /// boundary): it ends only on `release`.
+    pub silent_prefill: bool,
 }
 
 impl FakeScript {
@@ -149,6 +154,7 @@ impl FakeScript {
             prompt_tokens: 7,
             cached_tokens: 0,
             fail: None,
+            silent_prefill: false,
         }
     }
 
@@ -159,6 +165,11 @@ impl FakeScript {
 
     pub fn with_prefill(mut self, prefill: Duration) -> Self {
         self.prefill = prefill;
+        self
+    }
+
+    pub fn with_silent_prefill(mut self) -> Self {
+        self.silent_prefill = true;
         self
     }
 
@@ -309,10 +320,10 @@ impl FakeEngine {
 
     /// Wait up to `d`, ending early on `release` or when the sink says the client is gone. True when it was cut short
     /// by the sink.
-    fn nap(&self, d: Duration, sink: &dyn JobSink) -> bool {
+    fn nap(&self, d: Duration, sink: Option<&dyn JobSink>) -> bool {
         let end = Instant::now() + d;
         loop {
-            if sink.cancelled() {
+            if sink.is_some_and(|s| s.cancelled()) {
                 return true;
             }
             let left = end.saturating_duration_since(Instant::now());
@@ -361,9 +372,10 @@ impl FakeEngine {
             prompt_tokens: 7,
             cached_tokens: 0,
             fail: None,
+            silent_prefill: false,
         });
         let mut produced = 0usize;
-        let mut was_cancelled = self.nap(script.prefill, sink);
+        let mut was_cancelled = self.nap(script.prefill, (!script.silent_prefill).then_some(&*sink));
         let mut failure = None;
         if !was_cancelled {
             for (i, d) in script.deltas.iter().enumerate() {
@@ -378,7 +390,7 @@ impl FakeEngine {
                     was_cancelled = true;
                     break;
                 }
-                if i > 0 && self.nap(script.token_delay, sink) {
+                if i > 0 && self.nap(script.token_delay, Some(&*sink)) {
                     was_cancelled = true;
                     break;
                 }
@@ -921,6 +933,7 @@ pub struct ServerPrompts {
 impl ServerPrompts {
     /// The text of the prompt the server would tokenize for `req`, with the server's default effort applied. Needs no
     /// tokenizer, so what the flags put into a prompt can be tested without the model.
+    #[cfg(test)]
     pub fn prompt_text(&self, req: &ChatRequest) -> Result<String, ApiError> {
         super::convert::render_prompt_segments_with(req, self.default_effort).map(|s| super::render::segments_text(&s))
     }
@@ -968,7 +981,7 @@ impl Sampling {
             temp: req.temperature.map_or(DEFAULT_TEMPERATURE, |t| t as f32),
             top_p: req.top_p.map_or(DEFAULT_TOP_P, |p| p as f32),
             // 0 is "off", as in llama.cpp: every token stays a candidate (`Sampler::sample`).
-            top_k: req.top_k.map_or(DEFAULT_TOP_K, crate::sampler::top_k_from_flag),
+            top_k: req.top_k.map_or(DEFAULT_TOP_K, |k| crate::sampler::top_k_capped(k, usize::MAX)),
             seed: request_seed(req.seed, base_seed, id),
         }
     }
@@ -1040,8 +1053,9 @@ pub fn append_token_log(path: &str, ids: &[u32]) -> std::io::Result<()> {
 
 /// The ids a token log line holds for a finished turn: every sampled token the output saw, in order. The end-of-sampling
 /// token is left out, in `serve-openai` and in `run --token-log` alike: `Session::generate` consumes it before `on_token`,
-/// so `run`'s log never has it, and the context never holds it either (it is not fed), which makes a log line the same
-/// ids a client's next request carries back for this turn (gj36.2.17 S5). `tokens` is `TurnTap::finish`'s record,
+/// so `run`'s log never has it. The context may hold it (a greedy step already in flight feeds it) or not (a sampled one
+/// is never fed); the log line leaves it out either way, which makes it the same ids a client's next request carries
+/// back for this turn (gj36.2.17 S5). `tokens` is `TurnTap::finish`'s record,
 /// `stopped_on_eos` is `TurnTap::stopped_on_eos`.
 pub fn token_log_ids(tokens: &[u32], stopped_on_eos: bool) -> &[u32] {
     if stopped_on_eos {
@@ -1051,7 +1065,7 @@ pub fn token_log_ids(tokens: &[u32], stopped_on_eos: bool) -> &[u32] {
     }
 }
 
-/// Sits between `Session::generate`'s `on_token`, for `request_line`.
+/// What a finished generation reports, for `RequestLine` (`reqlog.rs`).
 #[derive(Debug, Clone, Copy)]
 pub struct DecodeReport {
     pub prompt_secs: f64,
@@ -1217,11 +1231,11 @@ impl EngineContext for EngineCtx {
         }
         self.logits_at = None;
         let mut sess = Session::resume(&self.eng, self.tokenizer(), from);
-        let (_, fed) = sess.prefill_until(toks, cancelled);
+        let done = sess.prefill_until(toks, cancelled);
         self.n_past = sess.n_past;
         // the logits are those of the last position of the last chunk: there only when every token was fed
-        self.logits_at = (fed == toks.len()).then_some(self.n_past);
-        Ok(fed)
+        self.logits_at = done.next.map(|_| self.n_past);
+        Ok(done.fed)
     }
 
     fn snapshot(&mut self) -> Result<RealSnapshot, CtxError> {
@@ -1372,7 +1386,7 @@ impl RealEngine {
             ctx: EngineCtx::new(eng, tk),
             specials,
             // The cache's own per-request line is silenced: this engine writes one line per request, with the
-            // generation fields the cache does not know (`request_line`).
+            // generation fields the cache does not know (`RequestLine`).
             cache: PrefixCache::new(|_| {}).with_parking(opts.park_bytes, |l| eprintln!("[inkling] {l}")).with_pin(opts.pin_head),
             opts,
             next_id: 0,
@@ -1536,7 +1550,6 @@ impl EngineApi for RealEngine {
 mod real_tests {
     use super::*;
     use crate::openai::parse::{Delta, FinishReason};
-    use crate::openai::prefix::PrefixReport;
     use crate::openai::request::parse_chat_request;
 
     const S: Specials = Specials::INKLING;

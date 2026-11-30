@@ -1,5 +1,16 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared by the OpenAI-layer integration tests.
+//!
+//! # The ignored tests
+//! Every test that loads the model is `#[ignore]`d and reads its path from `INKLING_GGUF` (`gguf()`). One command runs
+//! them all, in the lib, the bins and every `tests/*.rs`:
+//!
+//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo +1.95.0 test --release --locked -- --ignored --test-threads=1 [--skip m5_]
+//!
+//! `--test-threads=1` because an engine is about 16 GiB and two must never be alive at once (`pgrep -fl 'inkling '` must
+//! show nothing else); a test also takes its own lock before it loads an engine when several in one binary share the
+//! process-global fault injection. The `m5_` tests need the M5 fp16 tensor path (the quad accumulator layout) and fail by
+//! design on an M1-M4: `--skip m5_` leaves them out there. The tests that read only the GGUF header and vocabulary load
+//! no engine and take about a second together.
 //!
 //! `reference_*` is the G1a reference mapper (also compiled into `examples/g1a_tokens.rs` for its `direct` mode): fixture JSON straight to `render::Message`, `ToolSpec` and
 //! `Effort`, with no request parser in between. It is the oracle the request path
@@ -10,6 +21,11 @@ use inkling::multistream::{parse_json, JVal};
 use inkling::openai::render::{Content, Effort, Message, Part, Role, ToolCall, ToolSpec};
 use std::fs;
 use std::path::PathBuf;
+
+/// The Inkling-2-Mini GGUF an ignored test loads: `INKLING_GGUF`.
+pub fn gguf() -> String {
+    std::env::var("INKLING_GGUF").expect("set INKLING_GGUF to the Inkling-2-Mini Q4_K_M GGUF (see tests/common/mod.rs)")
+}
 
 fn s(v: Option<&JVal>) -> Option<String> {
     v.and_then(|v| v.as_str()).map(str::to_string)

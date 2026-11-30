@@ -146,6 +146,7 @@ impl OutputParser {
     }
 
     /// True once EOS has been pushed; later tokens are ignored.
+    #[cfg(test)]
     pub fn is_done(&self) -> bool {
         self.eos_seen
     }
@@ -361,13 +362,8 @@ fn start_ms() -> u128 {
     *START_MS.get_or_init(|| SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0))
 }
 
-/// Pin the id prefix to now. The server calls this once at startup; otherwise the first id does.
-pub fn init_tool_call_ids() {
-    let _ = start_ms();
-}
-
-/// `call_<start ms, hex>_<counter, hex>`. The counter is process-wide and only moves forward,
-/// so an id is never issued twice, across requests or threads.
+/// `call_<start ms, hex>_<counter, hex>`. The start is the first call's time. The counter is process-wide and only
+/// moves forward, so an id is never issued twice, across requests or threads.
 pub fn next_tool_call_id() -> String {
     let n = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("call_{:x}_{:x}", start_ms(), n)
@@ -406,6 +402,7 @@ pub fn tool_call_arguments(args: &JVal) -> String {
 
 /// `tool_call_arguments` for an `arguments` string from a request. The result is a fixed point:
 /// feeding it back in returns it unchanged.
+#[cfg(test)]
 pub fn canonical_arguments_str(arguments: &str) -> Result<String, String> {
     let v = parse_json(arguments)?;
     match v {

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! Parked contexts (RDR-017 Decision 4, bead gj36.3.1): the store behind `PrefixCache`'s swap. The live context is the
 //! only one the engine can decode with; a context that is set aside is a host copy of what the engine would need to
 //! carry on from where it stopped, kept in a byte-capped LRU.
@@ -130,6 +129,7 @@ impl<S: SnapshotInfo> ParkedLru<S> {
     }
 
     /// Remove and return the least recently parked entry with its size.
+    #[cfg(test)]
     pub fn evict_oldest(&mut self) -> Option<(usize, Parked<S>)> {
         self.take(0)
     }

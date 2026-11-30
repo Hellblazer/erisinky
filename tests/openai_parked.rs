@@ -1,12 +1,13 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! Parked contexts on the real engine (bead gj36.3.1). Needs the GGUF and Metal, so the test is ignored:
 //!
-//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_parked -- --ignored
+//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_parked -- --ignored --test-threads=1
 //!
 //! One conversation is served twice on one engine: straight through, and with another conversation in between that
 //! parks it and then swaps it back. The swapped-back request must prefill exactly what the straight one did and give
 //! the same greedy reply: the copy of the full-attention K/V and the snapshot restored beside it are the context.
 //! One engine is about 16 GiB: nothing else may be running.
+
+mod common;
 
 use inkling::engine::Engine;
 use inkling::openai::engine_api::{EngineApi, EngineContext, JobSink, RealEngine, RealOptions, ServerPrompts, SharedTokenizer};
@@ -51,7 +52,7 @@ fn long_text(who: u32, n: u32) -> String {
 #[test]
 #[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf> and Metal"]
 fn a_swapped_back_context_prefills_what_a_live_one_would_and_replies_the_same() {
-    let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
+    let path = common::gguf();
     let max_ctx = 8192;
     let eng = Engine::load_with(&path, max_ctx, false);
     let tk: SharedTokenizer = Arc::new(OnceLock::new());

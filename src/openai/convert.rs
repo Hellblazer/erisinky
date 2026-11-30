@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! The one mapping from a parsed request (`request::ChatRequest`, gj36.2.2) onto the renderer's input
 //! (`render::Message`, `ToolSpec`, `Effort`, gj36.2.3).
 //!

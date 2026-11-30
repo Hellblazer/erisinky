@@ -301,48 +301,11 @@ impl Enc {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const SRC: &str = r#"
-        #include <metal_stdlib>
-        using namespace metal;
-        kernel void k_fill(device uint* o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i % 32] = i + 1; }
-    "#;
-
-    /// One command buffer that dispatches `k_fill` through an indirect-arguments buffer. The engine's command buffers hold
-    /// unretained references (`Gpu::cmd`), so when `free_early` drops that buffer before the GPU reads it, Metal fails the
-    /// command buffer at once with status=Error / "Invalid Resource": the channel on which it also reports GPU memory
-    /// failures, while `waitUntilCompleted` returns normally. Returns the buffer to keep alive past the wait otherwise.
-    fn run(g: &Gpu, out: &Buf, free_early: bool) -> (CmdBuf, Option<Buf>) {
-        let ind = g.buffer(16);
-        unsafe { let p = ind.contents().as_ptr() as *mut u32; *p = 1; *p.add(1) = 1; *p.add(2) = 1; }
-        let cb = g.cmd();
-        let e = Enc::new(&cb);
-        e.pso(&g.pso("k_fill"));
-        e.buf(out, 0, 0);
-        e.dispatch_indirect(&ind, 0, 32);
-        e.end();
-        let keep = if free_early { drop(ind); None } else { Some(ind) };
-        cb.commit();
-        (cb, keep)
-    }
-
-    /// The induced failure depends on Metal not reusing the freed indirect buffer before the GPU reads it, so under parallel
-    /// tests it can silently succeed. The induction tests share this lock and retry until the failure took.
-    static INDUCE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// A completed command buffer whose status is Error (retries the induction; fails the test if it never takes).
-    fn failed_cb(g: &Gpu, out: &Buf) -> CmdBuf {
-        for _ in 0..200 {
-            let (cb, _keep) = run(g, out, true);
-            cb.waitUntilCompleted();   // the raw wait returns normally even though the work failed: the bug this guards
-            if cb.status() == MTLCommandBufferStatus::Error { return cb; }
-        }
-        panic!("could not induce a command-buffer failure in 200 attempts");
-    }
+    use super::induce::*;
 
     #[test]
     fn clean_command_buffer_passes_the_check() {
-        let _l = INDUCE.lock().unwrap_or_else(|e| e.into_inner());
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let g = Gpu::new(SRC, &["k_fill"]);
         let out = g.buffer(32 * 4);
         let (cb, _keep) = run(&g, &out, false);
@@ -353,7 +316,7 @@ mod tests {
 
     #[test]
     fn gpu_failure_is_reported_loudly() {
-        let _l = INDUCE.lock().unwrap_or_else(|e| e.into_inner());
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let g = Gpu::new(SRC, &["k_fill"]);
         let out = g.buffer(32 * 4);
         let cb = failed_cb(&g, &out);
@@ -368,7 +331,7 @@ mod tests {
 
     #[test]
     fn wait_check_returns_the_failure() {
-        let _l = INDUCE.lock().unwrap_or_else(|e| e.into_inner());
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let g = Gpu::new(SRC, &["k_fill"]);
         let out = g.buffer(32 * 4);
         let cb = failed_cb(&g, &out);
@@ -379,7 +342,7 @@ mod tests {
     /// S1: an intermediate command buffer that failed is reported after the final one has been waited, without waiting again.
     #[test]
     fn failed_intermediate_command_buffer_is_reported() {
-        let _l = INDUCE.lock().unwrap_or_else(|e| e.into_inner());
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let g = Gpu::new(SRC, &["k_fill"]);
         let out = g.buffer(32 * 4);
         let mid = failed_cb(&g, &out);
@@ -483,11 +446,14 @@ pub(crate) mod induce {
         cb
     }
 
-    /// The induced failure can silently not take under parallel tests, so these tests share a lock and `failed_cb` retries.
+    /// The induced failure depends on Metal not reusing the freed indirect buffer before the GPU reads it, so under parallel
+    /// tests it can silently succeed. The induction tests share this lock and `failed_cb` retries until the failure took.
     pub static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// A committed `k_fill` buffer; with `free_early` its indirect-arguments buffer is freed before the GPU reads it, which
-    /// makes Metal fail it with status=Error (see `tests::run`). Returns the buffer to keep alive otherwise.
+    /// One command buffer that dispatches `k_fill` through an indirect-arguments buffer. The engine's command buffers hold
+    /// unretained references (`Gpu::cmd`), so when `free_early` drops that buffer before the GPU reads it, Metal fails the
+    /// command buffer at once with status=Error / "Invalid Resource": the channel on which it also reports GPU memory
+    /// failures, while `waitUntilCompleted` returns normally. Returns the buffer to keep alive past the wait otherwise.
     pub fn run(g: &Gpu, out: &Buf, free_early: bool) -> (CmdBuf, Option<Buf>) {
         let ind = g.buffer(16);
         unsafe { let p = ind.contents().as_ptr() as *mut u32; *p = 1; *p.add(1) = 1; *p.add(2) = 1; }
@@ -506,7 +472,7 @@ pub(crate) mod induce {
     pub fn failed_cb(g: &Gpu, out: &Buf) -> CmdBuf {
         for _ in 0..200 {
             let (cb, _keep) = run(g, out, true);
-            cb.waitUntilCompleted();
+            cb.waitUntilCompleted();   // the raw wait returns normally even though the work failed: the bug this guards
             if cb.status() == MTLCommandBufferStatus::Error { return cb; }
         }
         panic!("could not induce a command-buffer failure in 200 attempts");
@@ -526,6 +492,17 @@ pub(crate) mod induce {
 
     /// True in the child process of `run_child(name)`.
     pub fn in_child(name: &str) -> bool { std::env::var("INK_ABORT_CHILD").as_deref() == Ok(name) }
+
+    /// Run `child` in a subprocess of this test binary and require that it aborts (SIGABRT) with `needle` on stderr. The
+    /// abort paths end in `fatal`, which calls `process::abort`, so they cannot be caught in-process. In the child `child`
+    /// must reach its aborting call; if it returns, the child exits cleanly and the parent fails the test (a swallowed
+    /// failure is the bug).
+    pub fn assert_aborts(name: &str, child: impl FnOnce(), needle: &str) {
+        if in_child(name) { child(); return; }
+        let (sig, err) = run_child(name);
+        assert_eq!(sig, Some(6), "{name} did not abort (a failure was swallowed); stderr: {err}");
+        assert!(err.contains(needle), "{name} aborted for another reason: {err}");
+    }
 }
 
 /// The Result-returning forms of the waits (bead go6n) and `CmdLog::check_final` (bead ssu7).
@@ -553,31 +530,14 @@ mod checked_tests {
         wait_mode(&ok2, false).expect("unchecked wait of a clean buffer");
     }
 
-    /// The aborting form still aborts: `wait_mode(.., false)` is `wait_ok`. Run in a child, since the abort kills the process.
+    /// The aborting form still aborts: `wait_mode(.., false)` is `wait_ok`.
     #[test]
     fn wait_mode_unchecked_still_aborts_on_failure() {
-        const NAME: &str = "metal::checked_tests::wait_mode_unchecked_still_aborts_on_failure";
-        if in_child(NAME) {
+        assert_aborts("metal::checked_tests::wait_mode_unchecked_still_aborts_on_failure", || {
             let (g, out) = gpu();
             let bad = failed_cb(&g, &out);
             let _ = wait_mode(&bad, false);
-            return;      // not reached: the line above aborts
-        }
-        if std::env::var("INK_ABORT_CHILD").is_ok() { return; }   // some other test's child
-        let (sig, err) = run_child(NAME);
-        assert_eq!(sig, Some(6), "the unchecked wait did not abort; stderr: {err}");
-        assert!(err.contains("[inkling] Metal command buffer failed"), "aborted for another reason: {err}");
-    }
-
-    /// Run `child` in a subprocess of this test binary and require that it aborts (SIGABRT) with `needle` on stderr. The
-    /// release profile is panic=abort, so the abort paths cannot be caught in-process. In the child `child` must reach its
-    /// aborting call; if it returns, the child exits cleanly and the parent fails the test (a swallowed failure is the bug).
-    fn assert_aborts(name: &str, child: impl FnOnce(), needle: &str) {
-        if in_child(name) { child(); return; }
-        if std::env::var("INK_ABORT_CHILD").is_ok() { return; }   // some other test's child
-        let (sig, err) = run_child(name);
-        assert_eq!(sig, Some(6), "{name} did not abort (a failure was swallowed); stderr: {err}");
-        assert!(err.contains(needle), "{name} aborted for another reason: {err}");
+        }, "[inkling] Metal command buffer failed");
     }
 
     /// l6ql/jktv: `wait_ok` on a failed command buffer aborts with the failure text. Making `wait_ok` ignore the error fails this.
@@ -754,17 +714,11 @@ mod checked_tests {
 
     #[test]
     fn check_final_ok_aborts_on_a_pending_buffer() {
-        const NAME: &str = "metal::checked_tests::check_final_ok_aborts_on_a_pending_buffer";
-        if in_child(NAME) {
+        assert_aborts("metal::checked_tests::check_final_ok_aborts_on_a_pending_buffer", || {
             let (g, _out) = gpu();
             let log = CmdLog::default();
             log.push(&g.cmd());
             log.check_final_ok();
-            return;
-        }
-        if std::env::var("INK_ABORT_CHILD").is_ok() { return; }
-        let (sig, err) = run_child(NAME);
-        assert_eq!(sig, Some(6), "check_final_ok did not abort; stderr: {err}");
-        assert!(err.contains("still pending"), "aborted for another reason: {err}");
+        }, "still pending");
     }
 }

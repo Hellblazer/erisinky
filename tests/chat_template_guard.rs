@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! The chat-template guard of `serve-openai` (RDR-017 close critique S5), in the default suite: no engine, no Metal.
 //!
 //! * The pinned hash is checked against template T's own bytes (`tests/fixtures/g1a/chat-template-T.jinja`, extracted

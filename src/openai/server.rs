@@ -22,7 +22,7 @@
 //!   head of the queue (qwen-code's 120 s timeout covers only the wait for headers), then `: ping` comments while
 //!   nothing else is written, then the chunks of `sse.rs`; a plain request gets one JSON body when the job ends;
 //! - a client that goes away cancels its job: a failed write sets the job's cancel flag, and so does a closed
-//!   socket noticed by the periodic peek; the engine checks the flag before every token.
+//!   socket noticed by the periodic peek; the engine checks the flag before every prefill chunk and every token.
 //!
 //! Limits, all in `ServerConfig` (defaults in parentheses, reasons on each field):
 //! - a request body is decided from `Content-Length` before any of it is read (413 above `MAX_BODY_BYTES`), read
@@ -107,8 +107,9 @@ pub struct ServerConfig {
     /// generates under. It counts thinking tokens.
     pub default_max_tokens: usize,
     /// How often an idle engine thread marks itself alive (1 s), so `/health`'s `engine_heartbeat_age_ms` stays small
-    /// while the engine waits for work. A running job marks it on every delta; only a prefill, which cannot be
-    /// interrupted, or a hung engine lets the age grow.
+    /// while the engine waits for work. A running job marks it on every delta and on every cancel check (before each
+    /// prefill chunk and each token); only a single chunk or token that takes this long, or a hung engine, lets the
+    /// age grow.
     pub heartbeat_interval: Duration,
 }
 
@@ -187,7 +188,7 @@ impl StaticState {
     /// Say once per process, for each field, that a request carried one the server reads and does not apply. The
     /// request is served as if the field were absent; the line is for the person reading the log.
     fn warn_ignored(&self, ig: &IgnoredFields) {
-        let mut first = |bit: u64, line: String| {
+        let first = |bit: u64, line: String| {
             if self.warned.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
                 (self.log)(&line);
             }
@@ -266,7 +267,7 @@ impl StaticState {
     /// The body of `GET /health` once the model is loaded. The counters come from one snapshot under a mutex that is held
     /// for a copy only, never across engine work, so this never waits on the engine. `queue_depth` is the jobs waiting behind the running one.
     /// `engine_heartbeat_age_ms` is the time since the engine thread last showed life (an idle thread every
-    /// `heartbeat_interval`, a running job on every delta): it grows during a prefill and when the engine hangs, and
+    /// `heartbeat_interval`, a running job on every delta and cancel check): it grows when the engine hangs, and
     /// `engine_busy` says whether a job is running. The counters are the prefix cache's (`prefix::PrefixStats`), the park counters and the store's bytes and entries (gj36.3.1) among them, and the pinned head's counters, tokens and
     /// bytes (bead eza3; its bytes are outside `parked_bytes`).
     fn health_json(&self, queue_depth: usize) -> String {
@@ -487,7 +488,9 @@ struct ChannelSink<'a> {
 }
 
 impl JobSink for ChannelSink<'_> {
+    /// The engine asks this between prefill chunks and before each token, so it is also the heartbeat of a long prefill.
     fn cancelled(&self) -> bool {
+        self.state.tick();
         self.cancel.load(Ordering::SeqCst)
     }
 
@@ -1755,12 +1758,13 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_stream_gets_headers_within_1s_and_two_pings_while_a_25s_generation_runs() {
+    fn a_queued_stream_gets_headers_within_1s_and_two_pings_while_a_long_generation_runs() {
+        let mut cfg = test_cfg();
+        cfg.ping_interval = ms(100);
         let engine = Arc::new(FakeEngine::new(Duration::ZERO));
-        // 50 tokens, 500 ms apart: the first at once, the last at 24.5 s.
-        engine.push_script(FakeScript::tokens(50, ms(500)));
-        let srv = start(test_cfg(), true, engine.clone());
-        assert_eq!(ServerConfig::default().ping_interval, secs(10), "this test runs with the default interval");
+        // 50 tokens, 50 ms apart: A holds the slot for about 2.5 s, 25 ping intervals.
+        engine.push_script(FakeScript::tokens(50, ms(50)));
+        let srv = start(cfg, true, engine.clone());
         let addr = srv.local_addr();
         let mut a = open_stream(addr, &stream_body("A", false), secs(2));
         wait_for("A to run", || engine.entered() == 1);
@@ -2589,6 +2593,7 @@ mod tests {
         let mut cfg = test_cfg();
         cfg.heartbeat_interval = ms(50);
         let engine = Arc::new(FakeEngine::new(secs(60)));
+        engine.push_script(FakeScript::tokens(1, Duration::ZERO).with_prefill(secs(60)).with_silent_prefill());
         engine.set_stats(EngineStats { committed_tokens: 1234, requests: 5, rollbacks: 2, exact_restores: 3, full_reprefills: 1, parks: 4, swaps: 3, evictions: 2, park_skips: 1, parked_bytes: 1_234_567_890_123, parked_entries: 2, pins: 6, pin_restores: 7, pin_tokens: 41_937, pin_bytes: 172_573_748, malformed_tool_calls: 3, cancelled_prefills: 4 });
         let srv = start(cfg, true, engine.clone());
         let addr = srv.local_addr();
@@ -2607,7 +2612,8 @@ mod tests {
         assert!(matches!(h.get("engine_busy"), Some(crate::multistream::JVal::Bool(false))), "{h:?}");
         assert!(num_of(&h, "engine_heartbeat_age_ms") < 250, "an idle engine ticks every 50 ms: {h:?}");
 
-        // a job in prefill (60 s, no ticks) with two more behind it: the answer comes at once and shows it
+        // a job in a prefill that never checks the sink (60 s, no ticks) with two more behind it: the answer comes at once
+        // and shows it
         let _a = open_stream(addr, &stream_body("A", false), secs(2));
         wait_for("A to run", || engine.entered() == 1);
         let _b = open_stream(addr, &stream_body("B", false), secs(2));
@@ -2620,7 +2626,23 @@ mod tests {
         assert!(t.elapsed() < ms(500), "/health waited for the engine");
         assert_eq!(num_of(&h, "queue_depth"), 2, "{h:?}");
         assert!(matches!(h.get("engine_busy"), Some(crate::multistream::JVal::Bool(true))), "{h:?}");
-        assert!(num_of(&h, "engine_heartbeat_age_ms") >= 300, "a prefill gives no sign of life, and the age says so: {h:?}");
+        assert!(num_of(&h, "engine_heartbeat_age_ms") >= 300, "a prefill that never checks the sink gives no sign of life, and the age says so: {h:?}");
+        engine.release();
+        srv.shutdown();
+    }
+
+    #[test]
+    fn a_prefill_that_checks_the_sink_between_chunks_keeps_the_heartbeat_fresh() {
+        // The fake's prefill asks the sink every 10 ms, as the real one does between chunks; every ask is a tick.
+        let engine = Arc::new(FakeEngine::new(secs(60)));
+        let srv = start(test_cfg(), true, engine.clone());
+        let addr = srv.local_addr();
+        let _a = open_stream(addr, &stream_body("A", false), secs(2));
+        wait_for("A to run", || engine.entered() == 1);
+        thread::sleep(ms(400));
+        let (_, h) = health_of(addr);
+        assert!(matches!(h.get("engine_busy"), Some(crate::multistream::JVal::Bool(true))), "{h:?}");
+        assert!(num_of(&h, "engine_heartbeat_age_ms") < 250, "a long prefill must not look like a hang: {h:?}");
         engine.release();
         srv.shutdown();
     }

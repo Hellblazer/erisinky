@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! The context-length guard (RDR-017 item 1, bead gj36.2.12, residual ht6q S3a).
 //!
 //! `Session::prefill` asserts `n_past + len < max_ctx` and `Engine::reserve` asserts `n <= max_ctx`; the release

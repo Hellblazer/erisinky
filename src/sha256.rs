@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! SHA-256 (FIPS 180-4), for the one place the server needs a digest: the chat-template check in
 //! `openai::launch`. Not for secrets; no streaming API, the input is a small string.
 
