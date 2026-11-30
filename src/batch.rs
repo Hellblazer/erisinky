@@ -1173,7 +1173,7 @@ impl<'a> BatchEngine<'a> {
         let next_tok = match sample {
             Some(sc) if !sc.greedy() => {
                 let mut smp = sc.first_token_sampler(self.eng.softcap, sc.seed.wrapping_add(slot.id as u64 * 0x9E37_79B9_7F4A_7C15));
-                smp.sample(self.eng.logits())
+                smp.sample_or_abort(self.eng.logits())
             }
             _ => self.eng.token_at(p_len),
         };
@@ -1615,7 +1615,7 @@ impl<'a> BatchEngine<'a> {
             let tok0 = match sample {
                 Some(sc) if !sc.greedy() => {
                     let mut smp = sc.first_token_sampler(self.eng.softcap, sc.seed.wrapping_add(b as u64 * 0x9E37_79B9_7F4A_7C15));
-                    smp.sample(&first_logits)
+                    smp.sample_or_abort(&first_logits)
                 }
                 _ => first_tok,
             };

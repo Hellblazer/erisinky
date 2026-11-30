@@ -64,11 +64,14 @@ pub struct Sampler {
     state: u64,
     cand: Vec<(f32, u32)>,
     scratch: Vec<(f32, u32)>,
+    /// Scaled logits, then weights, one per candidate; kept between draws so a top-k-off draw over the whole vocabulary
+    /// allocates nothing.
+    weights: Vec<f32>,
 }
 
 impl Sampler {
     pub fn new(temp: f32, top_k: usize, top_p: f32, softcap: f32, seed: u64) -> Sampler {
-        Sampler { temp, top_k: top_k.max(1), top_p, softcap, state: seed ^ 0x9E37_79B9_7F4A_7C15, cand: Vec::with_capacity(256), scratch: Vec::new() }
+        Sampler { temp, top_k: top_k.max(1), top_p, softcap, state: seed ^ 0x9E37_79B9_7F4A_7C15, cand: Vec::with_capacity(256), scratch: Vec::new(), weights: Vec::new() }
     }
 
     /// True for a temperature of 0, a negative one, NaN, or anything under `GREEDY_BELOW`.
@@ -84,11 +87,17 @@ impl Sampler {
         (z >> 40) as f32 / (1u64 << 24) as f32
     }
 
+    /// `sample`, and a row with no usable logit is a GPU fault: report it and abort (`metal::fatal`), the way a failed
+    /// command buffer does. Token 0 would be a wrong answer that looks like a right one.
+    pub fn sample_or_abort(&mut self, logits: &[f32]) -> u32 {
+        self.sample(logits).unwrap_or_else(|| crate::metal::fatal("sampler: every logit is NaN (a GPU fault); refusing to guess a token"))
+    }
+
     /// Draw a token from `logits`. NaN logits are never candidates and infinite ones are clamped to a huge finite
-    /// value, so a broken row of logits cannot panic (the release profile aborts on panic) or produce NaN weights; with
-    /// no usable logit at all the answer is token 0. A `top_k` of `usize::MAX` (what the server passes for `top_k: 0`,
-    /// "off") makes every token a candidate.
-    pub fn sample(&mut self, logits: &[f32]) -> u32 {
+    /// value, so a broken row of logits cannot panic (the release profile aborts on panic) or produce NaN weights. With
+    /// no usable logit at all (every one NaN, which only a GPU fault produces) the answer is `None`. A `top_k` of
+    /// `usize::MAX` (what the server passes for `top_k: 0`, "off") makes every token a candidate.
+    pub fn sample(&mut self, logits: &[f32]) -> Option<u32> {
         // top-k on raw logits (softcap is monotonic, so the order is the same)
         let k = self.top_k.min(logits.len());
         self.cand.clear();
@@ -111,13 +120,15 @@ impl Sampler {
                 }
             }
         }
-        if self.cand.is_empty() { return 0; }
+        if self.cand.is_empty() { return None; }
         sort_desc(&mut self.cand, &mut self.scratch);
         let c = self.softcap;
         let t = self.temp.max(GREEDY_BELOW);
-        let scaled: Vec<f32> = self.cand.iter().map(|&(x, _)| ((if c > 0.0 { c * (x / c).tanh() } else { x }) / t).clamp(-FINITE, FINITE)).collect();
-        let m = scaled[0];
-        let mut p: Vec<f32> = scaled.iter().map(|&x| (x - m).exp()).collect();
+        let mut p = std::mem::take(&mut self.weights);
+        p.clear();
+        p.extend(self.cand.iter().map(|&(x, _)| ((if c > 0.0 { c * (x / c).tanh() } else { x }) / t).clamp(-FINITE, FINITE)));
+        let m = p[0];
+        for v in p.iter_mut() { *v = (*v - m).exp(); }
         let sum: f32 = p.iter().sum();
         for v in p.iter_mut() { *v /= sum; }
         // top-p cut
@@ -126,8 +137,10 @@ impl Sampler {
         for (i, &v) in p.iter().enumerate() { cum += v; if cum >= self.top_p { n = i + 1; break; } }
         let total: f32 = p[..n].iter().sum();
         let mut r = self.next_f32() * total;
-        for i in 0..n { r -= p[i]; if r <= 0.0 { return self.cand[i].1; } }
-        self.cand[n - 1].1
+        let mut pick = self.cand[n - 1].1;
+        for i in 0..n { r -= p[i]; if r <= 0.0 { pick = self.cand[i].1; break; } }
+        self.weights = p;
+        Some(pick)
     }
 }
 
@@ -136,7 +149,7 @@ mod tests {
     use super::*;
 
     fn draws(s: &mut Sampler, logits: &[f32], n: usize) -> Vec<u32> {
-        (0..n).map(|_| s.sample(logits)).collect()
+        (0..n).map(|_| s.sample(logits).unwrap()).collect()
     }
 
     #[test]
@@ -154,10 +167,12 @@ mod tests {
     }
 
     #[test]
-    fn all_nan_logits_return_token_zero_instead_of_aborting() {
+    fn all_nan_logits_are_no_token_not_token_zero() {
         for k in [64usize, usize::MAX] {
             let mut s = Sampler::new(1.0, k, 0.95, 30.0, 9);
-            assert_eq!(s.sample(&[f32::NAN; 8]), 0);
+            assert_eq!(s.sample(&[f32::NAN; 8]), None);
+            // a row that follows a broken one is unaffected
+            assert!(s.sample(&[1.0, 2.0]).is_some());
         }
     }
 
@@ -167,7 +182,7 @@ mod tests {
         for t in draws(&mut s, &[f32::INFINITY, 1.0, f32::NEG_INFINITY, 0.5], 100) {
             assert!(t < 4);
         }
-        assert_eq!(s.sample(&[f32::INFINITY, 1.0, 0.0]), 0, "+inf is the most likely token, not a NaN");
+        assert_eq!(s.sample(&[f32::INFINITY, 1.0, 0.0]), Some(0), "+inf is the most likely token, not a NaN");
     }
 
     #[test]
@@ -262,7 +277,7 @@ mod tests {
             let mut b = Sampler::new(0.9, usize::MAX, top_p, softcap, 7);
             b.cand = Vec::new();
             for _ in 0..40 {
-                assert_eq!(a.sample(&logits), reference_sample(&mut b, &logits), "top_p {top_p}");
+                assert_eq!(a.sample(&logits), Some(reference_sample(&mut b, &logits)), "top_p {top_p}");
             }
         }
     }
@@ -309,7 +324,7 @@ mod tests {
         let mut s = Sampler::new(1.0, usize::MAX, 0.95, 30.0, 2);
         let t0 = std::time::Instant::now();
         for _ in 0..5 {
-            let t = s.sample(&logits);
+            let t = s.sample(&logits).unwrap();
             assert!((t as usize) < logits.len());
         }
         assert!(t0.elapsed() < std::time::Duration::from_secs(2), "{:?}", t0.elapsed());
