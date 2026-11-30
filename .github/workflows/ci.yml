@@ -1,6 +1,6 @@
 name: CI
 
-# Default suites only: no model is loaded, no GGUF is needed (tests/model is #[ignore] throughout).
+# No model is loaded and no GGUF is needed (tests/model is #[ignore] throughout and is not linked here).
 # Runs on the PR, not on the merge push: PRs are squash-merged after passing, so main is never re-tested.
 on:
   pull_request:
@@ -32,14 +32,18 @@ env:
 jobs:
   check:
     name: build, test, ban
-    # Pool: hellmini (self-hosted, class lab-mac-m, single-use runner). Hosted macos-15 when the repo
-    # variable PHLEGETHON_CI_POOL is `off` and for a fork PR, which never reaches owned hardware.
-    runs-on: ${{ (vars.PHLEGETHON_CI_POOL == 'off' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'macos-15' || 'lab-mac-m' }}
-    timeout-minutes: 45
+    # Pool: hellmini (self-hosted, class lab-mac-m, single-use runner). Hosted macos-15 when the repo variable
+    # PHLEGETHON_CI_POOL is `off`, and for anything that is not a same-repo PR or a manual run (a fork PR never
+    # reaches owned hardware).
+    runs-on: ${{ vars.PHLEGETHON_CI_POOL != 'off' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'lab-mac-m' || 'macos-15' }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
       # The pool host carries the pinned toolchain under its own rustup; fail by name if it does not.
+      # lab-mac-m is 6 cores and macOS enforces no cap, so the job limits itself.
       - name: Pool toolchain present
         if: runner.environment == 'self-hosted'
         shell: bash
@@ -47,6 +51,7 @@ jobs:
           set -eu
           export PATH="$HOME/.cargo/bin:$PATH"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          { echo "CARGO_BUILD_JOBS=6"; echo "RUST_TEST_THREADS=6"; } >> "$GITHUB_ENV"
           cargo +"$RUST_TOOLCHAIN" --version
           cargo +"$RUST_TOOLCHAIN" clippy --version
 
@@ -59,7 +64,7 @@ jobs:
       # Hosted only: a single-use pool runner starts clean, so a cache there would be written and never read.
       - name: Cache cargo (hosted)
         if: runner.environment != 'self-hosted'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -69,70 +74,114 @@ jobs:
           restore-keys: |
             cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
 
-      # The pool host has a real GPU. A hosted VM may not: the tests run only when a device compiles Metal 4.0,
-      # the shader language the engine requires (macos-15 VMs expose a paravirtual device that does not).
-      - name: Metal device
+      # The engine compiles Metal 4.0 shaders. The pool host has a GPU that does; a hosted VM exposes a paravirtual
+      # device that does not. The probe exits 3 for the two expected "no Metal 4.0" cases (no device, compile
+      # refused); any other failure of the probe fails the step. On the pool, missing Metal 4.0 is an error.
+      - name: Metal 4.0 probe
         id: metal
         shell: bash
         run: |
           set -u
-          if [ "$RUNNER_ENVIRONMENT" = "self-hosted" ]; then
-            echo "have=true" >> "$GITHUB_OUTPUT"
-            echo "metal: pool host, device assumed"
-            exit 0
-          fi
           probe="$RUNNER_TEMP/metal_probe.swift"
           cat > "$probe" <<'SWIFT'
           import Metal
-          guard let d = MTLCreateSystemDefaultDevice() else { print("no device"); exit(1) }
+          guard let d = MTLCreateSystemDefaultDevice() else { print("no device"); exit(3) }
           let o = MTLCompileOptions()
           o.languageVersion = MTLLanguageVersion(rawValue: 4 << 16)!
           do {
             _ = try d.makeLibrary(source: "kernel void k() {}", options: o)
             print("device: \(d.name), Metal 4.0 compiles")
           } catch {
-            print("device: \(d.name), no Metal 4.0: \(error.localizedDescription)"); exit(1)
+            let why = "\(error.localizedDescription)".split(separator: "\n").first ?? ""
+            print("device: \(d.name), no Metal 4.0: \(why)"); exit(3)
           }
           SWIFT
-          if out=$(swift "$probe" 2>&1); then
-            echo "have=true" >> "$GITHUB_OUTPUT"; echo "metal: $out"
-          else
-            echo "have=false" >> "$GITHUB_OUTPUT"; echo "metal: none ($out)"
-          fi
+          rc=0
+          out=$(swift "$probe" 2>&1) || rc=$?
+          echo "probe rc=$rc: $out"
+          case "$rc" in
+            0) echo "have=true" >> "$GITHUB_OUTPUT" ;;
+            3)
+              if [ "$RUNNER_ENVIRONMENT" = "self-hosted" ]; then
+                echo "::error::pool host has no Metal 4.0 device: $out"; exit 1
+              fi
+              echo "have=false" >> "$GITHUB_OUTPUT"
+              echo "::warning title=GPU tests skipped::no Metal 4.0 device on this runner ($out); only the lint-gate tests run"
+              ;;
+            *) echo "::error::the Metal probe itself failed (rc=$rc)"; exit 1 ;;
+          esac
 
       - name: Build
+        id: build
         run: cargo +"$RUST_TOOLCHAIN" build --release --locked
 
       # `cargo ban` is the alias in .cargo/config.toml: clippy with the clippy.toml bans as errors.
       - name: Ban lint
+        id: ban
         run: cargo +"$RUST_TOOLCHAIN" ban
 
-      # Default suites: lib, bin, tests/default, doctests. tests/model is ignored and must stay so.
+      # GPU-backed suites: lib, bin, tests/default, then doctests (cargo cannot mix --doc with the other targets).
+      # tests/model is ignored and not linked. Each binary must pass at least one test, not only the sum.
       - name: Test
         id: test
         if: steps.metal.outputs.have == 'true'
         shell: bash
         run: |
           set -eo pipefail
-          cargo +"$RUST_TOOLCHAIN" test --release --locked 2>&1 | tee "$RUNNER_TEMP/test.log"
-          passed=$(awk '/^test result: ok\./ { for (i = 1; i <= NF; i++) if ($i == "passed;") n += $(i-1) } END { print n + 0 }' "$RUNNER_TEMP/test.log")
-          echo "passed=$passed" >> "$GITHUB_OUTPUT"
-          if [ "$passed" -le 0 ]; then echo "::error::the test step passed no tests"; exit 1; fi
+          log="$RUNNER_TEMP/test.log"
+          cargo +"$RUST_TOOLCHAIN" test --release --locked --lib --bins --test default 2>&1 | tee "$log"
+          cargo +"$RUST_TOOLCHAIN" test --release --locked --doc 2>&1 | tee -a "$log"
+          passed_in() {
+            awk -v pat="$1" '/^ +Running /{cur=$0; next} /^test result: ok\./ { if (index(cur, pat)) for (i = 1; i <= NF; i++) if ($i == "passed;") n += $(i-1) } END { print n + 0 }' "$log"
+          }
+          lib=$(passed_in "unittests src/lib.rs")
+          dflt=$(passed_in "tests/default/main.rs")
+          echo "lib=$lib" >> "$GITHUB_OUTPUT"
+          echo "default=$dflt" >> "$GITHUB_OUTPUT"
+          [ "$lib" -gt 0 ] || { echo "::error::no tests passed in unittests src/lib.rs"; exit 1; }
+          [ "$dflt" -gt 0 ] || { echo "::error::no tests passed in tests/default/main.rs"; exit 1; }
+
+      # No GPU: run the CPU-only lint gate, which keeps `cargo ban` from being silenced by an #[allow].
+      - name: Lint-gate tests
+        id: lints
+        if: steps.metal.outputs.have == 'false'
+        shell: bash
+        run: |
+          set -eo pipefail
+          log="$RUNNER_TEMP/lints.log"
+          cargo +"$RUST_TOOLCHAIN" test --release --locked --lib -- lints:: 2>&1 | tee "$log"
+          for t in lints::no_attribute_silences_the_raw_wait_ban lints::the_raw_wait_ban_is_configured; do
+            grep -qE "^test ${t} \.\.\. ok$" "$log" || { echo "::error::$t did not run and pass"; exit 1; }
+          done
+          n=$(awk '/^test result: ok\./ { for (i = 1; i <= NF; i++) if ($i == "passed;") n += $(i-1) } END { print n + 0 }' "$log")
+          echo "passed=$n" >> "$GITHUB_OUTPUT"
 
       - name: Summary
         if: always()
         shell: bash
         env:
-          HAVE_METAL: ${{ steps.metal.outputs.have }}
-          PASSED: ${{ steps.test.outputs.passed }}
+          S_BUILD: ${{ steps.build.conclusion }}
+          S_BAN: ${{ steps.ban.conclusion }}
+          S_TEST: ${{ steps.test.conclusion }}
+          S_LINTS: ${{ steps.lints.conclusion }}
+          LIB: ${{ steps.test.outputs.lib }}
+          DEFAULT: ${{ steps.test.outputs.default }}
+          LINTS_PASSED: ${{ steps.lints.outputs.passed }}
           RUNS_ON: ${{ runner.environment }}
         run: |
+          st() { case "$1" in "") echo "not reached" ;; *) echo "$1" ;; esac; }
           {
             echo "### phlegethon CI (${RUNS_ON})"
-            echo "- ran: build --release, ban"
-            if [ "$HAVE_METAL" = "true" ]; then
-              echo "- ran: test --release (default suites), ${PASSED:-0} tests passed"
-            else
-              echo "- SKIPPED: tests, no Metal 4.0 device on this runner (build and ban still ran)"
-            fi
+            echo "- build --release: $(st "$S_BUILD")"
+            echo "- ban: $(st "$S_BAN")"
+            case "$S_TEST" in
+              success) echo "- GPU tests (lib, bin, tests/default, doctests): success; lib ${LIB} passed, tests/default ${DEFAULT} passed" ;;
+              skipped) echo "- GPU tests: skipped, no Metal 4.0 device on this runner" ;;
+              *) echo "- GPU tests: $(st "$S_TEST")" ;;
+            esac
+            case "$S_LINTS" in
+              success) echo "- lint-gate tests ran (${LINTS_PASSED} passed); GPU tests skipped" ;;
+              skipped) echo "- lint-gate tests: skipped (the full suites ran instead)" ;;
+              *) echo "- lint-gate tests: $(st "$S_LINTS")" ;;
+            esac
           } >> "$GITHUB_STEP_SUMMARY"
