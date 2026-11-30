@@ -57,6 +57,47 @@ pub fn check_model_file(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// sha256 of T, the `tokenizer.chat_template` that `render.rs` implements and the G1a gate validated (6868 bytes, from
+/// `inkling-2-mini-gguf@23c938b0`; see `tests/fixtures/g1a/README.md`).
+pub const VALIDATED_TEMPLATE_SHA256: &str = "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc";
+
+/// `Ok` when `template` (the GGUF's `tokenizer.chat_template`, `None` if the key is absent or not a string) hashes to
+/// `expected`. The renderer is hardcoded to T, so any other template would render prompts the model was not trained on
+/// and nothing would say so (RDR-017 close critique S5).
+pub fn check_template_hash(template: Option<&str>, expected: &str) -> Result<(), String> {
+    let Some(t) = template else {
+        return Err(format!(
+            "the GGUF has no string `tokenizer.chat_template`; serve-openai renders only the chat template G1a validated (template T, sha256 {expected})"
+        ));
+    };
+    let got = crate::sha256::sha256_hex(t.as_bytes());
+    if got == expected {
+        return Ok(());
+    }
+    Err(format!(
+        "the GGUF's tokenizer.chat_template ({} bytes) has sha256 {got}, not {expected}, the template G1a validated (template T); \
+         serve-openai renders only T and would build wrong prompts silently. Re-run the G1a gate on this GGUF and update render.rs before serving it",
+        t.len()
+    ))
+}
+
+/// Read the GGUF header of `path` and refuse unless its chat template is T. Run before the port is bound, like
+/// `check_model_file` (which must already have passed: `Gguf::open` aborts on a non-GGUF file). `run` and `chat` do
+/// not call this: they build their prompts from fixed special tokens in `main.rs` and never read the template.
+pub fn check_chat_template(path: &str) -> Result<(), String> {
+    check_chat_template_against(path, VALIDATED_TEMPLATE_SHA256)
+}
+
+/// `check_chat_template` with the expected hash given, so a test can accept a synthetic GGUF without T's text.
+fn check_chat_template_against(path: &str, expected: &str) -> Result<(), String> {
+    let g = crate::gguf::Gguf::open(path).map_err(|e| format!("cannot read model {path}: {e}"))?;
+    let t = match g.kv.get("tokenizer.chat_template") {
+        Some(crate::gguf::Value::S(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    check_template_hash(t, expected).map_err(|e| format!("model {path}: {e}"))
+}
+
 /// Build the wiring. Errors are the flag mistakes `main.rs` already reports at parse time, repeated here so the
 /// function is safe on its own.
 pub fn wire(o: &LaunchOptions) -> Result<Wiring, String> {
@@ -179,4 +220,77 @@ mod tests {
         assert_eq!(check_model_file(&p("ok.gguf")), Ok(()));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ------------------------------------------------------------------------- the chat-template guard (S5)
+
+    /// A GGUF with no tensors and the given metadata: (key, value type, raw value bytes).
+    fn synthetic_gguf(name: &str, kv: &[(&str, u32, Vec<u8>)]) -> String {
+        let mut b = b"GGUF".to_vec();
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&(kv.len() as u64).to_le_bytes());
+        for (k, ty, v) in kv {
+            b.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            b.extend_from_slice(k.as_bytes());
+            b.extend_from_slice(&ty.to_le_bytes());
+            b.extend_from_slice(v);
+        }
+        let p = std::env::temp_dir().join(format!("inkling-tmplguard-{}-{name}.gguf", std::process::id()));
+        std::fs::write(&p, b).unwrap();
+        p.to_str().unwrap().to_string()
+    }
+
+    fn str_val(s: &str) -> Vec<u8> {
+        let mut v = (s.len() as u64).to_le_bytes().to_vec();
+        v.extend_from_slice(s.as_bytes());
+        v
+    }
+
+    #[test]
+    fn the_template_hash_is_checked_and_a_refusal_names_both_hashes() {
+        let h = crate::sha256::sha256_hex(b"template");
+        assert_eq!(check_template_hash(Some("template"), &h), Ok(()));
+        let e = check_template_hash(Some("template2"), &h).unwrap_err();
+        assert!(e.contains(&crate::sha256::sha256_hex(b"template2")) && e.contains(&h) && e.contains("G1a validated") && e.contains("template T"), "{e}");
+        let e = check_template_hash(None, &h).unwrap_err();
+        assert!(e.contains("no string `tokenizer.chat_template`") && e.contains(&h), "{e}");
+        // one character off is refused
+        assert!(check_template_hash(Some("templatf"), &h).is_err());
+        assert!(check_template_hash(Some(""), &h).is_err());
+    }
+
+    #[test]
+    fn a_gguf_whose_chat_template_is_not_t_is_refused_before_load() {
+        let t = "{{ bos_token }}some template";
+        let ok = synthetic_gguf("ok", &[("tokenizer.chat_template", 8, str_val(t))]);
+        let want = crate::sha256::sha256_hex(t.as_bytes());
+        assert_eq!(check_chat_template_against(&ok, &want), Ok(()));
+        // the same file against T's real hash: refused, with both hashes in the message
+        let e = check_chat_template(&ok).unwrap_err();
+        assert!(e.contains(&want) && e.contains(VALIDATED_TEMPLATE_SHA256) && e.contains("G1a validated") && e.contains(&ok), "{e}");
+        // a mutated template, key absent, key of the wrong type
+        let mutated = synthetic_gguf("mut", &[("tokenizer.chat_template", 8, str_val("{{ bos_token }}some templatf"))]);
+        assert!(check_chat_template_against(&mutated, &want).is_err());
+        let absent = synthetic_gguf("absent", &[("general.name", 8, str_val("x"))]);
+        assert!(check_chat_template_against(&absent, &want).unwrap_err().contains("no string"));
+        let wrong_type = synthetic_gguf("int", &[("tokenizer.chat_template", 4, 7u32.to_le_bytes().to_vec())]);
+        assert!(check_chat_template_against(&wrong_type, &want).unwrap_err().contains("no string"));
+        for f in [ok, mutated, absent, wrong_type] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf>"]
+    fn the_real_gguf_template_is_t() {
+        let p = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
+        assert_eq!(check_chat_template(&p), Ok(()), "G1a validated this GGUF's template; the pinned hash must match it");
+        let g = crate::gguf::Gguf::open(&p).unwrap();
+        let Some(crate::gguf::Value::S(t)) = g.kv.get("tokenizer.chat_template") else { panic!("no template") };
+        assert_eq!(t.len(), 6868);
+        // non-vacuity: one changed character is refused against the same pin
+        let mutated = format!("{t} ");
+        assert!(check_template_hash(Some(&mutated), VALIDATED_TEMPLATE_SHA256).is_err());
+    }
+
 }

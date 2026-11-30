@@ -1286,9 +1286,10 @@ fn run_serve(o: &Opts) {
 /// thread that made them), publishes the tokenizer, and only then marks the server loaded.
 fn run_serve_openai(o: &Opts) {
     use openai_engine::RealEngine;
-    use openai_launch::{check_model_file, wire, LaunchOptions};
+    use openai_launch::{check_chat_template, check_model_file, wire, LaunchOptions};
 
     if let Err(e) = check_model_file(&o.model) { eprintln!("[inkling] error: {e}"); std::process::exit(1) }
+    if let Err(e) = check_chat_template(&o.model) { eprintln!("[inkling] error: {e}"); std::process::exit(1) }
     let w = wire(&LaunchOptions {
         model: o.model.clone(), model_name: o.model_name.clone(), ctx: o.ctx, effort: o.effort.clone(), host: o.host.clone(),
         port: o.port, token_log: o.token_log.clone(), seed: o.seed, park_bytes: o.park_bytes, pin_head: o.pin_head,
