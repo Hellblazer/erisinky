@@ -2,7 +2,7 @@
 
 A Rust and hand-fused Metal inference engine for Thinking Machines' Inkling 2 Mini (`inkling2_loop`, 26.4B total, 3.4B active, MoE) on Apple Silicon. It reads GGUF weights directly with a zero-copy `mmap`, and it adds an OpenAI-compatible server (`serve-openai`) on top of the engine so other tools can use the model over HTTP.
 
-This is a fork of [Eriskii/erisinky](https://github.com/Eriskii/erisinky). The engine, the Metal kernels, the KV cache work and the original README are Eris's; the license is unchanged (GPL-3.0-or-later, Copyright (C) 2026 Eris, see [LICENSE](LICENSE)). The fork point is upstream commit `4be5bed`, and `upstream` is configured as a remote to fetch from; upstream has not moved since. Upstream called the repository `erisinky` and the crate and binary `inkling`. Here the repository, crate, library and binary are `phlegethon`. Phlegethon is the river of fire in Hades, which is as much of the myth as this project needs. The model keeps its own name: Inkling 2 Mini, the `inkling2_loop` architecture, the `INKLING_*` and `INK_*` environment variables, and the `.ikv` file format all stay as they were.
+This is a fork of [Eriskii/erisinky](https://github.com/Eriskii/erisinky). The engine, the Metal kernels, the KV cache work and the original README are Eris's; the license is unchanged (GPL-3.0-or-later, Copyright (C) 2026 Eris, see [LICENSE](LICENSE)). The fork point is upstream commit `4be5bed`. A fresh clone has no `upstream` remote; to follow upstream, add one pointing at `https://github.com/Eriskii/erisinky`. Upstream called the repository `erisinky` and the crate and binary `inkling`. Here the repository, crate, library and binary are `phlegethon`. Phlegethon is the river of fire in Hades, which is as much of the myth as this project needs. The model keeps its own name: Inkling 2 Mini, the `inkling2_loop` architecture, the `INKLING_*` and `INK_*` environment variables, and the `.ikv` file format all stay as they were.
 
 ## What this fork adds
 
@@ -18,7 +18,7 @@ The server is used from [Hellblazer/qwen-coprocessor-stack](https://github.com/H
 
 ## Relation to lethe
 
-[Hellblazer/lethe](https://github.com/Hellblazer/lethe) (a fork of [Eriskii/inkling-ikv](https://github.com/Eriskii/inkling-ikv)) is the `.ikv` cartridge tool and agent TUI. It depends on this crate as a path dependency, `../phlegethon`, so check the two out side by side. Lethe is the river of forgetting; the tool's job is remembering the keys and values of files so they need not be prefilled again.
+[Hellblazer/lethe](https://github.com/Hellblazer/lethe) (a fork of [Eriskii/inkling-ikv](https://github.com/Eriskii/inkling-ikv)) is the `.ikv` cartridge tool and agent TUI. It depends on this crate as a path dependency, `../phlegethon`, so check the two out side by side. Upstream's advice for its `tui` options, kept as upstream's and not re-measured: `--pool-bits 4` (a 3-bit live pool under mounted `.ikv` cartridges quantizes the values twice); `--kv-bits 4` for the on-disk cartridge codec for code and entity-heavy search, `3` where disk matters more than verbatim recall, `16` for a bit-exact reference; `--seam 0`.
 
 ## Build
 
@@ -88,18 +88,15 @@ Environment: `INK_CHUNK=N` (max prefill batch, default 4096), `INK_NO_HGEMM=1` (
 
 Inkling 2 Mini has no RoPE on its 8 global full-attention layers and a 1,024-token sliding window on the other 40. Two techniques sit on top of the dense engine:
 
-1. Pre-processed `.ikv` files (lethe). Files are compiled offline into content-hashed, 4 KiB-aligned KV cartridges, and the harness stitches the stored global KV into live context at any offset with no RoPE re-rotation, so reading a file does not pay for its prefill again.
+1. Pre-processed `.ikv` files (lethe). Files are compiled offline into content-hashed, 4 KiB-aligned KV cartridges, and the harness stitches the stored global KV into live context at any offset with no RoPE re-rotation, which is where upstream reports file ingestion 14x to 99x faster than prefilling the same text.
 2. Live cache compression and sparse paging (`src/kv256k.rs`). Global KV is compressed with Walsh-Hadamard rotated quantization (`WHT-KV4`, `WHT-K3V2`), cold pages are tiered to NVMe with `F_NOCACHE`, and a per-token `WHT-2bit-sketch` Top-K selects which pages to read.
 
 The write-up, with diagrams, is Eris's: [eriskii.net/research/inkling-ikv](https://eriskii.net/research/inkling-ikv), and `docs/technical_report.html` in this repository, which keeps upstream's names.
 
 Settings upstream found worth knowing, kept here as upstream's advice and not re-measured:
 
-- Live pool precision (`--pool-bits`): use 4. A 3-bit live pool under mounted `.ikv` cartridges quantizes the values twice.
-- On-disk precision (`--kv-bits`): 4 for code and entity-heavy search, 3 where disk matters more than verbatim recall, 16 for a bit-exact reference.
 - Pages: 64-token pages (Top-K 128) through 256K context; 128-token pages above that.
 - Sampling: Inkling's own `--temp 1.0 --top-p 0.95 --top-k 64` for agent loops. `--greedy` is for deterministic checks and throughput runs.
-- Seam recomputation (`--seam`): leave at 0.
 - Dense FP16 is the faster choice for short sessions with nothing cached; sparse paging pays off past roughly 70K to 100K tokens or once `.ikv` cartridges are warm.
 
 ## Measurements
