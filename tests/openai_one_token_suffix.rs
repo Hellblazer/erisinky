@@ -4,11 +4,14 @@
 //! batch used to run the decode mix kernel on batch-layout jobs and gave wrong, run-to-run varying logits.
 //!
 //! The FakeContext-level half is in `src/openai/prefix.rs` (`a_restore_with_exactly_one_token_left_is_a_one_token_prefill`).
-//! This is the real-engine half; it needs the GGUF and Metal, so it is ignored:
+//! This is the real-engine half, once per prefill path: the default (the fp16 tensor path where the GPU has it: M5
+//! quad layout, M1-M4 pair layout) and the fallback (`INK_NO_HGEMM`'s path, `Engine::load_opts(.., false)`). It needs
+//! the GGUF and Metal, so it is ignored:
 //!
-//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_one_token_suffix -- --ignored
+//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_one_token_suffix -- --ignored --test-threads=1
 //!
-//! One engine is about 16 GiB: `pgrep -fl 'inkling '` must show nothing else.
+//! One engine is about 16 GiB: `pgrep -fl 'inkling '` must show nothing else, and the two tests run one at a time
+//! (`--test-threads=1`).
 
 use inkling::engine::Engine;
 use inkling::openai::engine_api::{EngineContext, EngineCtx, RealSnapshot, SharedTokenizer};
@@ -26,8 +29,20 @@ fn bits(v: &[f32]) -> (u64, usize) {
 #[test]
 #[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf> and Metal"]
 fn a_one_token_suffix_after_an_append_or_a_restore_gives_a_cold_prefills_logits() {
+    one_token_suffix(true);
+}
+
+#[test]
+#[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf> and Metal"]
+fn a_one_token_suffix_on_the_fallback_prefill_gives_a_cold_prefills_logits() {
+    one_token_suffix(false);
+}
+
+fn one_token_suffix(allow_hgemm: bool) {
     let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
-    let eng = Engine::load_with(&path, 4096, false);
+    let eng = Engine::load_opts(&path, 4096, false, allow_hgemm);
+    if !allow_hgemm { assert!(!eng.hgemm, "load_opts(.., false) must leave the fp16 tensor prefill off"); }
+    eprintln!("prefill path: {}", if eng.hgemm { "fp16 tensor" } else { "fallback" });
     let tk: SharedTokenizer = Arc::new(OnceLock::new());
     let _ = tk.set(Tokenizer::load(&eng.g));
     let mut ctx = EngineCtx::new(eng, tk);
