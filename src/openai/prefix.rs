@@ -104,7 +104,11 @@
 //!   the main's tool declaration is indistinguishable from a main by rule 4 until it alternates, and a multi-turn one
 //!   that does can be parked strong; (d) a new main conversation set aside after its first request only is weak, so it
 //!   cannot evict an established one, and if it comes back that is one full prefill; (e) without a pin
-//!   (`--no-pin-head`) rule 4 never holds, and an unproven main is weak until it has alternated once.
+//!   (`--no-pin-head`) rule 4 never holds, and an unproven main is weak until it has alternated once; (f) a main A
+//!   that a side request parked strong, and that later returns with a rewritten history, leaves its pre-rewrite
+//!   context parked strong: the rewrite is served by a swap or by a request that matched nothing newer, so nothing
+//!   marked the old copy stale. It is normally the oldest strong entry, so the LRU among strong ones evicts it first,
+//!   but until then it holds bytes a live main could have used.
 //!
 //! The cap is on what the store holds, K/V and snapshots, and is never exceeded: room is made (oldest out first)
 //! before the copy is, and an insert past the cap is refused. A swap takes the parked entry out before the live one
