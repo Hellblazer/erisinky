@@ -780,6 +780,16 @@ def build_direct():
         "arguments given as the number 5")
     add("refused-args-blank-string", {"messages": [U("go"), AS(None, [CALL("c1", "read_file", "  ")])], "tools": [READ]},
         "arguments given as a blank, non-empty string: T raises (a string is refused before it is parsed)")
+    # later additions, last so the numbers above stay put
+    add("args-null-call-without-id", {"messages": [
+        U("go"), AS(None, [{"type": "function", "function": {"name": "read_file", "arguments": None}}]),
+        TR(None, "no id, no name"), U("next")], "tools": [READ]},
+        "a call with no id and null arguments, and its result with no tool_call_id: {} arguments, an empty result header")
+    add("args-false-call-with-null-id", {"messages": [
+        U("go"), AS("calling", [{"id": None, "type": "function", "function": {"name": "list_dir", "arguments": False}},
+                                {"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": 0}}]),
+        TR("c2", "ok"), TR(None, "orphan", name="list_dir")], "tools": [READ, LS]},
+        "false arguments on a call with a null id, 0 on a call with an id, and a result named explicitly with no tool_call_id")
     return out
 
 

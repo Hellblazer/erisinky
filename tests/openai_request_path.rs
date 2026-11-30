@@ -103,9 +103,9 @@ fn every_qwen_code_capture_body_renders_through_the_request_path() {
 #[test]
 fn every_renderer_direct_fixture_is_one_the_request_layer_refuses() {
     // The direct set exists because no HTTP body reaches these constructs (tests/fixtures/g1a/README.md): each of
-    // its 24 fixtures is a 400 at the request parser, so the harness's `direct` mode is the only thing covering it.
+    // its 26 fixtures is a 400 at the request parser, so the harness's `direct` mode is the only thing covering it.
     let all = g1a_direct_fixtures();
-    assert_eq!(all.len(), 24);
+    assert_eq!(all.len(), 26);
     for (name, text, _) in &all {
         let e = parse_chat_request(with_model(text).as_bytes()).err().unwrap_or_else(|| panic!("{name}: the request layer accepts it, so it belongs in the request set"));
         assert_eq!((e.status, e.error_type), (400, "invalid_request_error"), "{name}");
