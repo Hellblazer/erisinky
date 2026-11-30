@@ -207,3 +207,38 @@ fn the_head_split_gives_the_ids_of_the_whole_prompt_and_a_head_every_captured_re
         assert!(lcp < head + 3000, "and not much more: the system message is session-specific");
     }
 }
+
+/// Bead 2k83: how much of a prompt two qwen-code sessions share past the tool declaration, which is what
+/// `parked::STALE_SHARE_TOKENS` is set against. The captured sessions ran in different directories
+/// (`gj36-capture-1`, `-2`, `-3`), and the directory is in the system message (the memory path, at about token 450
+/// past the head) and in the first user message; so those sessions diverge early. Two sessions in ONE directory do
+/// not: their system message and their setup message are the same text, and they diverge at the first real task.
+/// Emulated by rewriting run-2's directory to run-1's. The threshold therefore separates the captured, different-
+/// directory sessions from a rewritten history, and cannot separate a rewritten history from a second session in the
+/// same directory (the rule's documented misfire).
+#[test]
+#[ignore = "needs INKLING_GGUF=<path to an Inkling-2-Mini gguf>"]
+fn two_sessions_share_a_little_past_the_head_when_the_directory_differs_and_a_lot_when_it_does_not() {
+    use inkling::openai::convert::prompt_tokens_head_with;
+    use inkling::openai::parked::STALE_SHARE_TOKENS;
+    let tk = tokenizer();
+    let first = |jsonl: &str, edit: &dyn Fn(&str) -> String| {
+        let line = jsonl.lines().find(|l| !l.trim().is_empty()).unwrap();
+        let body = edit(common::body_of(line));
+        let req = parse_chat_request(body.as_bytes()).unwrap();
+        prompt_tokens_head_with(&tk, &req, Some(0.9)).unwrap()
+    };
+    let keep = |b: &str| b.to_string();
+    let (r1, r2, r3) = (common::CAPTURES[0].1, common::CAPTURES[1].1, common::CAPTURES[2].1);
+    let (a, head) = first(r1, &keep);
+    let (b, head_b) = first(r2, &keep);
+    let (c, _) = first(r3, &keep);
+    assert_eq!(head, head_b, "the tool declaration is the same");
+    let lcp = |x: &[u32], y: &[u32]| x.iter().zip(y).take_while(|(p, q)| p == q).count();
+    let (ab, ac) = (lcp(&a, &b) - head, lcp(&a, &c) - head);
+    let (same_dir, _) = first(r2, &|b: &str| b.replace("gj36-capture-2", "gj36-capture-1"));
+    let same = lcp(&a, &same_dir) - head;
+    println!("head {head} tokens; past it: different directory {ab} and {ac}; same directory {same}; threshold {STALE_SHARE_TOKENS}");
+    assert!(ab < STALE_SHARE_TOKENS && ac < STALE_SHARE_TOKENS, "different directories stay under the threshold: {ab}, {ac}");
+    assert!(same > STALE_SHARE_TOKENS, "the same directory is over it: {same}");
+}
