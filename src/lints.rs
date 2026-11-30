@@ -234,7 +234,8 @@ fn cut_test_items(rel: &str, code: &mut [u8], text: &mut [u8]) {
                 b'<' if field && depth == 0 => angle += 1,
                 b'>' if field && depth == 0 && !matches!(code[k - 1], b'-' | b'=') => angle = angle.checked_sub(1).unwrap_or_else(|| unbounded()),
                 b',' if field && depth == 0 && angle == 0 => break k + 1,
-                b'}' if field && depth == 0 => if angle == 0 { break k } else { unbounded() },
+                b',' if field && depth == 0 && next_is_field_or_base(code, k + 1) => unbounded(),   // the `<` was a comparison
+                b'}' | b')' if field && depth == 0 => if angle == 0 { break k } else { unbounded() },
                 b'(' | b'[' => depth += 1,
                 b')' | b']' => depth = depth.saturating_sub(1),
                 b'{' if to_semicolon => depth += 1,
@@ -251,6 +252,16 @@ fn cut_test_items(rel: &str, code: &mut [u8], text: &mut [u8]) {
 }
 
 // ---- functions ----------------------------------------------------------------------------------------------------
+
+/// Whether `code[k..]` opens a field (`name:`, not `name::`) or a struct base (`..`): neither can sit inside `<..>`.
+fn next_is_field_or_base(code: &[u8], mut k: usize) -> bool {
+    while k < code.len() && code[k].is_ascii_whitespace() { k += 1; }
+    if code[k..].starts_with(b"..") { return true; }
+    let start = k;
+    while k < code.len() && is_ident(code[k]) { k += 1; }
+    while k < code.len() && code[k].is_ascii_whitespace() { k += 1; }
+    k > start && code.get(k) == Some(&b':') && code.get(k + 1) != Some(&b':')
+}
 
 /// A `fn` item (or nested fn): its name, its signature (from `fn` up to the body or the `;`), and its body with braces.
 struct FnItem<'s> { name: String, public: bool, sig: &'s str, body_code: &'s str, body_text: &'s str }
@@ -624,10 +635,11 @@ fn cfg_test_lets_and_fields_are_cut_to_their_end() {
                   fn g() -> S { S { a, b, #[cfg(test)] t: Arc::new(Gate { n: 1 }) } }\n\
                   struct U {\n    #[cfg(test)] f: Option<fn(u8) -> Vec<u8>>,\n    #[cfg(test)] m: HashMap<u8, Vec<(u8, u8)>>,\n    c: u8,\n}\n\
                   fn h() -> U { U { #[cfg(test)] f: Foo::<A, B>::f(), #[cfg(test)] m: Foo::<{ N > 1 }, X>::new(), \
-                  #[cfg(test)] t: Box::new(|x, y| x || y), c } }\n");
+                  #[cfg(test)] t: Box::new(|x, y| x || y), c } }\n\
+                  fn p(c: u8, #[cfg(test)] q: Vec<u8>) {}\n");
     for gone in ["Gate", "held", "t:", "f:", "m:", "Foo", "fn(", "HashMap", "Box"] { assert!(!l.contains(gone), "{gone}: {l}"); }
     assert!(l.contains("a: u8") && l.contains("b: u8") && l.contains("S { a,") && l.contains(" b }") && l.contains("S { a, b,"), "{l}");
-    assert!(l.contains("c: u8") && l.contains(" c }"), "{l}");
+    assert!(l.contains("c: u8") && l.contains(" c }") && l.split_whitespace().collect::<String>().contains("fnp(c:u8,){}") && !l.contains("q:"), "{l}");
 }
 
 #[test]
@@ -641,7 +653,9 @@ fn a_cfg_test_shape_the_scan_does_not_know_fails_instead_of_guessing() {
                        ("#[cfg(all(test, unix))]\nfn a() {}\n", "does not understand"),
                        ("S { a, #[cfg(test)] t: |x, y| x + y, b }\n", unbounded),
                        ("S { #[cfg(test)] t: x > y || Foo::<A, B>::f(), b }\n", unbounded),
-                       ("S { #[cfg(test)] t: n < 3, b }\n", unbounded)] {
+                       ("S { #[cfg(test)] t: n < 3, b }\n", unbounded),
+                       ("S { a, #[cfg(test)] t: n < 3, c: x > y, b }\n", unbounded),
+                       ("S { #[cfg(test)] t: n < 3, ..d > e }\n", unbounded)] {
         let e = std::panic::catch_unwind(|| live(bad)).expect_err(bad);
         let msg = e.downcast_ref::<String>().map(String::as_str).or(e.downcast_ref::<&str>().copied()).unwrap_or("");
         assert!(msg.contains(why), "{bad:?} panicked with {msg:?}, not {why:?}");
