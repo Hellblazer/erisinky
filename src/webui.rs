@@ -109,6 +109,12 @@ pub fn discover_adapters(primary: &str) -> Vec<AdapterEntry> {
     out
 }
 
+/// The `top_k` of a web-UI config request: 0 is "off" as everywhere else (`sampler::top_k_from_flag`), which here means
+/// the 128 candidates the multistream sampler keeps; anything else is held to 1..=128.
+fn webui_top_k(v: u64) -> usize {
+    crate::sampler::top_k_from_flag(v).clamp(1, 128)
+}
+
 fn encode_input_message(
     tk: &Tokenizer,
     ch: usize,
@@ -647,7 +653,7 @@ fn handle_client(
                     st.temp = (v as f32).clamp(0.0, 2.0);
                 }
                 if let Some(v) = jv.get("top_k").and_then(|v| v.as_u64()) {
-                    st.top_k = (v as usize).clamp(1, 128);
+                    st.top_k = webui_top_k(v);
                 }
                 if let Some(v) = jv.get("top_p").and_then(|v| v.as_f64()) {
                     st.top_p = (v as f32).clamp(0.05, 1.0);
@@ -1163,5 +1169,18 @@ mod tests {
         assert!(parse_json("{\"a\":1} trailing").is_err());
         assert!(parse_json("{\"a\":1}x").is_err());
         assert!(parse_json("{\"a\":1}\n \t").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod top_k_tests {
+    use super::webui_top_k;
+
+    #[test]
+    fn a_config_request_reads_top_k_zero_as_off_within_the_samplers_cap() {
+        assert_eq!(webui_top_k(0), 128, "off is every candidate the sampler keeps, not top-1");
+        assert_eq!(webui_top_k(1), 1);
+        assert_eq!(webui_top_k(40), 40);
+        assert_eq!(webui_top_k(5000), 128);
     }
 }

@@ -127,6 +127,26 @@ impl SampleCfg {
     /// The `top_k` the GPU sampler and the CPU sampler of a stream's first token both use: the cut, held to what the GPU
     /// keeps, so the first token and the rest draw from the same set.
     pub fn gpu_top_k(&self) -> usize { self.top_k.clamp(1, GPU_TOP_K_MAX) }
+
+    /// The CPU sampler of a stream's first token (`generate_independent` at each slot's prefill, `generate_shared` from the
+    /// shared prefix's logits), held to the cut the GPU sampler uses for the rest of the stream (`gpu_top_k`).
+    pub fn first_token_sampler(&self, softcap: f32, seed: u64) -> crate::sampler::Sampler {
+        crate::sampler::Sampler::new(self.temp, self.gpu_top_k(), self.top_p, softcap, seed)
+    }
+}
+
+#[cfg(test)]
+mod sample_cfg_tests {
+    use super::*;
+
+    #[test]
+    fn the_first_token_sampler_cuts_where_the_gpu_sampler_does() {
+        for (flag, want) in [(0u64, GPU_TOP_K_MAX), (1, 1), (40, 40), (64, 64), (500, GPU_TOP_K_MAX)] {
+            let sc = SampleCfg::from_flags(1.0, flag, 0.95, 1);
+            assert_eq!(sc.first_token_sampler(0.0, 1).top_k, want, "--top-k {flag}");
+            assert_eq!(sc.gpu_top_k(), want, "--top-k {flag}");
+        }
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -1152,7 +1172,7 @@ impl<'a> BatchEngine<'a> {
         for cb in &chain { cb.wait_ok(); }   // in order: a failed chunk is not hidden behind a clean last one
         let next_tok = match sample {
             Some(sc) if !sc.greedy() => {
-                let mut smp = crate::sampler::Sampler::new(sc.temp, sc.gpu_top_k(), sc.top_p, self.eng.softcap, sc.seed.wrapping_add(slot.id as u64 * 0x9E37_79B9_7F4A_7C15));
+                let mut smp = sc.first_token_sampler(self.eng.softcap, sc.seed.wrapping_add(slot.id as u64 * 0x9E37_79B9_7F4A_7C15));
                 smp.sample(self.eng.logits())
             }
             _ => self.eng.token_at(p_len),
@@ -1594,7 +1614,7 @@ impl<'a> BatchEngine<'a> {
         for b in 0..batch_size {
             let tok0 = match sample {
                 Some(sc) if !sc.greedy() => {
-                    let mut smp = crate::sampler::Sampler::new(sc.temp, sc.gpu_top_k(), sc.top_p, self.eng.softcap, sc.seed.wrapping_add(b as u64 * 0x9E37_79B9_7F4A_7C15));
+                    let mut smp = sc.first_token_sampler(self.eng.softcap, sc.seed.wrapping_add(b as u64 * 0x9E37_79B9_7F4A_7C15));
                     smp.sample(&first_logits)
                 }
                 _ => first_tok,
