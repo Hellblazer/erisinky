@@ -180,8 +180,10 @@ fn cfg_test_attr(rel: &str, attr: &str) -> Option<bool> {
 /// Blank, in both views, everything behind `#[cfg(test)]` (with the attribute). Supported: the items `mod`, `fn`, `use`,
 /// `impl`, `const`, `static`, optionally `pub` / `pub(..)`; a `let` statement; a field (`name: ...`) of a struct
 /// definition or a struct literal. A `mod`, `fn` or `impl` ends at its `;` or the close of its first `{}`; a `use`, `const`,
-/// `static` or `let` at its `;`; a field at its `,` or at the brace that closes the struct. A `#![cfg(test)]` or anything
-/// else behind `#[cfg(test)]` panics: a scan that cannot tell where the item ends must not pass.
+/// `static` or `let` at its `;`; a field at its `,` outside every bracket and `<..>`, or at the brace that closes the struct.
+/// A field with a `|`, or a `<` or `>` that does not pair as a generic bracket, outside `()`, `[]` and `{}` (a closure, a
+/// comparison) is refused, as is a `#![cfg(test)]` or anything else behind `#[cfg(test)]`: a scan that cannot tell where the
+/// item ends must not pass.
 fn cut_test_items(rel: &str, code: &mut [u8], text: &mut [u8]) {
     let n = code.len();
     let mut i = 0;
@@ -222,13 +224,17 @@ fn cut_test_items(rel: &str, code: &mut [u8], text: &mut [u8]) {
             "mod" | "fn" | "impl" => false,
             _ => panic!("{rel}: the item behind #[cfg(test)] at byte {i} is `{w}`; the lint scan handles mod, fn, use, impl, const, static, let and fields"),
         };
-        let mut depth = 0usize;
+        let unbounded = || -> ! { panic!("{rel}: the field behind #[cfg(test)] at byte {i} has a `|`, or a `<` or `>` that is not a generic bracket; the lint scan cannot tell where it ends") };
+        let (mut depth, mut angle) = (0usize, 0usize);
         let mut k = j;
         let end = loop {
             assert!(k < n, "{rel}: the item behind #[cfg(test)] at byte {i} never ends");
             match code[k] {
-                b',' if field && depth == 0 => break k + 1,
-                b'}' | b')' if field && depth == 0 => break k,
+                b'|' if field && depth == 0 => unbounded(),
+                b'<' if field && depth == 0 => angle += 1,
+                b'>' if field && depth == 0 && !matches!(code[k - 1], b'-' | b'=') => angle = angle.checked_sub(1).unwrap_or_else(|| unbounded()),
+                b',' if field && depth == 0 && angle == 0 => break k + 1,
+                b'}' if field && depth == 0 => if angle == 0 { break k } else { unbounded() },
                 b'(' | b'[' => depth += 1,
                 b')' | b']' => depth = depth.saturating_sub(1),
                 b'{' if to_semicolon => depth += 1,
@@ -239,11 +245,6 @@ fn cut_test_items(rel: &str, code: &mut [u8], text: &mut [u8]) {
             }
             k += 1;
         };
-        if field {
-            let span = std::str::from_utf8(&code[j..end]).unwrap().replace("->", "").replace("=>", "");
-            assert!(span.matches('<').count() == span.matches('>').count(),
-                    "{rel}: the field behind #[cfg(test)] at byte {i} has a `,` inside `<..>`; the lint scan cannot tell where it ends");
-        }
         blank(code, i, end); blank(text, i, end);
         i = end;
     }
@@ -620,16 +621,30 @@ fn the_supported_item_kinds_are_cut_to_their_end() {
 fn cfg_test_lets_and_fields_are_cut_to_their_end() {
     let l = live("struct S {\n    a: u8,\n    #[cfg(test)]\n    pub(crate) t: Arc<Gate<(u8, u8)>>,\n    b: u8,\n}\n\
                   fn f() {\n    #[cfg(test)]\n    let held = g.clone();\n    S { a, #[cfg(test)] t: held, b }\n}\n\
-                  fn g() -> S { S { a, b, #[cfg(test)] t: Arc::new(Gate { n: 1 }) } }\n");
-    assert!(!l.contains("Gate") && !l.contains("held") && !l.contains("t:"), "{l}");
+                  fn g() -> S { S { a, b, #[cfg(test)] t: Arc::new(Gate { n: 1 }) } }\n\
+                  struct U {\n    #[cfg(test)] f: Option<fn(u8) -> Vec<u8>>,\n    #[cfg(test)] m: HashMap<u8, Vec<(u8, u8)>>,\n    c: u8,\n}\n\
+                  fn h() -> U { U { #[cfg(test)] f: Foo::<A, B>::f(), #[cfg(test)] m: Foo::<{ N > 1 }, X>::new(), \
+                  #[cfg(test)] t: Box::new(|x, y| x || y), c } }\n");
+    for gone in ["Gate", "held", "t:", "f:", "m:", "Foo", "fn(", "HashMap", "Box"] { assert!(!l.contains(gone), "{gone}: {l}"); }
     assert!(l.contains("a: u8") && l.contains("b: u8") && l.contains("S { a,") && l.contains(" b }") && l.contains("S { a, b,"), "{l}");
+    assert!(l.contains("c: u8") && l.contains(" c }"), "{l}");
 }
 
 #[test]
 fn a_cfg_test_shape_the_scan_does_not_know_fails_instead_of_guessing() {
-    for bad in ["#![cfg(test)]\nfn a() {}\n", "fn f() {\n    #[cfg(test)]\n    check();\n}\n", "S { #[cfg(test)]\n t, u }\n", "struct S {\n    #[cfg(test)]\n    t: HashMap<u8, u8>,\n}\n",
-                "#[cfg(test)]\nstruct S;\n", "#[cfg(all(test, unix))]\nfn a() {}\n"] {
-        assert!(std::panic::catch_unwind(|| live(bad)).is_err(), "{bad:?} was passed over");
+    let unbounded = "the lint scan cannot tell where it ends";
+    for (bad, why) in [("#![cfg(test)]\nfn a() {}\n", "#![cfg(test)] is not supported"),
+                       ("fn f() {\n    #[cfg(test)]\n    check();\n}\n", "is `check`"),
+                       ("fn f() {\n    #[cfg(test)] a::b();\n    live();\n}\n", "is `a`"),
+                       ("S { #[cfg(test)]\n t, u }\n", "is `t`"),
+                       ("#[cfg(test)]\nstruct S;\n", "is `struct`"),
+                       ("#[cfg(all(test, unix))]\nfn a() {}\n", "does not understand"),
+                       ("S { a, #[cfg(test)] t: |x, y| x + y, b }\n", unbounded),
+                       ("S { #[cfg(test)] t: x > y || Foo::<A, B>::f(), b }\n", unbounded),
+                       ("S { #[cfg(test)] t: n < 3, b }\n", unbounded)] {
+        let e = std::panic::catch_unwind(|| live(bad)).expect_err(bad);
+        let msg = e.downcast_ref::<String>().map(String::as_str).or(e.downcast_ref::<&str>().copied()).unwrap_or("");
+        assert!(msg.contains(why), "{bad:?} panicked with {msg:?}, not {why:?}");
     }
 }
 
