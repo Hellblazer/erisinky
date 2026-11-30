@@ -1,0 +1,129 @@
+name: CI
+
+# Default suites only: no model is loaded, no GGUF is needed (tests/model is #[ignore] throughout).
+# Runs on the PR, not on the merge push: PRs are squash-merged after passing, so main is never re-tested.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'examples/**'
+      - 'tools/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'clippy.toml'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/workflows/ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.95.0"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  check:
+    name: build, test, ban
+    # Pool: hellmini (self-hosted, class lab-mac-m, single-use runner). Hosted macos-15 when the repo
+    # variable PHLEGETHON_CI_POOL is `off` and for a fork PR, which never reaches owned hardware.
+    runs-on: ${{ (vars.PHLEGETHON_CI_POOL == 'off' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'macos-15' || 'lab-mac-m' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v5
+
+      # The pool host carries the pinned toolchain under its own rustup; fail by name if it does not.
+      - name: Pool toolchain present
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -eu
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          cargo +"$RUST_TOOLCHAIN" --version
+          cargo +"$RUST_TOOLCHAIN" clippy --version
+
+      # Hosted images do not carry the pinned toolchain; rustup installs the exact version.
+      - name: Install pinned toolchain (hosted)
+        if: runner.environment != 'self-hosted'
+        shell: bash
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+
+      # Hosted only: a single-use pool runner starts clean, so a cache there would be written and never read.
+      - name: Cache cargo (hosted)
+        if: runner.environment != 'self-hosted'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+
+      # The pool host has a real GPU. A hosted VM may not; the tests run only when a device answers.
+      - name: Metal device
+        id: metal
+        shell: bash
+        run: |
+          set -u
+          if [ "$RUNNER_ENVIRONMENT" = "self-hosted" ]; then
+            echo "have=true" >> "$GITHUB_OUTPUT"
+            echo "metal: pool host, device assumed"
+            exit 0
+          fi
+          probe="$RUNNER_TEMP/metal_probe.swift"
+          cat > "$probe" <<'SWIFT'
+          import Metal
+          if let d = MTLCreateSystemDefaultDevice() { print("device: \(d.name)") } else { print("no device"); exit(1) }
+          SWIFT
+          if out=$(swift "$probe" 2>&1); then
+            echo "have=true" >> "$GITHUB_OUTPUT"; echo "metal: $out"
+          else
+            echo "have=false" >> "$GITHUB_OUTPUT"; echo "metal: none ($out)"
+          fi
+
+      - name: Build
+        run: cargo +"$RUST_TOOLCHAIN" build --release --locked
+
+      # `cargo ban` is the alias in .cargo/config.toml: clippy with the clippy.toml bans as errors.
+      - name: Ban lint
+        run: cargo +"$RUST_TOOLCHAIN" ban
+
+      # Default suites: lib, bin, tests/default, doctests. tests/model is ignored and must stay so.
+      - name: Test
+        id: test
+        if: steps.metal.outputs.have == 'true'
+        shell: bash
+        run: |
+          set -eo pipefail
+          cargo +"$RUST_TOOLCHAIN" test --release --locked 2>&1 | tee "$RUNNER_TEMP/test.log"
+          passed=$(awk '/^test result: ok\./ { for (i = 1; i <= NF; i++) if ($i == "passed;") n += $(i-1) } END { print n + 0 }' "$RUNNER_TEMP/test.log")
+          echo "passed=$passed" >> "$GITHUB_OUTPUT"
+          if [ "$passed" -le 0 ]; then echo "::error::the test step passed no tests"; exit 1; fi
+
+      - name: Summary
+        if: always()
+        shell: bash
+        env:
+          HAVE_METAL: ${{ steps.metal.outputs.have }}
+          PASSED: ${{ steps.test.outputs.passed }}
+          RUNS_ON: ${{ runner.environment }}
+        run: |
+          {
+            echo "### phlegethon CI (${RUNS_ON})"
+            echo "- ran: build --release, ban"
+            if [ "$HAVE_METAL" = "true" ]; then
+              echo "- ran: test --release (default suites), ${PASSED:-0} tests passed"
+            else
+              echo "- SKIPPED: tests, no Metal device on this runner (build and ban still ran)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
