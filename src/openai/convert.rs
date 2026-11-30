@@ -122,7 +122,7 @@ mod tests {
         assert_eq!(parse_chat_request(body.as_bytes()).unwrap_err().status, 400);
     }
 
-    // ---- the server-default effort (serve-openai --effort, gj36.2.14)
+    // ---- the server-default effort (serve-openai --effort)
 
     #[test]
     fn the_request_effort_wins_over_the_server_default() {

@@ -68,7 +68,7 @@ pub struct StreamOptions {
     pub include_usage: bool,
 }
 
-/// Request fields that are read but not acted on, so the server can say so once (gj36.2.17 minor, comparison 3e).
+/// Request fields that are read but not acted on, so the server can say so once.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IgnoredFields {
     /// `stop` carries at least one sequence. The model ends its turn on its own end token; the sequences are not applied.

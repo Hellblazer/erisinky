@@ -65,7 +65,7 @@ pub struct ServerConfig {
     pub bind: SocketAddr,
     /// Most connection threads alive at once (64). Each is a thread and, for a POST, up to one body buffer of
     /// `MAX_BODY_BYTES` (8 MiB), so the worst case is 512 MiB of raw bodies, and only if every connection really
-    /// sends 8 MiB. Streams that wait in the engine queue (gj36.2.11) hold a connection each for minutes, so the
+    /// sends 8 MiB. Streams that wait in the engine queue hold a connection each for minutes, so the
     /// cap has to sit well above the queue depth a client such as qwen-code produces (a handful). A connection
     /// beyond the cap is answered 503 with `Retry-After` by the accept thread and closed.
     pub max_connections: usize,
@@ -142,7 +142,7 @@ pub fn build_info_from(commit: Option<&str>) -> String {
     }
 }
 
-/// `build_info_from` the commit baked in at compile time (`ERISINKY_COMMIT`, set by the build, bead gj36.3 P2).
+/// `build_info_from` the commit baked in at compile time (`ERISINKY_COMMIT`, set by the build).
 pub fn build_info() -> String {
     build_info_from(option_env!("ERISINKY_COMMIT"))
 }
@@ -231,7 +231,7 @@ impl StaticState {
 
 /// Numbers `/health` reports. The engine thread writes them, the connection threads read them, and nothing on that
 /// path waits on the engine: the counters are one `EngineStats` snapshot behind a mutex that is held for a copy and
-/// never across engine work, so a reader sees one publish and never a mix of two (bead v1fg).
+/// never across engine work, so a reader sees one publish and never a mix of two.
 #[derive(Default)]
 struct Gauges {
     /// Milliseconds since `StaticState::born` at the engine thread's last sign of life.
@@ -268,8 +268,8 @@ impl StaticState {
     /// for a copy only, never across engine work, so this never waits on the engine. `queue_depth` is the jobs waiting behind the running one.
     /// `engine_heartbeat_age_ms` is the time since the engine thread last showed life (an idle thread every
     /// `heartbeat_interval`, a running job on every delta and cancel check): it grows when the engine hangs, and
-    /// `engine_busy` says whether a job is running. The counters are the prefix cache's (`prefix::PrefixStats`), the park counters and the store's bytes and entries (gj36.3.1) among them, and the pinned head's counters, tokens and
-    /// bytes (bead eza3; its bytes are outside `parked_bytes`).
+    /// `engine_busy` says whether a job is running. The counters are the prefix cache's (`prefix::PrefixStats`), the park counters and the store's bytes and entries among them, and the pinned head's counters, tokens and bytes
+    /// (its bytes are outside `parked_bytes`).
     fn health_json(&self, queue_depth: usize) -> String {
         let g = &self.gauges;
         let e = self.engine_stats();
@@ -394,7 +394,7 @@ struct JobQueue {
     cap: usize,
     /// The waiting jobs whose client is still there, for `/health`, which must not take the queue lock. A job whose
     /// client left while it waited drops out at once (`uncount`) though it stays in `state.waiting` until the engine
-    /// thread dequeues and skips it (bead v1fg).
+    /// thread dequeues and skips it.
     waiting_n: AtomicUsize,
 }
 
@@ -1103,7 +1103,7 @@ fn stream_reply(stream: &mut TcpStream, ctx: &Ctx, rx: &Receiver<Event>, include
 /// A plain reply: wait for the job to end, then answer once. Nothing is written before that, so the only way to
 /// learn the client left is the peek. The peek runs on a timer (`disconnect_poll`), checked after every event as well
 /// as when the channel is quiet: during decode a delta arrives every few milliseconds, so a peek that waited for a
-/// quiet channel would never run (gj36.2.16 C1).
+/// quiet channel would never run.
 fn plain_reply(stream: &mut TcpStream, ctx: &Ctx, rx: &Receiver<Event>) {
     let mut acc = Accum::default();
     let mut last_peek = Instant::now();
@@ -1619,7 +1619,7 @@ mod tests {
         srv.shutdown();
     }
 
-    // ---- SSE, queue and cancel (bead gj36.2.11) ----
+    // ---- SSE, queue and cancel ----
 
     #[derive(Debug, PartialEq)]
     enum Frame {
@@ -1954,7 +1954,7 @@ mod tests {
     #[test]
     fn a_non_streaming_client_that_leaves_during_decode_cancels_the_job() {
         // Tokens arrive every 20 ms, faster than the 50 ms poll: a peek that runs only when the channel is quiet
-        // never runs, and the job decodes to the end for a client that is gone (gj36.2.16 C1).
+        // never runs, and the job decodes to the end for a client that is gone.
         let mut cfg = test_cfg();
         cfg.disconnect_poll = ms(50);
         let engine = Arc::new(FakeEngine::new(Duration::ZERO));
@@ -2234,7 +2234,7 @@ mod tests {
         assert!(st.loaded.load(Ordering::SeqCst));
     }
 
-    // ---- the context-length guard (bead gj36.2.12) ----
+    // ---- the context-length guard ----
 
     /// The request the guard tests send: one user message, `max_tokens` when given, streaming or not.
     fn guarded_body(stream: bool, max_tokens: Option<usize>) -> String {
@@ -2485,7 +2485,7 @@ mod tests {
         srv.shutdown();
     }
 
-    // ---- the request line of requests the engine never served (gj36.2.17 S3) ----
+    // ---- the request line of requests the engine never served ----
 
     type Lines = Arc<Mutex<Vec<String>>>;
 
@@ -2576,7 +2576,7 @@ mod tests {
         srv.shutdown();
     }
 
-    // ---- /health gauges, cached_tokens, ignored fields (gj36.2.17 minor, comparison 3e and 5a) ----
+    // ---- /health gauges, cached_tokens, ignored fields ----
 
     fn health_of(addr: SocketAddr) -> (u16, crate::multistream::JVal) {
         let r = get(addr, "/health");
@@ -2650,7 +2650,7 @@ mod tests {
     #[test]
     fn queue_depth_drops_a_queued_job_the_moment_its_client_leaves() {
         // A holds the engine in a 60 s prefill; B and C queue behind it; B's client closes while A still runs. The
-        // engine has not dequeued B, so it is still in the deque, but /health must not count it (bead v1fg).
+        // engine has not dequeued B, so it is still in the deque, but /health must not count it.
         let mut cfg = test_cfg();
         cfg.disconnect_poll = ms(50);
         let engine = Arc::new(FakeEngine::new(secs(60)));

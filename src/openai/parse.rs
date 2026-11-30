@@ -1,4 +1,4 @@
-//! Output parser for the OpenAI-compatible endpoint (RDR-017 P1, bead gj36.2.4).
+//! Output parser for the OpenAI-compatible endpoint.
 //!
 //! Turns the generated token stream of one assistant turn into `reasoning_content`, `content` and
 //! `tool_calls` deltas, one `push` per token. The block layout is the one T (the GGUF chat template)
@@ -126,7 +126,7 @@ pub struct OutputParser {
     n_calls: usize,
     eos_seen: bool,
     warnings: Vec<String>,
-    /// `<|content_invoke_tool_json|>` blocks that did not parse and were passed through as content (bead qa5c).
+    /// `<|content_invoke_tool_json|>` blocks that did not parse and were passed through as content.
     malformed_calls: usize,
 }
 
@@ -600,7 +600,7 @@ mod tests {
 
     #[test]
     fn only_malformed_tool_json_blocks_are_counted_not_good_calls_or_other_warnings() {
-        // (bead qa5c) two bad blocks among good ones, a good call alone, a plain text turn, and the text-form block,
+        // two bad blocks among good ones, a good call alone, a plain text turn, and the text-form block,
         // which warns but is not a JSON block
         let mut parts = call("f", "{}");
         parts.extend([Sp(S.message_model), T("g"), Sp(S.invoke_json), T("{not json"), Sp(S.end_message)]);

@@ -690,6 +690,11 @@ impl PromptTokens for ByteTokens {
     }
 }
 
+/// `PrefixCache::prepare` for a request with no head, a guard that accepts anything and a client that never leaves.
+pub fn prepare_plain<C: EngineContext>(cache: &mut PrefixCache<C::Snapshot>, ctx: &mut C, req_id: &str, req: &[u32]) -> Result<PrefixReport, PrepareError> {
+    cache.prepare(ctx, req_id, req, 0, &mut |_, _| Ok(()), &|| false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,9 +731,4 @@ mod tests {
         assert!(head_text.starts_with("<|message_system|>tool_declare") && head_text.ends_with("}]<|end_message|>"), "{head_text}");
         assert!(text[head..].starts_with("<|message_system|><|content_text|>S<|end_message|>"), "{}", &text[head..]);
     }
-}
-
-/// `PrefixCache::prepare` for a request with no head, a guard that accepts anything and a client that never leaves.
-pub fn prepare_plain<C: EngineContext>(cache: &mut PrefixCache<C::Snapshot>, ctx: &mut C, req_id: &str, req: &[u32]) -> Result<PrefixReport, PrepareError> {
-    cache.prepare(ctx, req_id, req, 0, &mut |_, _| Ok(()), &|| false)
 }

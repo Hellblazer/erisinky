@@ -1,41 +1,27 @@
-//! The context-length guard (RDR-017 item 1, bead gj36.2.12, residual ht6q S3a).
+//! The context-length guard. `Session::prefill` asserts `n_past + len < max_ctx` and `Engine::reserve` asserts
+//! `n <= max_ctx`; the release profile is `panic = "abort"`, so a request that does not fit would kill the server. The
+//! guard runs twice:
 //!
-//! `Session::prefill` asserts `n_past + len < max_ctx` and `Engine::reserve` asserts `n <= max_ctx`; the release
-//! profile is `panic = "abort"`, so a request that does not fit would kill the server. The guard runs twice:
+//! 1. On the connection thread, before any response byte: the prompt is rendered and tokenized there (`PromptTokens`,
+//!    so the counted length is the length the engine will prefill) and `check_fit(0, prompt_len, max_tokens, n_ctx)`
+//!    decides. A failure is a plain `400 context_length_exceeded`, and the job is never queued.
+//! 2. On the engine thread, immediately before prefill: `check_fit(n_past, new_tokens, max_tokens, max_ctx)` with the
+//!    engine's real state (what prefix reuse keeps in the context, and its real `max_ctx`). The engine returns the
+//!    `Err` from `generate`; the server turns it into an SSE error frame (the stream is already open) or a 400 body.
 //!
-//! 1. On the connection thread, before any response byte: the prompt is rendered and tokenized there (through
-//!    `PromptTokens`, which for the real `Tokenizer` is `convert::prompt_tokens`, so the counted length is the
-//!    length the engine will prefill) and `check_fit(0, prompt_len, max_tokens, n_ctx)` decides. A failure is a
-//!    plain `400 context_length_exceeded`, before the `200` and the SSE headers that the queue wait needs
-//!    (`server.rs`), and the job is never queued.
-//! 2. On the engine thread, immediately before prefill: `check_fit(n_past, new_tokens, max_tokens, max_ctx)` with
-//!    the engine's real state (the committed tokens that prefix reuse keeps, a pending sampled token, the real
-//!    `max_ctx`). The engine returns the `Err` from `generate`; the server turns it into an SSE error frame (the
-//!    stream is already open) or a 400 body (plain reply). The engine never reaches the assert.
-//!
-//! The boundary, decided here: a request fits when `n_past + new_tokens + max(max_tokens, 1) <= max_ctx`, that
-//! is, the prompt plus `max_tokens` may fill the context exactly and one more token is refused. That is OpenAI's
-//! rule (`prompt + max_tokens > context` is an error), and it keeps both asserts out of reach:
-//! - prefill needs `n_past + new_tokens < max_ctx`, which `... + 1 <= max_ctx` implies even for `max_tokens = 0`
-//!   (the prompt of such a request still gets one sampled token out of prefill, so the floor of 1 is deliberate);
-//! - decoding `max_tokens` tokens writes positions up to `prompt + max_tokens - 1`, so the largest `reserve` call
-//!   is `prompt + max_tokens <= max_ctx`.
-//!
-//! `Session::generate` also stops on its own when `ctx_left()` runs low (two or three positions before the end),
-//! so a request exactly at the limit can end up to two tokens short of `max_tokens`. That is a graceful stop
-//! (the engine wiring, gj36.2.14, reports it as `finish_reason: length`), not an abort.
+//! The boundary: a request fits when `n_past + new_tokens + max(max_tokens, 1) <= max_ctx`, so the prompt plus
+//! `max_tokens` may fill the context exactly and one more token is refused (OpenAI's rule). That keeps both asserts out
+//! of reach: prefill needs `n_past + new_tokens < max_ctx`, which `... + 1 <= max_ctx` implies even for `max_tokens = 0`
+//! (the prompt of such a request still gets one sampled token out of prefill, so the floor of 1 is deliberate), and
+//! decoding `max_tokens` tokens reserves at most `prompt + max_tokens <= max_ctx`.
 //!
 //! # The budget when the client names none
-//! A request with neither `max_tokens` nor `max_completion_tokens` has no output budget of its own. Its budget is
-//! `min(default_max_tokens, room)`, where `room = max_ctx - prompt` is what the context has left after the prompt,
-//! so a long prompt is served with whatever room remains instead of being refused for a budget the client never
-//! asked for. Only a prompt that leaves no room for even one token (`prompt + 1 > max_ctx`) is a 400. This is the
-//! same as OpenAI's behaviour with `max_tokens` absent: the output is limited by the context left.
-//! A `max_tokens` the client did name is never clamped: `prompt + max_tokens > max_ctx` is a 400, as above.
-//!
-//! The clamp is applied twice, like the check: on the connection thread (`Prompt::for_request`, against the
-//! server's context) and again on the engine thread (`Prompt::fit`, against the engine's real position and
-//! context). `Prompt::clamp` carries which of the two kinds of budget the job has.
+//! A request with neither `max_tokens` nor `max_completion_tokens` has no budget of its own. Its budget is
+//! `min(default_max_tokens, room)`, where `room = max_ctx - prompt`, so a long prompt is served with whatever room
+//! remains instead of being refused for a budget the client never asked for. Only a prompt that leaves no room for even
+//! one token (`prompt + 1 > max_ctx`) is a 400. A `max_tokens` the client did name is never clamped. The clamp is
+//! applied twice, like the check (`Prompt::for_request`, then `Prompt::fit`); `Prompt::clamp` carries which kind of
+//! budget the job has.
 
 use super::request::{ApiError, ChatRequest};
 
@@ -50,14 +36,13 @@ pub struct Prompt {
     /// False when the client named one: it is checked as it stands and never lowered.
     pub clamp: bool,
     /// How many of the first `ids` are the head of the prompt, the tool declaration every conversation of a client that
-    /// sends the same tools shares (bead eza3); 0 when the prompt has none or the source cannot tell. The prefix cache
-    /// pins a snapshot at its end.
+    /// sends the same tools shares; 0 when the prompt has none. The prefix cache pins a snapshot at its end.
     pub head: usize,
 }
 
 impl Prompt {
-    /// The connection thread's check, against the server's context `max_ctx` (module doc, "The budget when the
-    /// client names none"). `default` is `ServerConfig::default_max_tokens`.
+    /// The connection thread's check, against the server's context `max_ctx`. `default` is
+    /// `ServerConfig::default_max_tokens`.
     pub fn for_request(req: &ChatRequest, ids: Vec<u32>, default: usize, max_ctx: usize) -> Result<Prompt, ApiError> {
         let mut p = Prompt { ids, max_tokens: 0, clamp: req.max_tokens.is_none(), head: 0 };
         p.max_tokens = match req.max_tokens {
@@ -68,16 +53,16 @@ impl Prompt {
         Ok(p)
     }
 
-    /// The same prompt with its head length set (`PromptTokens::tokens_with_head`). A head past the prompt is cut to it.
+    /// The same prompt with its head length set. A head past the prompt is cut to it.
     pub fn with_head(mut self, head: usize) -> Prompt {
         self.head = head.min(self.ids.len());
         self
     }
 
-    /// The engine's check, right before prefill: `n_past` tokens are in the context and `new_tokens` more are about
-    /// to be fed (what prefix reuse leaves to prefill, not the whole prompt; `new_tokens` may be 0). Returns the
-    /// budget to generate under. A client-named budget is returned unchanged or refused (`check_fit`); a defaulted
-    /// one is lowered to the room left, and refused only when there is none (`room < 1`).
+    /// The engine's check, right before prefill: `n_past` tokens are in the context and `new_tokens` more are about to
+    /// be fed (what prefix reuse leaves, not the whole prompt; may be 0). Returns the budget to generate under: a
+    /// client-named budget unchanged or refused (`check_fit`), a defaulted one lowered to the room left and refused only
+    /// when there is none.
     pub fn fit(&self, n_past: usize, new_tokens: usize, max_ctx: usize) -> Result<usize, ApiError> {
         if !self.clamp {
             return check_fit(n_past, new_tokens, self.max_tokens, max_ctx).map(|()| self.max_tokens);
@@ -101,8 +86,8 @@ pub trait PromptTokens: Send + Sync {
     fn tokens(&self, req: &ChatRequest) -> Result<(Vec<u32>, usize), ApiError>;
 }
 
-/// Does `new_tokens` more prompt tokens after `n_past` committed ones, plus a budget of `max_tokens` output
-/// tokens, fit in `max_ctx`? See the module doc for the boundary. `n_past` includes any pending sampled token.
+/// Do `new_tokens` more prompt tokens after `n_past` committed ones, plus `max_tokens` output tokens, fit in `max_ctx`?
+/// `n_past` includes any pending sampled token.
 pub fn check_fit(n_past: usize, new_tokens: usize, max_tokens: usize, max_ctx: usize) -> Result<(), ApiError> {
     let prompt = n_past.checked_add(new_tokens);
     let need = prompt.and_then(|p| p.checked_add(max_tokens.max(1)));

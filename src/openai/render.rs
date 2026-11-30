@@ -351,7 +351,7 @@ pub fn tokenize_segments(tk: &Tokenizer, segs: &[Segment]) -> Vec<u32> {
     ids
 }
 
-/// `tokenize_segments`, and how many of the ids come from `segs[..head]`: the head's length in tokens (bead eza3).
+/// `tokenize_segments`, and how many of the ids come from `segs[..head]`: the head's length in tokens.
 pub fn tokenize_segments_head(tk: &Tokenizer, segs: &[Segment], head: usize) -> (Vec<u32>, usize) {
     let head = head.min(segs.len());
     let mut ids = tokenize_segments(tk, &segs[..head]);
@@ -485,7 +485,7 @@ pub fn render_segments(messages: &[Message], tools: &[ToolSpec], effort: Option<
     render_impl(messages, tools, effort, false).map(|(segs, _)| segs)
 }
 
-/// `render_segments` plus where the head of the prompt ends, for the pinned-head snapshot (bead eza3).
+/// `render_segments` plus where the head of the prompt ends, for the pinned-head snapshot.
 ///
 /// The head is the tool declaration (T:23-38): the first thing T renders, and the one block that is the same in every
 /// conversation of a client that sends the same tools. The system message is not in it: a client puts per-session text
@@ -660,7 +660,7 @@ mod tests {
         Segment::Body(s.into())
     }
 
-    // ---- the head of the prompt (bead eza3)
+    // ---- the head of the prompt
 
     fn spec(name: &str) -> ToolSpec {
         ToolSpec { kind: None, name: name.into(), description: Some("d".into()), parameters: None }

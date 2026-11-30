@@ -1,4 +1,4 @@
-//! What `serve-openai` builds from its command line before the model loads (gj36.2.17 S2): the server's static
+//! What `serve-openai` builds from its command line before the model loads: the server's static
 //! state, its prompt renderer with the `--effort` default, the engine options (`--token-log`, `--seed`) and the
 //! listener config (`--host`, `--port`). It lives here, not in `main.rs`, so a test can check that each flag reaches
 //! the part that acts on it; `main.rs` only loads the model and starts the threads.
@@ -21,9 +21,9 @@ pub struct LaunchOptions {
     pub port: u16,
     pub token_log: Option<String>,
     pub seed: u64,
-    /// `--park-bytes`: the parked-context cap in bytes (gj36.3.1).
+    /// `--park-bytes`: the parked-context cap in bytes.
     pub park_bytes: usize,
-    /// `--no-pin-head` turns this off: keep the snapshot at the end of the tool declaration (bead eza3).
+    /// `--no-pin-head` turns this off: keep the snapshot at the end of the tool declaration.
     pub pin_head: bool,
 }
 
@@ -40,8 +40,8 @@ pub struct Wiring {
 }
 
 /// A model path that cannot be loaded is refused before the port is bound: `Engine::load` aborts the process on a bad
-/// path, which left a listening server that answered 503 and then died (gj36.2.16 minor 4). Checks that the path is a
-/// readable file that starts with the GGUF magic.
+/// path, which left a listening server that answered 503 and then died. Checks that the path is a readable file that
+/// starts with the GGUF magic.
 pub fn check_model_file(path: &str) -> Result<(), String> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).map_err(|e| format!("cannot open model {path}: {e}"))?;
@@ -62,7 +62,7 @@ pub const VALIDATED_TEMPLATE_SHA256: &str = "53a9035f3255945704b5857657cfb00c116
 
 /// `Ok` when `template` (the GGUF's `tokenizer.chat_template`, `None` if the key is absent or not a string) hashes to
 /// `expected`. The renderer is hardcoded to T, so any other template would render prompts the model was not trained on
-/// and nothing would say so (RDR-017 close critique S5).
+/// and nothing would say so.
 pub fn check_template_hash(template: Option<&str>, expected: &str) -> Result<(), String> {
     let Some(t) = template else {
         return Err(format!(
@@ -219,7 +219,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ------------------------------------------------------------------------- the chat-template guard (S5)
+    // ------------------------------------------------------------------------- the chat-template guard
 
     /// A GGUF with no tensors and the given metadata: (key, value type, raw value bytes).
     fn synthetic_gguf(name: &str, kv: &[(&str, u32, Vec<u8>)]) -> String {
