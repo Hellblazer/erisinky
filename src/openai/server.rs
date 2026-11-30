@@ -1755,12 +1755,13 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_stream_gets_headers_within_1s_and_two_pings_while_a_25s_generation_runs() {
+    fn a_queued_stream_gets_headers_within_1s_and_two_pings_while_a_long_generation_runs() {
+        let mut cfg = test_cfg();
+        cfg.ping_interval = ms(100);
         let engine = Arc::new(FakeEngine::new(Duration::ZERO));
-        // 50 tokens, 500 ms apart: the first at once, the last at 24.5 s.
-        engine.push_script(FakeScript::tokens(50, ms(500)));
-        let srv = start(test_cfg(), true, engine.clone());
-        assert_eq!(ServerConfig::default().ping_interval, secs(10), "this test runs with the default interval");
+        // 50 tokens, 50 ms apart: A holds the slot for about 2.5 s, 25 ping intervals.
+        engine.push_script(FakeScript::tokens(50, ms(50)));
+        let srv = start(cfg, true, engine.clone());
         let addr = srv.local_addr();
         let mut a = open_stream(addr, &stream_body("A", false), secs(2));
         wait_for("A to run", || engine.entered() == 1);
