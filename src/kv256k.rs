@@ -729,7 +729,7 @@ fn enc_moe_dispatch(eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l
         if skip & (1 << C_GU) == 0 {
             for (c, &(name, tg)) in gu_cls.iter().enumerate() {
                 let g = MoeGemmHArgs {
-                    w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
+                    w_lo: l.gu.lo(), w_hi: l.gu.hi(), expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
                     wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
                     out_off: d.acth, ldo: FF as u32, situ: 1, aw_off: d.aw, beta: eng.situ_beta, lbeta: eng.situ_lbeta,
                 };
@@ -742,7 +742,7 @@ fn enc_moe_dispatch(eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l
         if skip & (1 << C_DOWN) == 0 {
             for (c, &(name, tg)) in dn_cls.iter().enumerate() {
                 let dn = MoeGemmHArgs {
-                    w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
+                    w_lo: l.dn.lo(), w_hi: l.dn.hi(), expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
                     wtype: l.dn.ty, nrows: E as u32, k: FF as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
                     out_off: d.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                 };
@@ -758,7 +758,7 @@ fn enc_moe_dispatch(eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l
         if skip & (1 << C_GU) == 0 {
             for (c, &(name, tg)) in gu_cls.iter().enumerate() {
                 let g = MoeGemmHArgs {
-                    w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
+                    w_lo: l.gu.lo(), w_hi: l.gu.hi(), expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
                     wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
                     out_off: d.acth, ldo: FF as u32, situ: 1, aw_off: d.aw, beta: eng.situ_beta, lbeta: eng.situ_lbeta,
                 };
@@ -771,7 +771,7 @@ fn enc_moe_dispatch(eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l
         if skip & (1 << C_DOWN) == 0 {
             for (c, &(name, tg)) in dn_cls.iter().enumerate() {
                 let dn = MoeGemmHArgs {
-                    w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
+                    w_lo: l.dn.lo(), w_hi: l.dn.hi(), expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
                     wtype: l.dn.ty, nrows: E as u32, k: FF as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
                     out_off: d.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                 };
@@ -831,7 +831,7 @@ impl MoEOptBench {
         skip: u32, cfg: MoeRouteCfg,
     ) {
         let e = Enc::new(cb);
-        e.buf(&eng.w, 0, 0);
+        eng.wbase(&e);
         e.buf(&eng.pb, 0, 1);
         e.buf(act, 0, 2);
         e.buf(&kv.swa, 0, 3);
@@ -840,7 +840,7 @@ impl MoEOptBench {
         e.buf(meta, 0, 7);
 
         let ea = EmbedArgs {
-            emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32, row_bytes: eng.tok_embd.row_bytes,
+            emb_lo: eng.tok_embd.lo(), emb_hi: eng.tok_embd.hi(), row_bytes: eng.tok_embd.row_bytes,
             norm_off: eng.tok_norm, out0: da.vec(0), out1: da.vec(0), tok_index: 0, eps: eng.eps,
         };
         eng.wsel(&e, eng.tok_embd.ch);
@@ -931,7 +931,7 @@ impl MoEOptBench {
             let mut live: Vec<usize> = blks.clone(); live.push(cur_v); live.extend_from_slice(pinned);
             let mid = va.alloc(&live);
             let wo = WoPostArgs {
-                w_lo: l.wo.off as u32, w_hi: (l.wo.off >> 32) as u32, row_bytes: l.wo.row_bytes, wtype: l.wo.ty,
+                w_lo: l.wo.lo(), w_hi: l.wo.hi(), row_bytes: l.wo.row_bytes, wtype: l.wo.ty,
                 nrows: l.wo.rows, k: l.wo.k, xh_off: da.agh, out_off: da.vec(mid),
                 res_off: da.vec(cur_v), has_res: (!block_start) as u32,
                 layer_slot: slot as u32, max_batch: max_batch as u32, convw_t_off: l.attn_post_conv_t,
@@ -1005,7 +1005,7 @@ impl MoEOptBench {
         let w = &eng.output;
         let nvch = eng.n_vocab.div_ceil(LM_VCHUNK);
         let la = LmHeadArgs {
-            w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty,
+            w_lo: w.lo(), w_hi: w.hi(), row_bytes: w.row_bytes, wtype: w.ty,
             n_vocab: eng.n_vocab as u32, k: w.k, xh_off: da.fh, part_off: da.am_part,
             b: b_len as u32, nvch: nvch as u32, vstart: 0, vcount: 0,
         };
@@ -1078,10 +1078,10 @@ pub fn run_bench_moe_opt(eng: &Engine, batches: &[usize], max_mem_gb: Option<f64
             MoEOptBench::zero_cs_buf(eng, cs_buf, &meta, b_chk, b_chk, cfg.use_hcs);
             let cb = eng.gpu.cmd();
             let e = Enc::new(&cb);
-            e.buf(&eng.w, 0, 0); e.buf(&eng.pb, 0, 1); e.buf(&act, 0, 2);
+            eng.wbase(&e); e.buf(&eng.pb, 0, 1); e.buf(&act, 0, 2);
             e.buf(&kv.swa, 0, 3); e.buf(cs_buf, 0, 4); e.buf(&toks_in, 0, 6); e.buf(&meta, 0, 7);
             let ea = EmbedArgs {
-                emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32, row_bytes: eng.tok_embd.row_bytes,
+                emb_lo: eng.tok_embd.lo(), emb_hi: eng.tok_embd.hi(), row_bytes: eng.tok_embd.row_bytes,
                 norm_off: eng.tok_norm, out0: da.vec(0), out1: da.vec(0), tok_index: 0, eps: eng.eps,
             };
             eng.wsel(&e, eng.tok_embd.ch);
@@ -1573,11 +1573,9 @@ impl HotRamLruCache {
 
     /// Allocate a hot `pid` for `logical_id`, evicting the LRU unpinned page to `NvmeColdStore` if full.
     ///
-    /// State after `Err` (all hot pages pinned, or the victim's cold spill failed): the cache is exactly as it was before the
-    /// call. A failed spill gives back the cold slot it took (the slot goes to the store's free list), and the victim keeps its
-    /// hot mapping, its dirty flag and its pre-existing cold slot, if it had one, so a page that belongs to another live session
-    /// is neither lost nor aliased. A victim that was dirty and already had a cold slot keeps that slot, whose contents the
-    /// failed write may have partly overwritten; the hot copy is still the page's data and stays dirty.
+    /// On `Err` (all hot pages pinned, or the victim's cold spill failed) the cache is as it was before the call: a failed
+    /// spill returns its cold slot, and the victim keeps its hot mapping and dirty flag, so another session's page is never
+    /// lost or aliased.
     pub fn alloc_for_logical(
         &mut self, logical_id: u64, pin_now: bool, dirty: bool,
         cold: &mut NvmeColdStore, kv_comp: &Buf, kv_scales: &Buf,
@@ -1632,17 +1630,11 @@ impl HotRamLruCache {
 
     /// Demand-fetch a set of cold logical pages into Hot RAM LRU (batched parallel `pread`). Returns `(hits, misses)`.
     ///
-    /// Every page of the batch, one already hot (a hit) or mapped here, is pinned until the fetch is done, so a later
-    /// allocation of the same batch cannot take it: not for another page of the batch (its fetch would then land in a page that
-    /// belongs to someone else), and not from under a hit (which the caller was told is hot). A batch larger than the unpinned
-    /// hot pages fails instead.
+    /// Every page of the batch, a hit or mapped here, stays pinned until the fetch is done, so a later allocation of the
+    /// batch cannot evict it; a batch larger than the unpinned hot pages fails.
     ///
-    /// State after `Err` (an allocation failed, or the read failed): every pin this call took is released, and every page it
-    /// mapped is unmapped again, clean and back on the free list in its old order, so no logical page maps to a hot page that
-    /// was never filled; the
-    /// `hits` and `misses` counters are untouched. Pages evicted to make room stay evicted: each was spilled first or already
-    /// had its cold copy, so its data is intact and a later fetch brings it back. `evictions`, the clock and recency are not
-    /// rolled back, and the hot pages that were mapped hold whatever bytes the failed read left, which nothing refers to.
+    /// On `Err` every pin is released and every page mapped here is unmapped, clean and back on the free list in its old
+    /// order; the counters are untouched. Pages evicted to make room stay evicted, their data intact in the cold store.
     pub fn demand_fetch_batch(
         &mut self, logical_ids: &[u64], cold: &mut NvmeColdStore, kv_comp: &Buf, kv_scales: &Buf,
     ) -> Result<(usize, usize), String> {
@@ -1666,10 +1658,9 @@ impl HotRamLruCache {
         Ok((hit, miss))
     }
 
-    /// Map (pinned, clean) a hot page for each cold page of `logical_ids` that is not hot, and pin each page that is; `jobs`
-    /// gets `(cold slot, hot pid)` and `mapped` `(logical id, hot pid)` for each page mapped, in order, and `pinned` every pid
-    /// pinned (one entry per pin, hits and mapped pages alike). Returns the number of ids that were already hot. A hit's pin
-    /// leaves its recency alone (`lookup_hot` has just refreshed it).
+    /// Map (pinned, clean) a hot page for each cold page of `logical_ids` that is not hot, and pin each page that is. `jobs`
+    /// gets `(cold slot, hot pid)` and `mapped` `(logical id, hot pid)` per page mapped, `pinned` every pid pinned. Returns
+    /// the number of ids that were already hot.
     #[allow(clippy::too_many_arguments)]
     fn map_cold_pages_for_fetch(
         &mut self, logical_ids: &[u64], cold: &mut NvmeColdStore, kv_comp: &Buf, kv_scales: &Buf,
@@ -1691,9 +1682,8 @@ impl HotRamLruCache {
         Ok(hit)
     }
 
-    /// Undo `map_cold_pages_for_fetch`: release every pin it took, then unmap the pages it mapped, newest first so the free
-    /// list comes back in its old order. A pinned page cannot have been taken, so a mapping that is not the batch's own is a
-    /// bug that would clobber another page, and stops here (in release builds too).
+    /// Undo `map_cold_pages_for_fetch`: release every pin, then unmap the pages it mapped, newest first so the free list
+    /// comes back in its old order. A mapping that is not the batch's own would clobber another page and stops here.
     fn unmap_fetch_batch(&mut self, mapped: &[(u64, u32)], pinned: &[u32]) {
         for &pid in pinned { self.unpin(pid); }
         for &(lid, pid) in mapped.iter().rev() {
@@ -2275,9 +2265,9 @@ pub struct Kv256kSession {
     pub swapped_out: bool,
     pub next_tok: u32,
     pub generated: Vec<u32>,
-    /// Set when a command buffer that worked on this session failed (a `*_checked` call returned the failure). The session's
-    /// GPU state (FP16 CS recurrent state, SWA rings, the page being written) is then partly updated and unusable: every
-    /// step, prefill and load refuses it until `Kv256kPool::reset_session` frees its resources and clears the flag.
+    /// Set by any failure after a command buffer has worked on the session: its GPU state (FP16 CS recurrent state, SWA rings,
+    /// the page being written) is then part-updated. Every step, prefill, load and append refuses it until
+    /// `Kv256kPool::reset_session` frees its resources and clears the flag.
     pub poisoned: bool,
 }
 
@@ -2290,26 +2280,21 @@ fn restore_buf(b: &Buf, bytes: &[u8]) {
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), b.contents().as_ptr() as *mut u8, bytes.len()); }
 }
 
-/// In checked mode, poison `sess` if `r` is an `Err`. Used after a step or chunk buffer completed: its work is in the session's
-/// GPU state, so whatever fails next (a summary page allocation as much as a summary kernel) leaves it half-advanced.
-/// Unchecked mode is left alone, so the aborting entry points behave exactly as before.
-fn poison_if_checked<T>(sess: &mut Kv256kSession, checked: bool, r: &Result<T, String>) {
-    if checked && r.is_err() { sess.poisoned = true; }
-}
+// Failure contract of the `x` / `x_checked` pairs, which share one `x_impl(.., checked)`: `checked` chooses only how a GPU
+// failure surfaces (aborted by `wait_ok`, or returned). Every `Err` after a command buffer has worked on a session poisons it
+// and releases the pins the call took, in both forms; an `Err` before anything ran changes nothing.
 
-/// `wait_mode` for a command buffer that works on `sess`: a failure marks the session poisoned before it is returned.
+/// `wait_mode` for a command buffer that works on `sess`: a failure poisons the session.
 fn wait_for(sess: &mut Kv256kSession, cb: &CmdBuf, checked: bool) -> Result<(), String> {
-    wait_mode(cb, checked).map_err(|m| { sess.poisoned = true; m })
+    let r = wait_mode(cb, checked);
+    sess.poison_on_err(r)
 }
 
 const SUM_POOL_EXHAUSTED: &str = "KvPageSummary/Wht2 pool exhausted";
 
 /// Claim a summary page for every page of `lps` that has none, all or nothing, and record them in `sess.sum_pages`. Returns
-/// `(page, summary page)` for the pages claimed here, in page order; a page that already has one keeps it and is not listed.
-/// The pages come off `free_sum` in page order, one pop each.
-///
-/// State after `Err` (the pool cannot supply them all, checked before anything is taken): `sess.sum_pages` and `free_sum` are
-/// exactly as they were. So nothing is recorded that was never computed and nothing leaks, and a retry sees the same session.
+/// `(page, summary page)` for the pages claimed here, in page order; a page that already has one keeps it. On `Err` (the
+/// pool cannot supply them all) `sess.sum_pages` and `free_sum` are as they were.
 fn claim_missing_summary_pages(free_sum: &mut Vec<u32>, sess: &mut Kv256kSession, lps: std::ops::Range<usize>) -> Result<Vec<(usize, u32)>, String> {
     let missing = lps.clone().filter(|&lp| sess.sum_pages[lp] == u32::MAX).count();
     if free_sum.len() < missing { return Err(SUM_POOL_EXHAUSTED.to_string()); }
@@ -2324,29 +2309,12 @@ fn claim_missing_summary_pages(free_sum: &mut Vec<u32>, sess: &mut Kv256kSession
     Ok(claimed)
 }
 
-/// Summary pages for logical pages `0..n_completed` of `sess`, for a load that recomputes every one of them. A page that
-/// already has one (an earlier load of the same session, which a failed or repeated load leaves behind) keeps it, so a retry
-/// never strands the earlier page; the others take a page from `free_sum` in page order. The result is recorded in
-/// `sess.sum_pages` and returned in page order.
-///
-/// State after `Err` (the pool ran dry): see `claim_missing_summary_pages`; the session's own pages are untouched.
-///
-/// The held pages are reused on the assumption that this session owns them. A session that attached pages through the radix
-/// prefix table holds pages other sessions share, which a load must not rewrite: `load_session_impl` refuses such a session
-/// (`Kv256kSession::refuse_if_radix_attached`) before it gets here.
+/// Summary pages for logical pages `0..n_completed` of `sess`, for a load that recomputes every one of them, returned in page
+/// order. A page that already has one keeps it, so a repeated load strands nothing. The held pages are assumed to be the
+/// session's own: `load_session_impl` refuses a radix-attached session first. `Err` as for `claim_missing_summary_pages`.
 fn claim_summary_pages(free_sum: &mut Vec<u32>, sess: &mut Kv256kSession, n_completed: usize) -> Result<Vec<u32>, String> {
     claim_missing_summary_pages(free_sum, sess, 0..n_completed)?;
     Ok(sess.sum_pages[..n_completed].to_vec())
-}
-
-/// What a failed `append_fp16_kv_from_engine*` does to the pins it took and to the session. Checked: the pins are released and
-/// the session is poisoned. Unchecked: nothing, so the aborting entry point keeps the failure state it always had (pins held,
-/// no poison).
-fn settle_failed_append(lru: &mut HotRamLruCache, sess: &mut Kv256kSession, hot_pids: Vec<u32>, checked: bool) {
-    if checked {
-        for pid in hot_pids { lru.unpin(pid); }
-        sess.poisoned = true;
-    }
 }
 
 impl Kv256kSession {
@@ -2369,6 +2337,12 @@ impl Kv256kSession {
         }
     }
 
+    /// Poison the session if `r` is an `Err`, and pass `r` through. For a failure after a command buffer has worked on it.
+    fn poison_on_err<T>(&mut self, r: Result<T, String>) -> Result<T, String> {
+        if r.is_err() { self.poisoned = true; }
+        r
+    }
+
     /// `Err` while the session is poisoned (see `poisoned`).
     fn refuse_if_poisoned(&self, what: &str) -> Result<(), String> {
         if self.poisoned {
@@ -2377,11 +2351,9 @@ impl Kv256kSession {
         Ok(())
     }
 
-    /// `Err` while the session holds pages attached through the radix prefix table (`page_hashes` has an entry: a page it took
-    /// from `RadixPageTable::acquire_existing`, or one it registered with `insert_new` and others may now share). Those pages'
-    /// KV and summary pages belong to every session that holds them, and the table hashes their content, so an operation that
-    /// rewrites the session's whole state from the engine (`load_session_from_engine*`) must start from a fresh or reset
-    /// session (`reset_session` releases them). Pages shared by other means, with no hash recorded, cannot be told apart.
+    /// `Err` while the session holds pages attached through the radix prefix table (`page_hashes` has an entry). Those pages
+    /// belong to every session that holds them, so an operation that rewrites the session's whole state
+    /// (`load_session_from_engine*`) must start from a fresh or reset session.
     fn refuse_if_radix_attached(&self, what: &str) -> Result<(), String> {
         let n = self.page_hashes.iter().filter(|h| h.is_some()).count();
         if n > 0 {
@@ -2674,21 +2646,18 @@ impl<'a> Kv256kPool<'a> {
 
     /// Compute static per-head key DC mean `[N_FULL][NKV][HD]` directly on GPU from `self.eng.kv_full[0..n_toks)`.
     pub fn calibrate_dc_mean_from_engine(&mut self, n_toks: usize) {
-        let _ = self.calibrate_dc_mean_impl(n_toks, false);   // aborts on a GPU failure, so only ever `Ok`
+        let _ = self.calibrate_dc_mean_impl(n_toks, false);
     }
 
-    /// `calibrate_dc_mean_from_engine` that returns a GPU failure instead of aborting.
-    ///
-    /// State after `Err`: the pool is exactly as it was before the call. `use_dc_mean` and the DC-mean buffer are restored from
-    /// a snapshot taken before the dispatch (the failed kernel may have part-written the buffer), so sessions that were loaded
-    /// or appended with the previous mean keep decoding with it. Re-run the calibration to retry.
+    /// Returns a GPU failure instead of aborting. On `Err` the DC-mean buffer and `use_dc_mean` are restored, so loaded sessions
+    /// keep the previous mean.
     pub fn calibrate_dc_mean_from_engine_checked(&mut self, n_toks: usize) -> Result<(), String> {
         self.calibrate_dc_mean_impl(n_toks, true)
     }
 
     fn calibrate_dc_mean_impl(&mut self, n_toks: usize, checked: bool) -> Result<(), String> {
         if n_toks == 0 { return Ok(()); }
-        let saved = if checked { Some((self.use_dc_mean, snapshot_buf(&self.k_dc_mean))) } else { None };
+        let saved = (self.use_dc_mean, snapshot_buf(&self.k_dc_mean));
         let cb = self.eng.gpu.cmd();
         let e = Enc::new(&cb);
         e.pso(&self.eng.gpu.pso("k_compute_k_dc_mean"));
@@ -2705,10 +2674,8 @@ impl<'a> Kv256kPool<'a> {
         e.end();
         cb.commit();
         if let Err(m) = wait_mode(&cb, checked) {
-            if let Some((was_on, bytes)) = saved {
-                restore_buf(&self.k_dc_mean, &bytes);
-                self.use_dc_mean = was_on;
-            }
+            restore_buf(&self.k_dc_mean, &saved.1);
+            self.use_dc_mean = saved.0;
             return Err(m);
         }
         self.use_dc_mean = true;
@@ -2747,13 +2714,10 @@ impl<'a> Kv256kPool<'a> {
     pub fn free_sum_page(&mut self, spid: u32) { self.free_sum.push(spid); }
 
     pub fn zero_cs_slots(&self, cs_slots: &[u32]) {
-        let _ = self.zero_cs_slots_impl(cs_slots, false);   // aborts on a GPU failure, so only ever `Ok`
+        let _ = self.zero_cs_slots_impl(cs_slots, false);
     }
 
-    /// `zero_cs_slots` that returns a GPU failure instead of aborting.
-    ///
-    /// State after `Err`: the pool is untouched and reusable; the listed slots hold undefined contents (possibly part-zeroed)
-    /// and stay owned by the caller, who must zero them again before use or free them.
+    /// Returns a GPU failure instead of aborting. On `Err` the slots hold undefined contents and stay owned by the caller.
     pub fn zero_cs_slots_checked(&self, cs_slots: &[u32]) -> Result<(), String> {
         self.zero_cs_slots_impl(cs_slots, true)
     }
@@ -2814,25 +2778,22 @@ impl<'a> Kv256kPool<'a> {
     /// Summarize a newly completed compressed full page across all 8 full slots on the GPU
     /// (using `k_page_summarize_wht2` when `use_wht2_sketch == true`, else legacy `k_page_summarize_kv`).
     pub fn summarize_completed_page(&mut self, hot_pid: u32, spid: u32, count: u32) {
-        let _ = self.summarize_completed_page_impl(hot_pid, spid, count, false);   // aborts on a GPU failure, so only ever `Ok`
+        let _ = self.summarize_completed_page_impl(hot_pid, spid, count, false);
     }
 
-    /// `summarize_completed_page` that returns a GPU failure instead of aborting.
-    ///
-    /// State after `Err`: the pool is untouched and reusable. Summary page `spid` holds undefined contents and stays owned by
-    /// the caller, who must free it (`free_sum_page`) and not record it against a session; `hot_pid`'s page is only read.
+    /// Returns a GPU failure instead of aborting. On `Err` summary page `spid` holds undefined contents; the caller frees it.
     #[cfg(test)]
     pub fn summarize_completed_page_checked(&mut self, hot_pid: u32, spid: u32, count: u32) -> Result<(), String> {
         self.summarize_completed_page_impl(hot_pid, spid, count, true)
     }
 
-    /// Allocate a summary page, summarize logical page `lp` of `sess` (hot at `hot_pid`) into it and record it. On a GPU
-    /// failure the summary page is freed, nothing is recorded, and `sess` is poisoned.
+    /// Allocate a summary page, summarize logical page `lp` of `sess` (hot at `hot_pid`) into it and record it. A failed
+    /// summarize frees the page, records nothing and poisons `sess`; a failed allocation changes nothing.
     fn summarize_into_session(&mut self, sess: &mut Kv256kSession, lp: usize, hot_pid: u32, checked: bool) -> Result<(), String> {
         let spid = self.alloc_sum_page()?;
         match self.summarize_completed_page_impl(hot_pid, spid, self.cfg.page_toks as u32, checked) {
             Ok(()) => { sess.sum_pages[lp] = spid; Ok(()) }
-            Err(m) => { self.free_sum_page(spid); sess.poisoned = true; Err(m) }
+            Err(m) => { self.free_sum_page(spid); sess.poison_on_err(Err(m)) }
         }
     }
 
@@ -2873,35 +2834,15 @@ impl<'a> Kv256kPool<'a> {
     /// Load a live session's complete post-prefill state (`0..n_toks`) directly from `self.eng`'s
     /// exact `kv_full`, `kv_swa`, and `cs` buffers on GPU (used for exact E2E 48-layer logit KL verification!).
     ///
-    /// `sess` must be fresh or reset: a session that holds pages attached through the radix prefix table is refused with `Err`
-    /// before anything runs (those pages are shared, and the load rewrites them).
+    /// `sess` must be fresh or reset: a radix-attached session is refused with `Err` before anything runs.
     ///
-    /// Aborts the process on a GPU failure (`load_session_from_engine_checked` returns it). A non-GPU `Err` leaves whatever the
-    /// call had attached to `sess` in place and does not poison the session; the summary pages are all-or-nothing and a repeated
-    /// load reuses the ones already recorded (see the checked form).
+    /// Aborts on a GPU failure; `load_session_from_engine_checked` returns it. Both forms poison on any later `Err`.
     pub fn load_session_from_engine(&mut self, sess: &mut Kv256kSession, n_toks: usize, next_tok: u32) -> Result<(), String> {
         self.load_session_impl(sess, n_toks, next_tok, false)
     }
 
-    /// `load_session_from_engine` that returns a GPU failure instead of aborting.
-    ///
-    /// State after `Err`, by failure point (`sess.pos` and `sess.next_tok` are unchanged in every case: the load is not
-    /// recorded; hot pages this call pinned are unpinned before it returns):
-    /// - The session is already poisoned or holds pages attached through the radix prefix table (both refused before anything
-    ///   runs: a load rewrites the session's whole state, and a radix page is shared by every session that holds it, so load
-    ///   into a fresh or `reset_session` session), or the FP16 CS slot pool is exhausted (`alloc_cs`, only when `sess` has no
-    ///   CS slot yet). Nothing was written: `sess` and the pool are untouched and the poison is not changed.
-    /// - The CS broadcast fails, or any later `Err`: a SWA page allocation fails, a SWA load or copy fails, a hot-page
-    ///   allocation fails (all pinned, or a cold-store spill fails), the compress fails, the summary pages cannot all be
-    ///   allocated, or the summarize fails. `sess` is poisoned, because the CS slot (and with it any state the session
-    ///   already had) was overwritten. The pool is reusable once the caller runs `reset_session(sess)`, which frees what the
-    ///   partial load attached (CS slot, SWA pages, logical and summary pages) and clears the poison.
-    /// - Summary pages are all-or-nothing: when the pool cannot supply all of them, `sess.sum_pages` is as it was and none is
-    ///   held. After a failed summarize kernel the pages are recorded in `sess.sum_pages` but hold undefined contents; the
-    ///   poison covers that (`reset_session` frees them).
-    ///
-    /// A load that finds summary pages already recorded for the session (a repeated load) reuses them instead of taking new
-    /// ones, in both forms, so a retry never strands the earlier pages.
+    /// Returns a GPU failure instead of aborting (failure contract: see above `wait_for`). `sess.pos` and `sess.next_tok`
+    /// stay unchanged on `Err`.
     pub fn load_session_from_engine_checked(&mut self, sess: &mut Kv256kSession, n_toks: usize, next_tok: u32) -> Result<(), String> {
         self.load_session_impl(sess, n_toks, next_tok, true)
     }
@@ -2912,7 +2853,6 @@ impl<'a> Kv256kPool<'a> {
         sess.refuse_if_radix_attached("load_session_from_engine")?;
         let mut hot_pids: Vec<u32> = Vec::new();
         let r = self.load_session_steps(sess, n_toks, checked, &mut hot_pids);
-        // pins taken for the compress and summarize passes are released on success and on every error path
         for pid in hot_pids { self.lru.unpin(pid); }
         r?;
         sess.pos = n_toks;
@@ -2948,12 +2888,9 @@ impl<'a> Kv256kPool<'a> {
             wait_for(sess, &cb, checked)?;
         }
 
-        // The CS broadcast completed: `sess` now holds the engine's recurrent state, so whatever fails from here on (a SWA,
-        // hot-page or summary page allocation as much as a kernel) leaves it half-loaded. Checked mode poisons it; unchecked
-        // mode is left alone, so the aborting entry point behaves as before.
+        // `sess` now holds the engine's recurrent state, so any failure from here on leaves it half-loaded
         let r = self.load_session_after_cs(sess, n_toks, checked, hot_pids);
-        poison_if_checked(sess, checked, &r);
-        r
+        sess.poison_on_err(r)
     }
 
     /// Steps 2 to 4 of `load_session_steps`: everything after the CS broadcast completed.
@@ -3171,10 +3108,8 @@ impl<'a> Kv256kPool<'a> {
     ///   blocks into `swa_outer_comp` first so zero tokens are lost across arbitrary boundaries!
     /// - If `load_cs` is true, `eng.cs` is broadcast into `sess.cs_slot` at ring offset `end_pos % 3`.
     ///
-    /// Aborts the process on a GPU failure (`append_fp16_kv_from_engine_checked` returns it). A non-GPU `Err` leaves whatever
-    /// the call had attached to `sess` in place, does not poison the session, and leaves the hot pages it pinned pinned. The
-    /// summary pages are all-or-nothing: when the pool cannot supply all of them, none is recorded in `sess.sum_pages` and
-    /// none is taken from the pool, so a retry (which finds `sess.pos` unchanged) summarizes every page that was due.
+    /// Aborts on a GPU failure; `append_fp16_kv_from_engine_checked` returns it. Both forms poison on any `Err` after the CS
+    /// slot is attached.
     pub fn append_fp16_kv_from_engine(
         &mut self,
         sess: &mut Kv256kSession,
@@ -3187,29 +3122,8 @@ impl<'a> Kv256kPool<'a> {
         self.append_fp16_impl(sess, src_pos0, n_toks, swa_src_first_pos, swa_nkeys, load_cs, false)
     }
 
-    /// `append_fp16_kv_from_engine` that returns a GPU failure instead of aborting, and poisons the session on any failure
-    /// once the call may have written to it.
-    ///
-    /// State after `Err`, by failure point (`sess.pos` is unchanged in every case: the append is not recorded):
-    /// - The session is already poisoned, `n_toks` would reach `max_ctx`, or the FP16 CS slot pool is exhausted (`alloc_cs`,
-    ///   only when `sess` has no CS slot yet). Nothing was written: `sess` and the pool are untouched, and the call does not
-    ///   change the poison (an already-poisoned session stays poisoned, any other stays unpoisoned). (`n_toks == 0` is `Ok`
-    ///   and touches nothing.)
-    /// - Any later `Err`: the CS broadcast or the CS zeroing fails; a SWA page allocation fails; a SWA graduate, load or
-    ///   copy fails; a hot-page allocation fails (all hot pages pinned, or a cold-store spill fails); the compress fails; a
-    ///   summary page allocation fails; the summarize fails. `sess` is poisoned, because the call may already have attached a
-    ///   CS slot, SWA pages, logical, summary and hot pages and written the CS slot, the SWA rings and the page holding
-    ///   `start_pos`, so the session's existing tokens cannot be trusted either. The pins this call took are released before
-    ///   it returns. Everything it attached stays attached to `sess` (the summary pages of the call are claimed all or nothing, so
-    ///   a pool that runs dry records none of them; they are recorded in `sum_pages` before their kernel runs, so a failed
-    ///   summarize leaves them pointing at undefined contents) and is freed by
-    ///   `reset_session(sess)`, which also clears the poison; do not free those resources yourself. A poisoned session is
-    ///   refused with `Err` by every step, prefill, load and append until then. The poison is set even for a failure that
-    ///   wrote nothing (the first page allocation after the CS step, say): the cost is one `reset_session`.
-    /// - A hot-page allocation that fails because the cold-store spill of the evicted page failed leaves the hot cache and the
-    ///   cold store as they were (`alloc_for_logical` rolls the eviction back, see its doc), whichever session the evicted
-    ///   page belongs to. Nothing of another live session is touched, and `reset_session(sess)` returns the pool to its
-    ///   baseline like any other failure. The cold store's slot counter may have moved on; the slot is on its free list.
+    /// Returns a GPU failure instead of aborting (failure contract: see above `wait_for`). `sess.pos` stays unchanged on
+    /// `Err`. Poisoning is conservative: any `Err` after the CS slot is attached poisons, even one that wrote nothing yet.
     pub fn append_fp16_kv_from_engine_checked(
         &mut self,
         sess: &mut Kv256kSession,
@@ -3244,8 +3158,7 @@ impl<'a> Kv256kPool<'a> {
                 self.cfg.max_ctx
             ));
         }
-        // The CS slot is the one allocation that runs before anything is written. Its failure leaves everything untouched,
-        // so it is the only `Err` of a checked call that does not poison.
+        // the one allocation before anything is written: its failure poisons nothing
         let fresh_cs = sess.cs_slot.is_none();
         if fresh_cs {
             let c = self.alloc_cs()?;
@@ -3259,8 +3172,8 @@ impl<'a> Kv256kPool<'a> {
                 Ok(())
             }
             Err(m) => {
-                settle_failed_append(&mut self.lru, sess, hot_pids, checked);
-                Err(m)
+                for pid in hot_pids { self.lru.unpin(pid); }
+                sess.poison_on_err(Err(m))
             }
         }
     }
@@ -3662,7 +3575,7 @@ impl<'a> Kv256kPool<'a> {
 
             let cb = self.eng.gpu.cmd();
             let e = Enc::new(&cb);
-            e.buf(&self.eng.w, 0, 0);
+            self.eng.wbase(&e);
             e.buf(&self.eng.pb, 0, 1);
             e.buf(&self.act, 0, 2);
             e.buf(&self.kv_comp, 0, 3);
@@ -3675,7 +3588,7 @@ impl<'a> Kv256kPool<'a> {
 
             let da = &self.da;
             let ea = EmbedArgs {
-                emb_lo: self.eng.tok_embd.off as u32, emb_hi: (self.eng.tok_embd.off >> 32) as u32, row_bytes: self.eng.tok_embd.row_bytes,
+                emb_lo: self.eng.tok_embd.lo(), emb_hi: self.eng.tok_embd.hi(), row_bytes: self.eng.tok_embd.row_bytes,
                 norm_off: self.eng.tok_norm, out0: da.vec(0), out1: da.vec(0), tok_index: 0, eps: self.eng.eps,
             };
             self.eng.wsel(&e, self.eng.tok_embd.ch);
@@ -3907,15 +3820,8 @@ impl<'a> Kv256kPool<'a> {
         self.prefill_append_impl(sess, toks, chunk_size, false)
     }
 
-    /// `prefill_append_chunked` that returns a GPU failure instead of aborting.
-    ///
-    /// State after a GPU `Err`: `sess` is poisoned (the failed chunk updated the CS state and SWA rings in place, so the
-    /// session cannot continue or retry) and `sess.pos` is the end of the last chunk that completed, so `sess.pos - start`
-    /// tokens were absorbed before the failure. The pool is reusable once the caller runs `reset_session(sess)`; pinned pages
-    /// and the summary page being written are released before this returns. A session that was already poisoned is refused with
-    /// `Err` before anything runs. Any `Err` after a chunk's own command buffer completed (that chunk's page summaries: the GPU
-    /// wait or the summary page allocation) poisons the session too, and leaves `pos` at the end of the previous chunk. A
-    /// non-GPU `Err` before any chunk ran (pool exhausted while setting up, context too long) leaves `sess` unpoisoned.
+    /// Returns a GPU failure instead of aborting (failure contract: see above `wait_for`). On `Err`, `sess.pos` is the end of
+    /// the last chunk that completed.
     pub fn prefill_append_chunked_checked(
         &mut self,
         sess: &mut Kv256kSession,
@@ -4081,7 +3987,7 @@ impl<'a> Kv256kPool<'a> {
 
             let cb = self.eng.gpu.cmd();
             let e = Enc::new(&cb);
-            e.buf(&self.eng.w, 0, 0);
+            self.eng.wbase(&e);
             e.buf(&self.eng.pb, 0, 1);
             e.buf(&self.act, 0, 2);
             e.buf(&self.cs_pool_hcs, 0, 4);
@@ -4098,8 +4004,8 @@ impl<'a> Kv256kPool<'a> {
 
             let da = &self.da;
             let ea = EmbedArgs {
-                emb_lo: self.eng.tok_embd.off as u32,
-                emb_hi: (self.eng.tok_embd.off >> 32) as u32,
+                emb_lo: self.eng.tok_embd.lo(),
+                emb_hi: self.eng.tok_embd.hi(),
                 row_bytes: self.eng.tok_embd.row_bytes,
                 norm_off: self.eng.tok_norm,
                 out0: da.vec(0),
@@ -4379,9 +4285,9 @@ impl<'a> Kv256kPool<'a> {
             for lp in first_page..completed_end {
                 if sess.sum_pages[lp] == u32::MAX {
                     let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
-                    if let Err(m) = self.summarize_into_session(sess, lp, hot_pid, checked) {
-                        // the chunk's buffer completed, so its CS and SWA updates are in: any failure here poisons
-                        if checked { sess.poisoned = true; }
+                    // the chunk's buffer completed, so its CS and SWA updates are in: any failure here poisons
+                    let r = self.summarize_into_session(sess, lp, hot_pid, checked);
+                    if let Err(m) = sess.poison_on_err(r) {
                         for pid in pinned_now { self.lru.unpin(pid); }
                         return Err(m);
                     }
@@ -4393,6 +4299,37 @@ impl<'a> Kv256kPool<'a> {
             off += t;
         }
         Ok(t0.elapsed())
+    }
+
+    /// Pin the pages one decode step reads and writes for every session, and collect the SWA graduation jobs it needs. Pages
+    /// pinned before an `Err` are left in `pinned_pids` for the caller to release.
+    fn pin_decode_pages(
+        &mut self, sessions: &mut [Kv256kSession], pinned_pids: &mut Vec<u32>, write_pids: &mut Vec<u32>,
+        grad_jobs: &mut Vec<(u32, u32)>,
+    ) -> Result<(), String> {
+        let pt = self.cfg.page_toks;
+        for s in sessions.iter_mut() {
+            let wp = self.ensure_session_decode_pages(s)?;
+            pinned_pids.push(wp);
+            write_pids.push(wp);
+            // past inner capacity, a 32-token block boundary graduates the oldest inner block into the outer pages before its
+            // inner slot is overwritten
+            if self.cfg.use_tiered_swa && s.pos >= SWA_INNER_BLKS * KV_BLK && (s.pos % KV_BLK) == 0 {
+                let grad_blk = s.pos / KV_BLK - SWA_INNER_BLKS;
+                let src_pid = s.swa_pages[grad_blk % SWA_INNER_BLKS];
+                let dst_pid = s.swa_outer_pages[grad_blk % SWA_OUTER_BLKS];
+                grad_jobs.push((src_pid, dst_pid));
+            }
+            let nfar = if s.pos + 1 > EXT { (s.pos + 1 - EXT) / pt } else { 0 };
+            let cur_p = s.pos / pt;
+            for lp in nfar..=cur_p {
+                if lp < s.logical_pages.len() {
+                    let pid = self.lru.alloc_for_logical(s.logical_pages[lp], true, false, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+                    pinned_pids.push(pid);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Internal shared 48-layer decode encoder used by BOTH `upload_and_encode_decode_step` (batched argmax)
@@ -4409,33 +4346,7 @@ impl<'a> Kv256kPool<'a> {
         let mut write_pids: Vec<u32> = Vec::with_capacity(b_len);
         let mut grad_jobs: Vec<(u32, u32)> = Vec::new();
 
-        // a failure while pinning (pool exhausted) must not leave the pages pinned so far pinned for good
-        let pinned_ok: Result<(), String> = (|| {
-        for s in sessions.iter_mut() {
-            let wp = self.ensure_session_decode_pages(s)?;
-            pinned_pids.push(wp);
-            write_pids.push(wp);
-            // If Tiered SWA crosses a 32-token block boundary past inner capacity (pos >= 288 && pos % 32 == 0),
-            // graduate the oldest inner block `(cur_blk - 9)` into outer WHT-K2V2 BEFORE overwriting its inner slot!
-            if self.cfg.use_tiered_swa && s.pos >= SWA_INNER_BLKS * KV_BLK && (s.pos % KV_BLK) == 0 {
-                let cur_blk = s.pos / KV_BLK;
-                let grad_blk = cur_blk - SWA_INNER_BLKS;
-                let src_pid = s.swa_pages[grad_blk % SWA_INNER_BLKS];
-                let dst_pid = s.swa_outer_pages[grad_blk % SWA_OUTER_BLKS];
-                grad_jobs.push((src_pid, dst_pid));
-            }
-            let nfar = if s.pos + 1 > EXT { (s.pos + 1 - EXT) / pt } else { 0 };
-            let cur_p = s.pos / pt;
-            for lp in nfar..=cur_p {
-                if lp < s.logical_pages.len() {
-                    let pid = self.lru.alloc_for_logical(s.logical_pages[lp], true, false, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
-                    pinned_pids.push(pid);
-                }
-            }
-        }
-        Ok(())
-        })();
-        if let Err(m) = pinned_ok {
+        if let Err(m) = self.pin_decode_pages(sessions, &mut pinned_pids, &mut write_pids, &mut grad_jobs) {
             for &p in &pinned_pids { self.lru.unpin(p); }
             return Err(m);
         }
@@ -4497,7 +4408,7 @@ impl<'a> Kv256kPool<'a> {
 
         let cb = self.eng.gpu.cmd();
         let e = Enc::new(&cb);
-        e.buf(&self.eng.w, 0, 0);
+        self.eng.wbase(&e);
         e.buf(&self.eng.pb, 0, 1);
         e.buf(&self.act, 0, 2);
         e.buf(&self.cs_pool_hcs, 0, 4);
@@ -4527,7 +4438,7 @@ impl<'a> Kv256kPool<'a> {
         e.buf(&self.toks[tok_in_idx], 0, 6);
         let da = &self.da;
         let ea = EmbedArgs {
-            emb_lo: self.eng.tok_embd.off as u32, emb_hi: (self.eng.tok_embd.off >> 32) as u32, row_bytes: self.eng.tok_embd.row_bytes,
+            emb_lo: self.eng.tok_embd.lo(), emb_hi: self.eng.tok_embd.hi(), row_bytes: self.eng.tok_embd.row_bytes,
             norm_off: self.eng.tok_norm, out0: da.vec(0), out1: da.vec(0), tok_index: 0, eps: self.eng.eps,
         };
         self.eng.wsel(&e, self.eng.tok_embd.ch);
@@ -4705,7 +4616,7 @@ impl<'a> Kv256kPool<'a> {
             let mut live: Vec<usize> = blks.clone(); live.push(cur_v); live.extend_from_slice(pinned);
             let mid = va.alloc(&live);
             let wo = WoPostArgs {
-                w_lo: l.wo.off as u32, w_hi: (l.wo.off >> 32) as u32, row_bytes: l.wo.row_bytes, wtype: l.wo.ty,
+                w_lo: l.wo.lo(), w_hi: l.wo.hi(), row_bytes: l.wo.row_bytes, wtype: l.wo.ty,
                 nrows: l.wo.rows, k: l.wo.k, xh_off: da.agh, out_off: da.vec(mid),
                 res_off: da.vec(cur_v), has_res: (!block_start) as u32,
                 layer_slot: slot as u32, max_batch: self.cfg.max_active_batch as u32, convw_t_off: l.attn_post_conv_t,
@@ -4765,7 +4676,7 @@ impl<'a> Kv256kPool<'a> {
             let w = &self.eng.output;
             let nvch = self.eng.n_vocab.div_ceil(LM_VCHUNK);
             let la = LmHeadArgs {
-                w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty,
+                w_lo: w.lo(), w_hi: w.hi(), row_bytes: w.row_bytes, wtype: w.ty,
                 n_vocab: self.eng.n_vocab as u32, k: w.k, xh_off: da.fh, part_off: da.am_part,
                 b: b_len as u32, nvch: nvch as u32, vstart: 0, vcount: 0,
             };
@@ -4975,7 +4886,7 @@ impl<'a> Kv256kPool<'a> {
             let mut live: Vec<usize> = blks.clone(); live.push(cur_v); live.extend_from_slice(pinned);
             let mid = va.alloc(&live);
             let wo = WoPostArgs {
-                w_lo: l.wo.off as u32, w_hi: (l.wo.off >> 32) as u32, row_bytes: l.wo.row_bytes, wtype: l.wo.ty,
+                w_lo: l.wo.lo(), w_hi: l.wo.hi(), row_bytes: l.wo.row_bytes, wtype: l.wo.ty,
                 nrows: l.wo.rows, k: l.wo.k, xh_off: da.agh, out_off: da.vec(mid),
                 res_off: da.vec(cur_v), has_res: (!block_start) as u32,
                 layer_slot: slot as u32, max_batch: self.cfg.max_active_batch as u32, convw_t_off: l.attn_post_conv_t,
@@ -5026,7 +4937,7 @@ impl<'a> Kv256kPool<'a> {
             let ma = MoeArgs {
                 logits_off: da.rlog, bias_off: l.exp_bias, sel_off: da.sel, x_off,
                 norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eng.eps,
-                gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
+                gu_lo: l.gu.lo(), gu_hi: l.gu.hi(), gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
                 act_off: da.b1_act, wscale: self.eng.wscale, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
                 ..Default::default()
             };
@@ -5034,7 +4945,7 @@ impl<'a> Kv256kPool<'a> {
 
             let dn = MoeDownHcsArgs {
                 sel_off: da.sel, act_off: da.b1_act,
-                dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32,
+                dn_lo: l.dn.lo(), dn_hi: l.dn.hi(),
                 dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
                 dn_type: l.dn.ty, out_off: da.vec(out),
                 res_off: da.vec(mid), convw_t_off: l.ffn_post_conv_t,
@@ -5089,18 +5000,7 @@ impl<'a> Kv256kPool<'a> {
     /// Upload metadata for a batch of active 256K sessions and encode ONE complete 48-layer sparse-WHT decode step
     /// (6-class MoE + FP16 CS + Tiered SWA + DC-mean + WHT-2bit-sketch/Quest + WHT-K3V2/KV4/KV2 sparse attention + fused argmax).
     ///
-    /// This only encodes: it commits nothing and waits for nothing, so it has no GPU failure of its own and no checked form
-    /// (bead s0sn item c). The caller commits the returned buffer, waits it and releases the returned pins with `unpin_pids`.
-    /// Every caller in this repository and in inkling-ikv waits with the aborting `wait_ok`, so a GPU failure ends the process
-    /// before any session can be reused and nothing needs poisoning. A caller that waits with a `Result`-returning wait and
-    /// carries on must set `poisoned` on every session of the batch when the wait fails (the step updates their CS state and
-    /// SWA rings in place, so a retry would apply it twice); `step_one_checked` and `step_single_logits_checked` do that for
-    /// the one-session case and are the ones to use.
-    ///
-    /// State after `Err` (a poisoned session in the batch, which is refused before anything runs, or a hot-page allocation that
-    /// fails while pinning): the pages pinned so far are unpinned, nothing was written to the GPU and no session is poisoned.
-    /// Session pages (SWA, logical, summary slots) may already be attached, as in `step_one`; the hot cache is as it was
-    /// before the failing allocation (see `HotRamLruCache::alloc_for_logical`).
+    /// This only encodes; a caller that waits the returned buffer with a `Result` must poison the batch's sessions on failure.
     pub fn upload_and_encode_decode_step(
         &mut self, sessions: &mut [Kv256kSession], meta_idx: usize, tok_in_idx: usize, tok_out_idx: usize, skip: u32,
     ) -> Result<(CmdBuf, Vec<u32>), String> {
@@ -5114,20 +5014,8 @@ impl<'a> Kv256kPool<'a> {
         self.step_single_logits_impl(sess, false)
     }
 
-    /// `step_single_logits` that returns a GPU failure instead of aborting.
-    ///
-    /// State after `Err`: depends on where it came from.
-    /// - Encoding failed before the step ran (pool exhausted while pinning pages): `sess` is not poisoned and `pos` is not
-    ///   advanced, and the pages pinned so far are unpinned; but session pages (SWA, logical, summary slots) may already be
-    ///   attached to `sess` (`reset_session` frees them).
-    /// - The step's own command buffer failed: `sess` is poisoned, `pos` is not advanced, the pages the step pinned are unpinned.
-    /// - A logits-slice buffer failed (non-`use_b1_mv` path): `sess` is poisoned and `pos` is NOT advanced, but the step's K/V
-    ///   and CS update are already in, so the position cannot be retried; no logits are returned.
-    /// - Anything failing after the step completed, i.e. the page summary (its GPU wait or the summary page allocation):
-    ///   `sess` is poisoned and `pos` WAS advanced (the token is in); the summary page is freed and left unrecorded.
-    ///
-    /// A poisoned session must be discarded or `reset_session`; the pool is then reusable. A session that was already poisoned
-    /// is refused with `Err` before anything runs.
+    /// Returns a GPU failure instead of aborting (failure contract: see above `wait_for`). `pos` is not advanced on `Err`,
+    /// except after a failed page summary, where the token is in and `pos` has advanced.
     pub fn step_single_logits_checked(&mut self, sess: &mut Kv256kSession) -> Result<Vec<f32>, String> {
         self.step_single_logits_impl(sess, true)
     }
@@ -5158,11 +5046,11 @@ impl<'a> Kv256kPool<'a> {
                 let vc = (nv - v0).min(LM_VSLICE_256K);
                 let cb2 = self.eng.gpu.cmd();
                 let e2 = Enc::new(&cb2);
-                e2.buf(&self.eng.w, 0, 0);
+                self.eng.wbase(&e2);
                 self.eng.wsel(&e2, self.eng.output.ch);
                 e2.buf(&self.act, 0, 2);
                 let la = LmHeadArgs {
-                    w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty,
+                    w_lo: w.lo(), w_hi: w.hi(), row_bytes: w.row_bytes, wtype: w.ty,
                     n_vocab: nv as u32, k: w.k, xh_off: self.da.fh, part_off: slice_off,
                     b: 1, nvch: 0, vstart: v0 as u32, vcount: vc as u32,
                 };
@@ -5187,8 +5075,7 @@ impl<'a> Kv256kPool<'a> {
             if lp < sess.sum_pages.len() && sess.sum_pages[lp] == u32::MAX {
                 if let Some(hot_pid) = self.lru.peek_hot(sess.logical_pages[lp]) {
                     let r = self.summarize_into_session(sess, lp, hot_pid, checked);
-                    poison_if_checked(sess, checked, &r);
-                    r?;
+                    sess.poison_on_err(r)?;
                 }
             }
         }
@@ -5201,19 +5088,8 @@ impl<'a> Kv256kPool<'a> {
         self.step_one_impl(sess, tok_in, compute_argmax, false)
     }
 
-    /// `step_one` that returns a GPU failure instead of aborting.
-    ///
-    /// State after `Err`: depends on where it came from.
-    /// - Encoding failed before the step ran (pool exhausted while pinning pages): `sess` is not poisoned and `pos` is not
-    ///   advanced, and the pages pinned so far are unpinned; but `sess.next_tok` is already `tok_in` and session pages (SWA,
-    ///   logical, summary slots) may already be attached (`reset_session` frees them), as in `step_one`.
-    /// - The step's own command buffer failed: `sess` is poisoned (the step updated its CS state and SWA rings in place, so a
-    ///   retry would apply them twice), `pos` is not advanced, the pages the step pinned are unpinned.
-    /// - Anything failing after the step completed, i.e. the page summary (its GPU wait or the summary page allocation):
-    ///   `sess` is poisoned and `pos` WAS advanced (the token is in); the summary page is freed and left unrecorded.
-    ///
-    /// A poisoned session must be discarded or `reset_session`; the pool is then reusable. A session that was already poisoned
-    /// is refused with `Err` before anything runs.
+    /// Returns a GPU failure instead of aborting; `pos` as for `step_single_logits_checked`. `sess.next_tok` is already
+    /// `tok_in` when encoding fails.
     pub fn step_one_checked(&mut self, sess: &mut Kv256kSession, tok_in: u32, compute_argmax: bool) -> Result<u32, String> {
         self.step_one_impl(sess, tok_in, compute_argmax, true)
     }
@@ -5250,8 +5126,7 @@ impl<'a> Kv256kPool<'a> {
             if lp < sess.sum_pages.len() && sess.sum_pages[lp] == u32::MAX {
                 if let Some(hot_pid) = self.lru.peek_hot(sess.logical_pages[lp]) {
                     let r = self.summarize_into_session(sess, lp, hot_pid, checked);
-                    poison_if_checked(sess, checked, &r);
-                    r?;
+                    sess.poison_on_err(r)?;
                 }
             }
         }
@@ -6943,7 +6818,7 @@ mod tests {
     }
 }
 
-/// The Result-returning variants of the pool's GPU waits (bead go6n). The model-backed test needs the Inkling-2-Mini GGUF.
+/// The Result-returning variants of the pool's GPU waits. The model-backed tests need the Inkling-2-Mini GGUF.
 #[cfg(test)]
 mod checked_tests {
     use super::*;
@@ -6976,12 +6851,11 @@ mod checked_tests {
     }
 
     #[test]
-    fn poison_if_checked_poisons_only_checked_errors() {
+    fn poison_on_err_poisons_on_an_err_and_passes_the_result_through() {
         let mut s = Kv256kSession::new(0);
-        poison_if_checked(&mut s, true, &Ok::<(), String>(()));
-        poison_if_checked(&mut s, false, &Err::<(), String>("x".into()));
-        assert!(!s.poisoned, "an Ok, or an unchecked Err, poisoned the session");
-        poison_if_checked(&mut s, true, &Err::<(), String>("x".into()));
+        assert_eq!(s.poison_on_err(Ok(7)), Ok(7));
+        assert!(!s.poisoned, "an Ok poisoned the session");
+        assert_eq!(s.poison_on_err::<()>(Err("x".into())), Err("x".to_string()));
         assert!(s.poisoned);
     }
 
@@ -7021,9 +6895,8 @@ mod checked_tests {
         assert!(without_comments("    sess.refuse_if_poisoned(\"f\")?; // ok").contains("refuse_if_poisoned("));
     }
 
-    /// Every pub entry point that takes a session must refuse a poisoned one, directly or through the `_impl` it delegates
-    /// to. This is a source check (the behavioural one needs a model, see the ignored test): the census finds the entry
-    /// points itself, so a new one added without the guard fails here.
+    /// Every pub entry point that takes a session refuses a poisoned one, directly or through the `_impl` it delegates to
+    /// (a source check: the census finds the entry points itself).
     #[test]
     fn every_session_entry_point_refuses_a_poisoned_session() {
         let full = include_str!("kv256k.rs");
@@ -7062,23 +6935,8 @@ mod checked_tests {
         }
     }
 
-    #[test]
-    fn a_failed_checked_append_releases_its_pins_and_poisons_an_unchecked_one_changes_nothing() {
-        let mut lru = HotRamLruCache::new(8);
-        let mut s = Kv256kSession::new(0);
-        let pids = vec![1u32, 2, 2, 5];       // a page that two lookups hit is pinned, and listed, twice
-        for &p in &pids { lru.pin(p); }
-        settle_failed_append(&mut lru, &mut s, pids.clone(), false);
-        assert_eq!(lru.pin_count.iter().sum::<u32>(), 4, "the aborting entry point's failure state changed (pins)");
-        assert!(!s.poisoned, "the aborting entry point's failure state changed (poison)");
-        settle_failed_append(&mut lru, &mut s, pids, true);
-        assert_eq!(lru.pin_count.iter().sum::<u32>(), 0, "a failed checked append left pages pinned");
-        assert!(s.poisoned, "a failed checked append did not poison the session");
-    }
-
-    /// The append has one body for both forms, so no wait in it may be the aborting one. A source check (the behavioural one
-    /// needs a model, see the ignored test): `wait_mode(&cb, checked)` is the only wait, the count is the number of waits the
-    /// ignored test sweeps, and the two entry points differ only in the flag they pass.
+    /// The append has one body for both forms, so every wait in it takes the flag (a source check). The count is the number of
+    /// waits the ignored pool test sweeps.
     #[test]
     fn the_append_has_one_body_and_every_wait_in_it_takes_the_flag() {
         let full = include_str!("kv256k.rs");
@@ -7093,7 +6951,7 @@ mod checked_tests {
         assert_eq!(steps.matches("wait_mode(&cb, checked)").count(), 6,
                    "a wait was added or removed: update the ignored pool test's append sweeps, then this count");
         assert!(steps.contains("zero_cs_slots_impl(&[cs_slot], checked)"));
-        assert!(flat(&imp).contains("settle_failed_append(&mut self.lru, sess, hot_pids, checked)"));
+        assert!(flat(&imp).contains("sess.poison_on_err(Err(m))"), "a failed append must poison the session in both forms");
         let args = "(sess, src_pos0, n_toks, swa_src_first_pos, swa_nkeys, load_cs, ";
         let un = flat(&without_comments(fn_body(src, "append_fp16_kv_from_engine")));
         let ck = flat(&without_comments(fn_body(src, "append_fp16_kv_from_engine_checked")));
@@ -7101,9 +6959,8 @@ mod checked_tests {
         assert!(ck.contains(&format!("self.append_fp16_impl{args}true)")), "{ck}");
     }
 
-    /// Pool bookkeeping that must come back to its baseline after any failed call (and after `reset_session`): pins, the CS,
-    /// summary and SWA free lists, the LRU's free hot pages and its hot and cold maps, and the cold slots in use (those taken
-    /// and not freed: a failed spill hands its slot back, so the count returns to its baseline while the free list may grow).
+    /// Pool bookkeeping that must return to its baseline after any failed call and `reset_session`: pins, the CS, summary and
+    /// SWA free lists, the LRU's free pages and maps, and the cold slots in use.
     fn books(p: &Kv256kPool<'_>) -> Books {
         (p.lru.pin_count.iter().sum::<u32>(), p.free_cs.len(), p.free_sum.len(), p.swa_inner_free.len(), p.swa_outer_free.len(), p.swa_free.len(),
          p.lru.free_pids.len(), p.lru.logical_to_hot.len(), p.lru.logical_to_cold.len(), (p.cold.next_slot as usize) - p.cold.free_slots.len())
@@ -7349,12 +7206,10 @@ mod checked_tests {
         assert_lru_consistent(&lru, "after the batch with a hit");
     }
 
-    /// The load has one body for both forms; what a failure after the CS broadcast does to the session is a property of the
-    /// source's shape (the behavioural check needs a model, see the ignored `m5_failed_allocations_...` test): everything after the
-    /// broadcast runs inside one call whose `Err` is passed through `poison_if_checked`, and the summary pages are claimed all
-    /// or nothing, never one `alloc_sum_page` at a time.
+    /// Everything after the load's CS broadcast runs inside one call whose `Err` goes through `poison_on_err`, and the summary
+    /// pages are claimed all or nothing (a source check; `m5_failed_allocations_...` is the behavioural one).
     #[test]
-    fn a_load_that_fails_after_the_cs_broadcast_poisons_in_checked_mode_and_claims_its_summary_pages_whole() {
+    fn a_load_that_fails_after_the_cs_broadcast_poisons_and_claims_its_summary_pages_whole() {
         let full = include_str!("kv256k.rs");
         let src = &full[..full.find("#[cfg(test)]\nmod tests").expect("test module marker")];
         let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -7363,8 +7218,8 @@ mod checked_tests {
         let at = |h: &str, n: &str| h.find(n).unwrap_or_else(|| panic!("`{n}` is missing from {h}"));
         assert!(at(&steps, "wait_for(sess, &cb, checked)?;") < at(&steps, "let r = self.load_session_after_cs(sess, n_toks, checked, hot_pids);"),
                 "the CS broadcast wait must come before the call that is poisoned");
-        assert!(at(&steps, "let r = self.load_session_after_cs(") < at(&steps, "poison_if_checked(sess, checked, &r);"));
-        assert!(steps.contains("poison_if_checked(sess, checked, &r); r }"), "{steps}");
+        assert!(at(&steps, "let r = self.load_session_after_cs(") < at(&steps, "sess.poison_on_err(r)"));
+        assert!(steps.contains("sess.poison_on_err(r) }"), "{steps}");
         // nothing between the call and the poisoning may return early (a `?` there would skip it), and no `?` follows the call
         let after_call = &steps[at(&steps, "let r = self.load_session_after_cs(")..];
         assert!(!after_call.contains('?'), "a `?` after load_session_after_cs can return before the poison is set: {after_call}");
@@ -7452,9 +7307,8 @@ mod checked_tests {
         assert!(!s.sum_pages.contains(&u32::MAX));
     }
 
-    /// The append's summary step claims its pages all or nothing through `claim_missing_summary_pages`, in the order the kernel
-    /// list is built, and never takes them one at a time. A source check (the behavioural one needs a model, see the ignored
-    /// pool tests): the unchecked entry point shares this body, so this is what keeps its failure state clean.
+    /// The append's summary step claims its pages all or nothing through `claim_missing_summary_pages`, before the kernel list
+    /// is built (a source check).
     #[test]
     fn the_append_claims_its_summary_pages_whole() {
         let full = include_str!("kv256k.rs");
@@ -7487,8 +7341,7 @@ mod checked_tests {
         assert!(s.refuse_if_radix_attached("load").is_ok(), "reset_session clears the hashes, so the session loads again");
     }
 
-    /// `load_session_impl` refuses a radix-attached session before the CS broadcast, so the refusal writes nothing and
-    /// poisons nothing, in both forms (they share this body).
+    /// `load_session_impl` refuses a radix-attached session before the CS broadcast: the refusal writes and poisons nothing.
     #[test]
     fn the_load_refuses_radix_pages_before_it_runs_anything() {
         let full = include_str!("kv256k.rs");
@@ -7507,12 +7360,9 @@ mod checked_tests {
         assert_eq!(before[body_open + 1..].matches('}').count(), 0, "{before}");
     }
 
-    /// Every caller of `upload_and_encode_decode_step` commits the buffer it returns and then waits it through `wait_ok` or a
-    /// checked wait (`wait_check`, `wait_mode`, `wait_for`), never the raw Metal wait (metal.rs's census keeps that out of every file): the call only encodes, so a
-    /// caller whose wait does not check the buffer carries on with a half-applied step. Scans every source file of this crate;
-    /// inkling-ikv's one call (task_bench.rs `kv256k_step_one`, `wait_ok`) is outside it and was read by hand, because that
-    /// repository's build does not check waits. A wait must appear within 600 bytes
-    /// of a call and before the next call to it.
+    /// Every caller of `upload_and_encode_decode_step` waits the buffer it returns through `wait_ok` or a checked wait, never
+    /// the raw Metal wait: the call only encodes, so an unchecked wait carries on with a half-applied step. Scans this crate's
+    /// sources; a wait must appear within 600 bytes of a call and before the next call to it.
     #[test]
     fn every_caller_of_upload_and_encode_decode_step_waits_through_wait_ok_or_a_checked_wait() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -7613,10 +7463,9 @@ mod checked_tests {
 
     /// One append scenario: `pre` builds the session with clean appends, then `call` runs (a) through both entry points, which
     /// must leave the same session, and (b) through the checked one once per wait it makes, with that wait failing. A failure
-    /// must return the injected error, poison the session, leave `pos` alone, release every pin, refuse every later append,
-    /// and give the pool back its baseline after `reset_session`. The loop stops at the first `nth` that is never reached, so
-    /// it covers however many waits the call really makes; `min_waits` checks the scenario reaches the waits it is meant to.
-    /// One session at a time: the test pool has a single CS slot.
+    /// returns the injected error, poisons the session, leaves `pos` alone, releases every pin, refuses later appends, and
+    /// `reset_session` restores the baseline. The loop stops at the first `nth` never reached; `min_waits` checks the scenario
+    /// reaches the waits it is meant to. One session at a time: the test pool has a single CS slot.
     fn append_failure_sweep(pool: &mut Kv256kPool<'_>, base: Books, what: &str, pre: &[AppendCall], call: AppendCall, min_waits: usize) {
         let pos0: usize = pre.iter().map(|c| c.1).sum();
         let mut a = session_after(pool, 20, pre);
@@ -7659,10 +7508,10 @@ mod checked_tests {
         assert!(waits >= min_waits, "{what}: the call made {waits} waits, expected at least {min_waits}");
     }
 
-    /// `Engine::wait_step_check` against a real engine step and a failed buffer. Needs the GGUF but not the M5 tensor path.
+    /// `Engine::wait_step_check` against a real step, a failed buffer and an injected failure (no M5 path needed).
     #[test]
     #[ignore = "needs the Inkling-2-Mini GGUF (INKLING_GGUF=<path>); run with --ignored"]
-    fn engine_wait_step_check_passes_a_real_step_and_returns_a_failed_buffer() {
+    fn engine_wait_step_check_passes_a_real_step_and_returns_a_failed_or_injected_buffer() {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF to the Inkling-2-Mini Q4_K_M GGUF (see tests/common/mod.rs)");
         let eng = Engine::load(&path, 1024);
@@ -7675,6 +7524,12 @@ mod checked_tests {
         let bad = failed_cb(&g, &scratch);
         let msg = eng.wait_step_check(&bad).expect_err("a failed engine buffer passed");
         assert!(msg.contains("Metal command buffer failed"), "{msg}");
+        // an injected failure reaches the dense step's wait, and only once
+        let cb = eng.step(0, false, false);
+        inject::fail_nth_checked_wait(1);
+        assert_eq!(eng.wait_step_check(&cb).expect_err("an injected failure was swallowed"), inject::MSG);
+        let cb = eng.step(0, false, false);
+        eng.wait_step_check(&cb).expect("the injection fired twice");
     }
 
     /// Every checked variant, with a failure injected at a chosen wait: it must return `Err` (not abort), release what it
@@ -7739,7 +7594,7 @@ mod checked_tests {
         assert_eq!(books(&pool), base);
 
         // ---- a failure after the step completed that is not a GPU failure: the summary page pool is exhausted.
-        // Checked: poisoned (pos advanced, the token is in). Unchecked: as before, an Err on an unpoisoned session.
+        // Both forms: poisoned (pos advanced, the token is in).
         let stash = std::mem::take(&mut pool.free_sum);
         let mut s = fresh_session(&mut pool, 31);
         s.pos = 63;
@@ -7751,7 +7606,7 @@ mod checked_tests {
         let mut s = fresh_session(&mut pool, 32);
         s.pos = 63;
         assert!(pool.step_one(&mut s, 5, false).unwrap_err().contains("exhausted"));
-        assert!(!s.poisoned && s.pos == 64, "the aborting path changed: poisoned={} pos={}", s.poisoned, s.pos);
+        assert!(s.poisoned && s.pos == 64, "poisoned={} pos={}", s.poisoned, s.pos);
         pool.reset_session(&mut s);
         let mut s = fresh_session(&mut pool, 33);
         s.pos = 63;
@@ -7847,14 +7702,12 @@ mod checked_tests {
         pool.reset_session(&mut s);
         assert_eq!(books(&pool), base);
 
-        // ---- append_fp16_kv_from_engine (the sparse mount path). The engine's KV is whatever the steps above left; the
-        // failure contract does not depend on its contents, only on the rings covering the appended range, which is why the
-        // engine grows to the pool's max_ctx first (the mount path does the same before every append).
+        // ---- append_fp16_kv_from_engine: the contract needs only the rings to cover the appended range, so the engine
+        // grows to the pool's max_ctx first
         eng.reserve(1024, false);
         assert_eq!(eng.swa_cap.get(), EXT);
-        // tiered SWA. Waits per scenario: a) broadcast, SWA load, compress, summarize; b) zero_cs in place of the broadcast;
-        // c) compress, summarize (no SWA, CS slot kept, the page holding pos 70 is partial); d) broadcast, graduate (blocks
-        // 0..6), straddling load, straddling graduate, load, compress, summarize: 7 (the second append moves pos 200 to 700).
+        // tiered SWA. Waits: a) broadcast, SWA load, compress, summarize; b) zero_cs instead of the broadcast; c) compress,
+        // summarize; d) broadcast, graduate, straddling load, straddling graduate, load, compress, summarize
         let sweeps: [(&str, &[AppendCall], AppendCall, usize); 4] = [
             ("fresh session, CS loaded", &[], (0, 70, 0, 70, true), 4),
             ("fresh session, CS zeroed", &[], (0, 70, 0, 70, false), 4),
@@ -7911,11 +7764,10 @@ mod checked_tests {
         append_failure_sweep(&mut pool, base, "legacy SWA, existing session", &[(0, 200, 0, 200, true)], (0, 300, 200, 300, true), 4);
     }
 
-    /// Failures that are not a GPU wait, reached through the real entry points (bead s0sn): the hot cache runs out of pages
-    /// (every page pinned), a cold-store spill fails while another session's page is the victim, and a load that fails
-    /// after its GPU work (SWA pages, hot pages or summary pages run out). Each must return `Err`, poison a checked session
-    /// and leave an unchecked one alone, never touch the other session's pages, and give the pool back its baseline after
-    /// `reset_session`. One session at a time: the test pool has a single CS slot.
+    /// Failures that are not a GPU wait, through the real entry points: every hot page pinned, a cold-store spill failing while
+    /// another session's page is the victim, and a load that runs out of SWA, hot or summary pages after its GPU work. Each
+    /// returns `Err`, poisons the session in both forms, leaves the other session's pages alone, and `reset_session` restores
+    /// the baseline.
     #[test]
     #[ignore = "needs the Inkling-2-Mini GGUF (INKLING_GGUF=<path>) and the M5 fp16 tensor path; run with --ignored"]
     fn m5_failed_allocations_leave_the_pool_consistent() {
@@ -7930,9 +7782,7 @@ mod checked_tests {
         let hot_cap = pool.lru.hot_cap;
         assert!(hot_cap >= 8, "hot_cap {hot_cap}");
 
-        // ---- m1: every hot page pinned but two free ones, which the append takes before the third page cannot be had.
-        // The pages this call pinned are released by a checked failure (and held by an unchecked one, as before); the
-        // pages pinned from outside stay pinned either way.
+        // ---- m1: every hot page pinned but two; the append takes them, then cannot get the third. Its pins are released.
         for checked in [true, false] {
             let free_all = std::mem::replace(&mut pool.lru.free_pids, vec![1, 0]);
             for p in 2..hot_cap { pool.lru.pin(p as u32); }
@@ -7942,9 +7792,9 @@ mod checked_tests {
             let e = if checked { append_checked(&mut pool, &mut s, call) } else { append_unchecked(&mut pool, &mut s, call) }.unwrap_err();
             assert!(e.contains("all hot pages are pinned"), "checked={checked}: {e}");
             assert_eq!(s.pos, 0, "checked={checked}");
-            assert_eq!(s.poisoned, checked, "checked={checked}: poison");
+            assert!(s.poisoned, "checked={checked}: poison");
             let mine = pool.lru.pin_count.iter().sum::<u32>() - outside;
-            assert_eq!(mine, if checked { 0 } else { 2 }, "checked={checked}: the pages this call pinned");
+            assert_eq!(mine, 0, "checked={checked}: the pages this call pinned");
             assert_pool_maps_agree(&pool);
             pool.reset_session(&mut s);
             pool.lru.free_pids = free_all;
@@ -7952,9 +7802,7 @@ mod checked_tests {
             assert_eq!(books(&pool), base, "checked={checked}: all pages pinned");
         }
 
-        // ---- m2: the hot cache is full of another session's dirty pages (one page free), and the cold store's spill fails.
-        // The append takes the free page for its first page, then has to evict one of the other session's pages for the
-        // second: that page must stay exactly where it was.
+        // ---- m2: the cache is full of another session's dirty pages bar one, and the cold spill fails: the victim stays put
         for checked in [true, false] {
             let others: Vec<u64> = (0..hot_cap as u64 - 1).map(|i| 90_000 + i).collect();
             for &l in &others {
@@ -7968,8 +7816,8 @@ mod checked_tests {
             let call = (0, 70, 0, 70, true);          // two pages
             let e = if checked { append_checked(&mut pool, &mut s, call) } else { append_unchecked(&mut pool, &mut s, call) }.unwrap_err();
             assert!(e.contains("cold spill write_all_at"), "checked={checked}: {e}");
-            assert_eq!((s.pos, s.poisoned), (0, checked), "checked={checked}");
-            assert_eq!(pool.lru.pin_count.iter().sum::<u32>(), if checked { 0 } else { 1 }, "checked={checked}: pins");
+            assert_eq!((s.pos, s.poisoned), (0, true), "checked={checked}");
+            assert_eq!(pool.lru.pin_count.iter().sum::<u32>(), 0, "checked={checked}: pins");
             assert_eq!(others.iter().map(|&l| pool.lru.peek_hot(l)).collect::<Vec<_>>(), at, "checked={checked}: another session's page moved");
             assert!(others.iter().all(|l| !pool.lru.logical_to_cold.contains_key(l)), "checked={checked}: a cold entry with no data");
             assert_eq!(books(&pool).9, cold_in_use, "checked={checked}: the failed spill kept its cold slot");
@@ -7997,13 +7845,14 @@ mod checked_tests {
         assert_eq!(pool.free_sum.len(), 1, "the free summary page was kept");
         assert_eq!(pool.lru.pin_count.iter().sum::<u32>(), 0);
         pool.reset_session(&mut s);
-        // unchecked: the same Err, no poison; after the pool is refilled the retry succeeds without leaking a summary page
+        // the aborting form gives the same Err and poison; after a refill the retry leaks no summary page
         let mut s = Kv256kSession::new(53);
         let e = pool.load_session_from_engine(&mut s, 200, 0).unwrap_err();
         assert!(e.contains("exhausted"), "{e}");
-        assert!(!s.poisoned && s.pos == 0, "the aborting path changed: poisoned={} pos={}", s.poisoned, s.pos);
+        assert!(s.poisoned && s.pos == 0, "poisoned={} pos={}", s.poisoned, s.pos);
         assert!(s.sum_pages.iter().all(|&p| p == u32::MAX), "{:?}", s.sum_pages);
         assert_eq!(pool.free_sum.len(), 1);
+        pool.reset_session(&mut s);
         pool.free_sum = all_sum;
         let full = pool.free_sum.len();
         pool.load_session_from_engine(&mut s, 200, 0).expect("the retry");
@@ -8014,13 +7863,13 @@ mod checked_tests {
         pool.reset_session(&mut s);
         assert_eq!(books(&pool), base, "summary pages leaked");
 
-        // ---- the SWA pages run out after the CS broadcast completed: checked poisons, unchecked does not
+        // ---- the SWA pages run out after the CS broadcast completed: poisoned in both forms
         let stash = std::mem::take(&mut pool.swa_inner_free);
         for checked in [true, false] {
             let mut s = Kv256kSession::new(54);
             let e = if checked { pool.load_session_from_engine_checked(&mut s, 70, 0) } else { pool.load_session_from_engine(&mut s, 70, 0) }.unwrap_err();
             assert!(e.contains("inner page pool exhausted"), "checked={checked}: {e}");
-            assert_eq!((s.poisoned, s.pos, s.cs_slot.is_some()), (checked, 0, true), "checked={checked}");
+            assert_eq!((s.poisoned, s.pos, s.cs_slot.is_some()), (true, 0, true), "checked={checked}");
             pool.reset_session(&mut s);
         }
         pool.swa_inner_free = stash;
@@ -8033,7 +7882,7 @@ mod checked_tests {
             let mut s = Kv256kSession::new(55);
             let e = if checked { pool.load_session_from_engine_checked(&mut s, 70, 0) } else { pool.load_session_from_engine(&mut s, 70, 0) }.unwrap_err();
             assert!(e.contains("all hot pages are pinned"), "checked={checked}: {e}");
-            assert_eq!((s.poisoned, s.pos), (checked, 0), "checked={checked}");
+            assert_eq!((s.poisoned, s.pos), (true, 0), "checked={checked}");
             assert_eq!(pool.lru.pin_count.iter().sum::<u32>(), hot_cap as u32, "checked={checked}: only the outside pins");
             pool.reset_session(&mut s);
         }

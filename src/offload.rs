@@ -1225,8 +1225,8 @@ fn encode_layer_pre_moe(
     // 4. Fused wo GEMM + vectorized SoA ring post-conv + optional residual -> vec(mid)
     let block_start = ip % BLOCK == 0;
     let wo = WoPostArgs {
-        w_lo: l.wo.off as u32,
-        w_hi: (l.wo.off >> 32) as u32,
+        w_lo: l.wo.lo(),
+        w_hi: l.wo.hi(),
         row_bytes: l.wo.row_bytes,
         wtype: l.wo.ty,
         nrows: l.wo.rows,
@@ -1310,7 +1310,7 @@ fn encode_layer_post_moe(
     let d = be.da;
 
     let (gu_off, dn_off) = match src {
-        ExpertWeightSrc::Resident => { eng.wsel(e, l.ch()); (l.gu.off, l.dn.off) }
+        ExpertWeightSrc::Resident => { eng.wsel(e, l.ch()); (l.gu.off(), l.dn.off()) }
         ExpertWeightSrc::Staged { buf, dn_off } => {
             e.buf(buf, 0, 0);
             (0u64, dn_off)
@@ -1378,7 +1378,7 @@ fn encode_layer_post_moe(
 
     // Restore dense weights buffer(0) immediately after staged MoE kernels!
     if matches!(src, ExpertWeightSrc::Staged { .. }) {
-        e.buf(&eng.w, 0, 0);
+        eng.wbase(&e);
         eng.wsel(e, l.ch());
     }
 
@@ -1434,8 +1434,8 @@ fn encode_lmhead_sample(
             while vstart < eng.n_vocab {
                 let vcount = (eng.n_vocab - vstart).min(LM_VSLICE);
                 let la = LmHeadArgs {
-                    w_lo: w.off as u32,
-                    w_hi: (w.off >> 32) as u32,
+                    w_lo: w.lo(),
+                    w_hi: w.hi(),
                     row_bytes: w.row_bytes,
                     wtype: w.ty,
                     n_vocab: eng.n_vocab as u32,
@@ -1458,7 +1458,7 @@ fn encode_lmhead_sample(
                     vstart: vstart as u32,
                     vcount: vcount as u32,
                     topk_off: d.topk_buf,
-                    top_k: sc.top_k.clamp(1, 64) as u32,
+                    top_k: sc.top_k() as u32,
                     first_slice: first as u32,
                     pad0: 0,
                     pad1: 0,
@@ -1470,7 +1470,7 @@ fn encode_lmhead_sample(
             e.buf(&be.rng_buf, 0, 7);
             let sa = SampleBatchArgs {
                 topk_off: d.topk_buf,
-                top_k: sc.top_k.clamp(1, 64) as u32,
+                top_k: sc.top_k() as u32,
                 out_base,
                 rng_off,
                 temp: sc.temp,
@@ -1483,8 +1483,8 @@ fn encode_lmhead_sample(
         _ => {
             let nvch = eng.n_vocab.div_ceil(LM_VCHUNK);
             let la = LmHeadArgs {
-                w_lo: w.off as u32,
-                w_hi: (w.off >> 32) as u32,
+                w_lo: w.lo(),
+                w_hi: w.hi(),
                 row_bytes: w.row_bytes,
                 wtype: w.ty,
                 n_vocab: eng.n_vocab as u32,
@@ -1746,8 +1746,8 @@ fn run_offloaded_body(
     be.bind_batch(&enc, 0, 0);
     eng.wsel(&enc, eng.tok_embd.ch);
     let ea = EmbedArgs {
-        emb_lo: eng.tok_embd.off as u32,
-        emb_hi: (eng.tok_embd.off >> 32) as u32,
+        emb_lo: eng.tok_embd.lo(),
+        emb_hi: eng.tok_embd.hi(),
         row_bytes: eng.tok_embd.row_bytes,
         norm_off: eng.tok_norm,
         out0: d.vec(0),
@@ -1921,8 +1921,8 @@ pub fn step_offloaded_logits(
         be.bind_batch(&e2, 0, 0);
         eng.wsel(&e2, eng.output.ch);
         let la = LmHeadArgs {
-            w_lo: w.off as u32,
-            w_hi: (w.off >> 32) as u32,
+            w_lo: w.lo(),
+            w_hi: w.hi(),
             row_bytes: w.row_bytes,
             wtype: w.ty,
             n_vocab: eng.n_vocab as u32,
@@ -2117,8 +2117,8 @@ pub fn step_hot_cold_tokens(
     be.bind_batch(&enc, 0, 0);
     eng.wsel(&enc, eng.tok_embd.ch);
     let ea = EmbedArgs {
-        emb_lo: eng.tok_embd.off as u32,
-        emb_hi: (eng.tok_embd.off >> 32) as u32,
+        emb_lo: eng.tok_embd.lo(),
+        emb_hi: eng.tok_embd.hi(),
         row_bytes: eng.tok_embd.row_bytes,
         norm_off: eng.tok_norm,
         out0: d.vec(0),
@@ -2519,8 +2519,8 @@ pub fn run_macro_batch_bench(
                 let b_start = m * b_micro;
                 let b_len = (b_macro - b_start).min(b_micro);
                 let ea = EmbedArgs {
-                    emb_lo: eng.tok_embd.off as u32,
-                    emb_hi: (eng.tok_embd.off >> 32) as u32,
+                    emb_lo: eng.tok_embd.lo(),
+                    emb_hi: eng.tok_embd.hi(),
                     row_bytes: eng.tok_embd.row_bytes,
                     norm_off: eng.tok_norm,
                     out0: d.vec(0),

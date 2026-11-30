@@ -56,16 +56,10 @@ impl Gpu {
         self.ws.override_bytes.unwrap_or(self.dev.recommendedMaxWorkingSetSize() as usize)
     }
 
-    /// Compare what the device has actually allocated to this process (`currentAllocatedSize`, which counts the no-copy
-    /// weight buffers: measured on macOS 26, a 4 GiB file mapping wrapped by `newBufferWithBytesNoCopy` adds 4 GiB) with
-    /// the working-set budget. Over it, warn once: the working set is a hint, not a limit, and many configurations run
-    /// above it, so this is not a prediction of failure; a failing command buffer is still caught by `wait_ok`.
-    /// `INK_STRICT_WORKING_SET=1` makes it fatal instead. Call after allocations settle (not between a grow and the
-    /// release of the buffer it replaces), e.g. after load and after a K/V or prefill-arena grow.
-    /// Strict mode sees only the settled state: during a K/V grow the old and the new buffer are both live for a moment, and
-    /// that transient peak (steady state plus the old buffer) is never compared against the budget, so a run can pass strict
-    /// mode and still overshoot briefly. That overshoot cannot corrupt output (nothing is in flight during a grow; an allocation
-    /// failure is a panic and a failed command buffer is caught by `wait_ok`), but strict mode is not a bound on peak memory.
+    /// Compare what the device has allocated to this process (`currentAllocatedSize`, which counts the no-copy weight buffers)
+    /// with the working-set budget. Over it, warn once; `INK_STRICT_WORKING_SET=1` makes it fatal. The working set is a hint,
+    /// so a warning is not a prediction of failure. Call after allocations settle (after load, after a K/V or prefill-arena
+    /// grow): a grow's transient peak, with the old and the new buffer both live, is never compared against the budget.
     pub fn check_working_set(&self) {
         let used = self.dev.currentAllocatedSize() as usize;
         let Some(msg) = working_set_report(used, self.working_set_bytes(), self.ws.override_bytes.is_some()) else { return };
@@ -99,8 +93,7 @@ impl Gpu {
 
 const GIB: f64 = (1u64 << 30) as f64;
 
-/// Where `INK_WORKING_SET_GIB` / `INK_STRICT_WORKING_SET` are read. `INK_ALLOW_OVERCOMMIT` (l6ql r0) is gone and is ignored:
-/// the check no longer refuses by default, so there is nothing to allow.
+/// The `INK_WORKING_SET_GIB` / `INK_STRICT_WORKING_SET` settings.
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub struct WorkingSetPolicy {
     /// simulated budget in bytes (`INK_WORKING_SET_GIB`), a test hook
@@ -110,8 +103,10 @@ pub struct WorkingSetPolicy {
 }
 
 impl WorkingSetPolicy {
+    /// Read once per process: `main` calls it to reject a bad value before any work, and `Gpu::new` gets the same answer.
     pub fn from_env() -> Result<Self, String> {
-        Self::from_vars(std::env::var("INK_WORKING_SET_GIB").ok().as_deref(), std::env::var("INK_STRICT_WORKING_SET").ok().as_deref())
+        static POLICY: std::sync::OnceLock<Result<WorkingSetPolicy, String>> = std::sync::OnceLock::new();
+        POLICY.get_or_init(|| Self::from_vars(std::env::var("INK_WORKING_SET_GIB").ok().as_deref(), std::env::var("INK_STRICT_WORKING_SET").ok().as_deref())).clone()
     }
     pub fn from_vars(gib: Option<&str>, strict: Option<&str>) -> Result<Self, String> {
         let override_bytes = match gib {
@@ -135,9 +130,8 @@ pub fn working_set_report(used: usize, budget: usize, simulated: bool) -> Option
 /// MTLCommandBufferErrorOutOfMemory
 const ERR_OUT_OF_MEMORY: isize = 8;
 
-/// Why a completed command buffer failed, or `None` if it finished cleanly (status Completed, no error).
-/// Metal reports GPU memory exhaustion (and watchdog timeouts, invalid resources) only through this status and error;
-/// `waitUntilCompleted` itself returns normally, and the output buffers just hold stale or zero data.
+/// Why a completed command buffer failed, or `None` if it finished cleanly (status Completed, no error). Metal reports GPU
+/// memory exhaustion, watchdog timeouts and invalid resources only through this status; `waitUntilCompleted` returns normally.
 pub fn cmdbuf_failure(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<String> {
     let status = cb.status();
     let err = cb.error();
@@ -186,21 +180,21 @@ pub trait CmdBufWait {
     fn wait_ok(&self) { if let Err(msg) = self.wait_check() { fatal(&msg); } }
 }
 
-/// `wait_check` when `checked`, else `wait_ok` (which aborts on failure and so only ever returns `Ok`). The one switch the
-/// aborting and the Result-returning forms of an operation share: the operation is written once and takes `checked`.
+/// `wait_check` when `checked`, else `wait_ok` (which aborts on failure and so only ever returns `Ok`). The one switch an
+/// operation's aborting and Result-returning forms share.
 pub fn wait_mode(cb: &CmdBuf, checked: bool) -> Result<(), String> {
-    if checked {
-        let r = cb.wait_check();
-        #[cfg(test)]
-        if r.is_ok() && inject::fire() { return Err(inject::MSG.to_string()); }
-        r
-    } else { cb.wait_ok(); Ok(()) }
+    if !checked { cb.wait_ok(); return Ok(()); }
+    let r = cb.wait_check();
+    #[cfg(any(test, feature = "test-inject"))]
+    if r.is_ok() && inject::fire() { return Err(inject::MSG.to_string()); }
+    r
 }
 
-/// Test-only fault injection for the model-backed tests, which cannot make a real command buffer fail inside a pool call:
-/// `fail_nth_checked_wait(n)` makes the n-th next `wait_mode(.., true)` that would have succeeded report a failure instead.
-#[cfg(test)]
-pub(crate) mod inject {
+/// Fault injection for tests that cannot make a real command buffer fail: `fail_nth_checked_wait(n)` makes the n-th next
+/// `wait_mode(.., true)` that would have succeeded report a failure instead. Process-global; built only under `cfg(test)`
+/// or the `test-inject` feature.
+#[cfg(any(test, feature = "test-inject"))]
+pub mod inject {
     use std::sync::atomic::{AtomicUsize, Ordering};
     pub const MSG: &str = "Metal command buffer failed (status=Error, error=injected by a test)";
     static NTH: AtomicUsize = AtomicUsize::new(0);
@@ -238,10 +232,9 @@ impl CmdLog {
         first
     }
     pub fn check_ok(&self) { if let Some(msg) = self.check() { fatal(&msg); } }
-    /// `check` for a caller that has waited the last buffer of an in-order queue and will drop the log: no buffer may still be
-    /// pending then, so one that is (never committed, or its queue order was broken) is reported as a failure, not kept for a
-    /// next check that never comes. The log is empty afterwards. Do not use it in a pipeline that has later steps in flight;
-    /// their buffers are legitimately pending, and `check` is the call for that.
+    /// `check` for a caller that has waited the last buffer of an in-order queue and will drop the log: a buffer still
+    /// pending then (never committed, or out of queue order) is reported as a failure. The log is empty afterwards. Not for a
+    /// pipeline with later steps in flight, whose buffers are legitimately pending: use `check`.
     pub fn check_final(&self) -> Option<String> {
         let mut first = self.check();
         let pending: Vec<String> = self.v.borrow_mut().drain(..).map(|cb| status_name(cb.status())).collect();
@@ -255,11 +248,11 @@ impl CmdLog {
     pub fn check_final_ok(&self) { if let Some(msg) = self.check_final() { fatal(&msg); } }
 }
 
-/// Wait for a step's final buffer, then read the status of the intermediate buffers committed ahead of it (`mids`, which are
-/// complete by queue order). A failure of the final buffer is reported in preference to one of the intermediates. `mids` is
-/// drained of finished buffers either way, so a failure is reported once and never again on a later call.
+/// Wait for a step's final buffer, then read the status of the intermediate buffers committed ahead of it (`mids`, complete
+/// by queue order). The final buffer's failure is reported in preference to an intermediate's; `mids` is drained of finished
+/// buffers either way, so a failure is reported once.
 pub fn wait_step_check(cb: &CmdBuf, mids: Option<&CmdLog>) -> Result<(), String> {
-    let fin = cb.wait_check();
+    let fin = wait_mode(cb, true);
     let mid = mids.and_then(|m| m.check());
     prefer_final(fin, mid)
 }
@@ -339,7 +332,7 @@ mod tests {
         assert!(msg.contains("Metal command buffer failed"), "{msg}");
     }
 
-    /// S1: an intermediate command buffer that failed is reported after the final one has been waited, without waiting again.
+    /// An intermediate command buffer that failed is reported after the final one has been waited, without waiting again.
     #[test]
     fn failed_intermediate_command_buffer_is_reported() {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -432,8 +425,8 @@ pub(crate) mod induce {
         }
     "#;
 
-    /// A committed, not waited buffer that keeps one threadgroup busy for roughly `iters` dependent steps (`Gpu` built from
-    /// `SPIN_SRC` with kernels `k_fill` and `k_spin`). Commit it after the buffers that must finish first: the queue is in order.
+    /// A committed, not waited buffer that keeps one threadgroup busy for about `iters` dependent steps (`Gpu` built from
+    /// `SPIN_SRC`). The queue is in order: commit it after the buffers that must finish first.
     pub fn spin_cb(g: &Gpu, out: &Buf, iters: u32) -> CmdBuf {
         let cb = g.cmd();
         let e = Enc::new(&cb);
@@ -446,14 +439,13 @@ pub(crate) mod induce {
         cb
     }
 
-    /// The induced failure depends on Metal not reusing the freed indirect buffer before the GPU reads it, so under parallel
-    /// tests it can silently succeed. The induction tests share this lock and `failed_cb` retries until the failure took.
+    /// The induced failure can silently succeed under parallel tests (Metal may reuse the freed buffer); the induction tests
+    /// share this lock and `failed_cb` retries.
     pub static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// One command buffer that dispatches `k_fill` through an indirect-arguments buffer. The engine's command buffers hold
-    /// unretained references (`Gpu::cmd`), so when `free_early` drops that buffer before the GPU reads it, Metal fails the
-    /// command buffer at once with status=Error / "Invalid Resource": the channel on which it also reports GPU memory
-    /// failures, while `waitUntilCompleted` returns normally. Returns the buffer to keep alive past the wait otherwise.
+    /// One command buffer that dispatches `k_fill` through an indirect-arguments buffer. Command buffers hold unretained
+    /// references (`Gpu::cmd`), so with `free_early` Metal fails it with status=Error / "Invalid Resource", the channel that
+    /// also reports GPU memory failures, while `waitUntilCompleted` returns normally. Otherwise returns the buffer to keep alive.
     pub fn run(g: &Gpu, out: &Buf, free_early: bool) -> (CmdBuf, Option<Buf>) {
         let ind = g.buffer(16);
         unsafe { let p = ind.contents().as_ptr() as *mut u32; *p = 1; *p.add(1) = 1; *p.add(2) = 1; }
@@ -478,8 +470,8 @@ pub(crate) mod induce {
         panic!("could not induce a command-buffer failure in 200 attempts");
     }
 
-    /// Run test `name` of this binary in a child process with `INK_ABORT_CHILD=name` and report how it ended: the signal that
-    /// killed it (6 = SIGABRT) and its stderr. The child test body must do the aborting call only when it sees that variable.
+    /// Run test `name` of this binary in a child process with `INK_ABORT_CHILD=name`; report the signal that killed it
+    /// (6 = SIGABRT) and its stderr.
     pub fn run_child(name: &str) -> (Option<i32>, String) {
         use std::os::unix::process::ExitStatusExt;
         let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -493,10 +485,8 @@ pub(crate) mod induce {
     /// True in the child process of `run_child(name)`.
     pub fn in_child(name: &str) -> bool { std::env::var("INK_ABORT_CHILD").as_deref() == Ok(name) }
 
-    /// Run `child` in a subprocess of this test binary and require that it aborts (SIGABRT) with `needle` on stderr. The
-    /// abort paths end in `fatal`, which calls `process::abort`, so they cannot be caught in-process. In the child `child`
-    /// must reach its aborting call; if it returns, the child exits cleanly and the parent fails the test (a swallowed
-    /// failure is the bug).
+    /// Run `child` in a subprocess of this test binary and require that it aborts (SIGABRT) with `needle` on stderr: `fatal`
+    /// aborts the process, so it cannot be caught in-process. A child that returns fails the parent.
     pub fn assert_aborts(name: &str, child: impl FnOnce(), needle: &str) {
         if in_child(name) { child(); return; }
         let (sig, err) = run_child(name);
@@ -505,7 +495,7 @@ pub(crate) mod induce {
     }
 }
 
-/// The Result-returning forms of the waits (bead go6n) and `CmdLog::check_final` (bead ssu7).
+/// The Result-returning forms of the waits and `CmdLog::check_final`.
 #[cfg(test)]
 mod checked_tests {
     use super::*;
@@ -540,7 +530,7 @@ mod checked_tests {
         }, "[inkling] Metal command buffer failed");
     }
 
-    /// l6ql/jktv: `wait_ok` on a failed command buffer aborts with the failure text. Making `wait_ok` ignore the error fails this.
+    /// `wait_ok` on a failed command buffer aborts with the failure text. Making `wait_ok` ignore the error fails this.
     #[test]
     fn wait_ok_aborts_on_a_failed_buffer() {
         assert_aborts("metal::checked_tests::wait_ok_aborts_on_a_failed_buffer", || {
@@ -549,7 +539,7 @@ mod checked_tests {
         }, "[inkling] Metal command buffer failed");
     }
 
-    /// jktv: `CmdLog::check_ok` on a log holding a failed buffer aborts. Making `check_ok` ignore the failure fails this.
+    /// `CmdLog::check_ok` on a log holding a failed buffer aborts. Making `check_ok` ignore the failure fails this.
     #[test]
     fn check_ok_aborts_on_a_failed_buffer_in_the_log() {
         assert_aborts("metal::checked_tests::check_ok_aborts_on_a_failed_buffer_in_the_log", || {
@@ -560,7 +550,7 @@ mod checked_tests {
         }, "[inkling] Metal command buffer failed");
     }
 
-    /// jktv: the clean counterpart, so the two abort tests above cannot pass on an abort that always happens.
+    /// The clean counterpart, so the two abort tests above cannot pass on an abort that always happens.
     #[test]
     fn check_ok_and_wait_ok_do_not_abort_on_clean_buffers() {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -574,7 +564,7 @@ mod checked_tests {
         assert!(log.is_empty(), "a finished clean buffer must leave the log");
     }
 
-    /// jktv: under `INK_STRICT_WORKING_SET=1` (here the policy field, set to what the variable parses to) a working set over
+    /// Under `INK_STRICT_WORKING_SET=1` (here the policy field, set to what the variable parses to) a working set over
     /// budget is fatal, with the strict-mode text. Removing the `fatal` in `check_working_set` fails this.
     #[test]
     fn strict_working_set_over_budget_aborts() {
@@ -586,7 +576,7 @@ mod checked_tests {
         }, "refusing to continue (INK_STRICT_WORKING_SET=1)");
     }
 
-    /// jktv: the same over-budget state without strict only warns (no abort), and under budget is silent.
+    /// The same over-budget state without strict only warns (no abort), and under budget is silent.
     #[test]
     fn non_strict_working_set_over_budget_does_not_abort() {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -631,7 +621,7 @@ mod checked_tests {
         assert!(wait_step_check(&failed_cb(&g, &out), None).is_err());
     }
 
-    /// ssu7: only the last buffer is waited and a middle one failed; `check_final` reports it, and drops the log.
+    /// Only the last buffer is waited and a middle one failed; `check_final` reports it, and drops the log.
     #[test]
     fn check_final_reports_a_failed_middle_buffer_when_only_the_last_was_waited() {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -651,6 +641,21 @@ mod checked_tests {
         // `check` would report the same failure but keep the pending buffer; `check_final` drops the whole log
         assert!(log.v.borrow().is_empty(), "check_final left {} buffer(s) in the log", log.v.borrow().len());
         assert!(log.check_final().is_none(), "check_final must leave the log empty");
+    }
+
+    /// A step's final wait goes through `wait_mode`, so injection reaches every step that waits with `wait_step_check`
+    /// (the dense engine step as much as the pool's).
+    #[test]
+    fn wait_step_check_returns_an_injected_failure_once() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, out) = gpu();
+        let (cb, _k1) = run(&g, &out, false);
+        inject::fail_nth_checked_wait(1);
+        let msg = wait_step_check(&cb, None).expect_err("an injected failure was swallowed");
+        assert_eq!(msg, inject::MSG);
+        assert!(!inject::pending());
+        let (cb2, _k2) = run(&g, &out, false);
+        wait_step_check(&cb2, None).expect("the injection fired twice");
     }
 
     #[test]

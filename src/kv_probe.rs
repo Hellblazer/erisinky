@@ -115,8 +115,8 @@ pub fn run_kv_probe(
     let need_qcap = flags.heads || flags.centroid || flags.sparse || flags.rotquant;
     if need_qcap {
         assert!(
-            eng.hgemm,
-            "qcap capture requires the fp16 attention prefill path (eng.hgemm == true)"
+            eng.hgemm(),
+            "qcap capture requires the fp16 attention prefill path (eng.hgemm() == true)"
         );
     }
 

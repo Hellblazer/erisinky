@@ -6,7 +6,7 @@ use crate::engine::{
     Engine, MoeGemmHArgs, E, FF, LOOP_END, LOOP_START, NEXP, N_PHYS, TOPK,
 };
 use crate::metal::{Buf, CmdBufWait, Enc};
-use crate::multistream::{json_escape, parse_json, JVal};
+use crate::json::{json_escape, parse_json, JVal};
 use crate::sampler::Sampler;
 use crate::session::Session;
 use crate::tokenizer::Tokenizer;

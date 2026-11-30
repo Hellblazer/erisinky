@@ -1,4 +1,4 @@
-//! The batch modes' `--top-k 0` (bead v1fg): "off" is the 64 candidates the GPU sampler keeps, for the kernels and for the
+//! The batch modes' `--top-k 0`: "off" is the 64 candidates the GPU sampler keeps, for the kernels and for the
 //! CPU sampler of each stream's first token alike (`batch.rs`, `SampleCfg::top_k`). Needs the GGUF, Metal and the M5
 //! fp16 tensor path (it fails by design on an M4 until the pair-layout hgemm path lands):
 //!

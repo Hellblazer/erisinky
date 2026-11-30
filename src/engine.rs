@@ -349,8 +349,9 @@ pub(crate) struct ArgmaxArgs { pub logits_off: u32, pub n: u32, pub part_off: u3
 // ----------------------------------------------------------------------------- weights
 #[derive(Clone, Copy, Default, Debug)]
 pub struct QW {
-    /// byte offset into the weight chunk `ch` (what the kernels add to buffer 0); equals `abs` when the file is one chunk
-    pub off: u64,
+    /// byte offset into the weight chunk `ch` (what the kernels add to buffer 0); equals `abs` when the file is one chunk.
+    /// Read it through `off()`, `lo()` and `hi()`, which check that chunk is the one bound.
+    off: u64,
     pub row_bytes: u32, pub ty: u32, pub rows: u32, pub k: u32, pub expert_bytes: u64,
     /// byte offset from the start of the mapped file
     pub abs: u64, pub nbytes: u64,
@@ -364,9 +365,24 @@ fn qw(g: &Gguf, name: &str) -> QW {
     QW { off: t.file_off, abs: t.file_off, nbytes: t.nbytes, ch: 0, row_bytes: rb as u32, ty: t.ty, rows: t.ne[1] as u32, k: t.ne[0] as u32, expert_bytes: rb * t.ne[1] }
 }
 
+thread_local! {
+    /// The weight chunk bound at buffer 0 of the encoder being filled on this thread: set by `Engine::wsel` and
+    /// `Engine::wbase`, read by `QW::off`.
+    static BOUND_CH: Cell<u16> = const { Cell::new(0) };
+}
+
 impl QW {
     /// bytes of the file the tensor (all its experts) covers
     fn span(&self) -> (u64, u64) { (self.abs, self.nbytes) }
+    /// The offset a kernel adds to buffer 0. It only addresses this tensor while chunk `ch` is bound there, so reading it
+    /// asserts that: a `wsel` left out, or placed after the weight arguments are built, aborts instead of reading other weights.
+    #[inline] pub fn off(&self) -> u64 {
+        let bound = BOUND_CH.get();
+        assert!(self.ch == bound, "weight tensor in chunk {} read while chunk {bound} is bound: a wsel is missing before this dispatch", self.ch);
+        self.off
+    }
+    #[inline] pub fn lo(&self) -> u32 { self.off() as u32 }
+    #[inline] pub fn hi(&self) -> u32 { (self.off() >> 32) as u32 }
 }
 
 
@@ -502,11 +518,14 @@ pub fn dense_ctx_limit(n_full: usize) -> usize {
     (u32::MAX as usize - 1) / (n_full * 2 * NKV * HD)
 }
 
-/// The largest `--ctx` the dense engine accepts: `dense_ctx_limit` for the model's 8 full-attention slots
-/// (`batch::N_FULL`), rounded down to the multiple of 64 the context size must be. A request can reach the whole
-/// context (`reserve(n)` runs up to `max_ctx`), so the cap is the context itself, not the context minus a margin.
+/// Full-attention slots of the model; `Engine::load` checks the GGUF's layer pattern against it.
+const N_FULL_SLOTS: usize = 8;
+
+/// The largest `--ctx` the dense engine accepts: `dense_ctx_limit` for the model's full-attention slots, rounded down to the
+/// multiple of 64 the context size must be. A request can reach the whole context (`reserve(n)` runs up to `max_ctx`), so the
+/// cap is the context itself, not the context minus a margin.
 pub fn max_dense_ctx() -> usize {
-    dense_ctx_limit(crate::batch::N_FULL) / 64 * 64
+    dense_ctx_limit(N_FULL_SLOTS) / 64 * 64
 }
 
 pub struct Engine {
@@ -533,7 +552,7 @@ pub struct Engine {
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
-    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, pub accum_layout: AccumLayout, sep_comb: bool, pub(crate) sep_topk: bool,
+    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, hgemm: bool, accum_layout: AccumLayout, sep_comb: bool, pub(crate) sep_topk: bool,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -647,7 +666,7 @@ impl Engine {
             let mut limit = gpu.max_buffer_len() / page * page;
             if let Ok(v) = std::env::var("INK_WEIGHT_CHUNK_GIB") {
                 let gib: f64 = v.parse().unwrap_or_else(|_| panic!("INK_WEIGHT_CHUNK_GIB={v}: not a number"));
-                limit = limit.min(((gib * (1u64 << 30) as f64) as usize / page * page).max(page));
+                limit = limit.min(((gib * (1u64 << 30) as f64) as usize / page * page).max(2 * page));
             }
             // one group per layer, one for the embedding, one for the head: no dispatch reads across them
             let mut groups: Vec<Vec<(u64, u64)>> = layers.iter_mut().map(|l: &mut Layer| l.qws_mut().into_iter().map(|q| q.span()).collect()).collect();
@@ -689,6 +708,7 @@ impl Engine {
             let phys = if s < N_PHYS { s } else { LOOP_START + (s - N_PHYS) % (LOOP_END - LOOP_START) };
             if layers[phys].swa { slot_kind.push((true, n_swa)); n_swa += 1; } else { slot_kind.push((false, n_full)); n_full += 1; }
         }
+        assert_eq!(n_full, N_FULL_SLOTS, "the model's full-attention slot count");
         // Legacy single-stream dense KV uses 32-bit offsets (enforced in reserve()); 64-bit Kv256kPool supports 256K-1M+!
         let cap0 = KV_CAP0.min(max_ctx);
         let kv_swa = gpu.buffer(n_swa * 2 * NKV * cap0 * HD * kvb);
@@ -965,19 +985,12 @@ impl Engine {
     /// Wait for a step's final command buffer (`step`'s result), then check the intermediate buffers of the `--kv-disk` tier,
     /// which are complete by queue order. Every wait on a `step` result goes through here.
     pub fn wait_step(&self, cb: &CmdBuf) {
-        // aborts at once: no waiting on the other staging buffers (that is `wait_step_check`'s failure path)
         if let Err(msg) = wait_step_check(cb, self.tier.as_ref().map(|t| &t.mids)) { fatal(&msg); }
     }
-    /// `wait_step` that returns the failure text instead of aborting. Same two checks: the final buffer, then (with `--kv-disk`)
-    /// the intermediates, with the final buffer's failure reported first.
-    ///
-    /// State after `Err`: the engine must be discarded (or its session re-prefilled from scratch). The failed step wrote this
-    /// position's K/V and advanced the recurrent state in place, so neither re-running the step nor continuing from it is
-    /// sound. What this call does guarantee is that dropping or re-waiting the engine cannot abort later: the failure is
-    /// reported once and, with `--kv-disk`, every in-flight staging buffer (a two-deep pipeline may still have the next
-    /// step's) is waited with `wait_check` and forgotten, then the intermediates log is emptied. So the GPU is quiescent when
-    /// this returns, and neither the next `step` nor `tier_wait` re-waits a failed buffer with `wait_ok` or finds one in the
-    /// log. Failures of those extra waits are dropped: the first one is the one reported.
+    /// `wait_step` that returns the failure instead of aborting, the final buffer's first. After `Err` the engine must be
+    /// discarded or its session re-prefilled: the failed step wrote this position's K/V and advanced the recurrent state in
+    /// place. The call leaves the GPU quiescent (with `--kv-disk` every in-flight staging buffer is waited and the
+    /// intermediates log emptied), so dropping the engine cannot abort later; only the first failure is reported.
     pub fn wait_step_check(&self, cb: &CmdBuf) -> Result<(), String> {
         wait_step_tier(cb, self.tier.as_ref().map(|t| &t.mids), self.tier.as_ref().map(|t| &t.pending))
     }
@@ -1459,6 +1472,10 @@ impl Engine {
         };
         if sg_lay == att_lay { sg_lay } else { AccumLayout::Unsupported }
     }
+    /// Whether prefill runs the fp16 tensor GEMMs (otherwise the fallback kernels).
+    #[inline] pub fn hgemm(&self) -> bool { self.hgemm }
+    /// The register layout of this GPU's fp16 tensor accumulators.
+    #[inline] pub fn accum_layout(&self) -> AccumLayout { self.accum_layout }
     #[inline] fn is_pair(&self) -> bool { self.accum_layout == AccumLayout::Pair }
     /// The fp16 tensor path with the M5 quad accumulator layout. The batch, 256K, offload and persona-LoRA kernels
     /// (`batch.metal`, `batch_opt.metal`, `persona.metal`) have only quad register epilogues, so they must not run on the
@@ -1488,7 +1505,7 @@ impl Engine {
             self.wsel_layer(&e, l);
                 for chunk in 0..4 {
                     let gu = &self.layers[l].gu;
-                    let off = gu.off + ((rep * 4 + chunk) % 16) as u64 * 8 * gu.expert_bytes;
+                    let off = gu.off() + ((rep * 4 + chunk) % 16) as u64 * 8 * gu.expert_bytes;
                     let a = BenchArgs { w_lo: off as u32, w_hi: (off >> 32) as u32, row_bytes: gu.row_bytes, nrows: rows as u32, k: E as u32,
                                         x_off: Arena::vec(1), out_off: self.ar.logits, pad: 0 };
                     e.bytes(&a, 5);
@@ -1528,7 +1545,7 @@ impl Engine {
                 for it in 0..4 {
                     let dn = &self.layers[l].dn;
                     let ma = MoeArgs { sel_off: ar.logits + 100000 + ((l * 4 + it) as u32 % 32) * 16, act_off: ar.act, out_off: Arena::vec(2), res_off: Arena::vec(3) as i32,
-                                       dn_lo: dn.off as u32, dn_hi: (dn.off >> 32) as u32, dn_expert_bytes: dn.expert_bytes as u32,
+                                       dn_lo: dn.lo(), dn_hi: dn.hi(), dn_expert_bytes: dn.expert_bytes as u32,
                                        dn_row_bytes: dn.row_bytes, dn_type: dn.ty, ..Default::default() };
                     sels.push(ma.sel_off);
                     e.pso(&self.gpu.pso(name));
@@ -1615,8 +1632,8 @@ impl Engine {
                         *a.add(sel as usize + TOPK + k) = 0.125; } }
                     let ld = &self.layers[l];
                     let ma = MoeArgs { sel_off: sel, x_off: Arena::vec(1), act_off: ar.act, out_off: Arena::vec(2), res_off: Arena::vec(3) as i32,
-                        gu_lo: ld.gu.off as u32, gu_hi: (ld.gu.off >> 32) as u32, gu_expert_bytes: ld.gu.expert_bytes as u32, gu_row_bytes: ld.gu.row_bytes,
-                        dn_lo: ld.dn.off as u32, dn_hi: (ld.dn.off >> 32) as u32, dn_expert_bytes: ld.dn.expert_bytes as u32, dn_row_bytes: ld.dn.row_bytes,
+                        gu_lo: ld.gu.lo(), gu_hi: ld.gu.hi(), gu_expert_bytes: ld.gu.expert_bytes as u32, gu_row_bytes: ld.gu.row_bytes,
+                        dn_lo: ld.dn.lo(), dn_hi: ld.dn.hi(), dn_expert_bytes: ld.dn.expert_bytes as u32, dn_row_bytes: ld.dn.row_bytes,
                         dn_type: ld.dn.ty, beta: 4.0, lbeta: 25.0, cs_off: 0, convw_off: ld.ffn_post_conv, ..Default::default() };
                     e.pso(&self.gpu.pso(which));
                     e.bytes(&ma, 5);
@@ -1662,7 +1679,7 @@ impl Engine {
             for l in &self.layers {
                 let w = &l.wq;
                 self.wsel(&e, w.ch);
-                let sg = GSeg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
+                let sg = GSeg { w_lo: w.lo(), w_hi: w.hi(), row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
                                 in_off: b.inp[0], out_off: b.gain_o[0], ldo: w.rows, ..Default::default() };
                 e.pso(&self.gpu.pso(name)); e.bytes(&sg, 5); e.bytes(&tt, 9);
                 {
@@ -1692,11 +1709,11 @@ impl Engine {
                 self.wsel(&e, l.ch());
                     for (c, (name, _, tg)) in self.moe_cls().iter().enumerate() {
                         let g = if which == 0 { MoeGemmHArgs {
-                            w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
+                            w_lo: l.gu.lo(), w_hi: l.gu.hi(), expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
                             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
                             out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
                         } } else { MoeGemmHArgs {
-                            w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
+                            w_lo: l.dn.lo(), w_hi: l.dn.hi(), expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
                             wtype: l.dn.ty, nrows: E as u32, k: FF as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
                             out_off: b.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                         } };
@@ -1760,7 +1777,7 @@ impl Engine {
                 self.wsel(&e, w.ch);
                 let tt = t as u32;
                 for _ in 0..8 {
-                    let sg = GSeg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
+                    let sg = GSeg { w_lo: w.lo(), w_hi: w.hi(), row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
                                     in_off: b.inp[0], out_off: out, ldo: w.rows, ..Default::default() };
                     e.pso(&self.gpu.pso(nm)); e.bytes(&sg, 5); e.bytes(&tt, 9);
                     e.dispatch((t / 128, w.rows as usize / 64, 1), 256);
@@ -1793,7 +1810,7 @@ impl Engine {
             for l in &self.layers {
                 let w = &l.wq;
                 self.wsel(&e, w.ch);
-                let sg = GSeg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
+                let sg = GSeg { w_lo: w.lo(), w_hi: w.hi(), row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
                                 in_off: b.inp[0], out_off: b.gain_o[0], ldo: w.rows, ..Default::default() };
                 e.pso(&self.gpu.pso(name)); e.bytes(&sg, 5); e.bytes(&tt, 9);
                 e.dispatch((t / (16 * nsg), w.rows as usize / 64, 1), 32 * nsg);
@@ -1829,7 +1846,7 @@ impl Engine {
                 for l in 0..6 {
                     let w = &self.layers[l].gu;
                     self.wsel(&e, w.ch);
-                    let a = BatchProbeArgs { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, expert_bytes: w.expert_bytes as u32, row_bytes: w.row_bytes,
+                    let a = BatchProbeArgs { w_lo: w.lo(), w_hi: w.hi(), expert_bytes: w.expert_bytes as u32, row_bytes: w.row_bytes,
                                              wtype: w.ty, nrows: w.rows, k: w.k, xh_off: b.xh[0], out_off: b.vec(0), cnt: cnt as u32, nexp: nexp as u32, pad: 0 };
                     e.bytes(&a, 5);
                     e.dispatch((nexp, w.rows as usize / bm, 1), tg);
@@ -1864,7 +1881,7 @@ impl Engine {
                 for l in 0..6 {
                     let w = &self.layers[l].dn;
                     self.wsel(&e, w.ch);
-                    let a = BatchProbeArgs { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, expert_bytes: w.expert_bytes as u32, row_bytes: w.row_bytes,
+                    let a = BatchProbeArgs { w_lo: w.lo(), w_hi: w.hi(), expert_bytes: w.expert_bytes as u32, row_bytes: w.row_bytes,
                                              wtype: w.ty, nrows: w.rows, k: w.k, xh_off: b.xh[0], out_off: b.vec(0), cnt: cnt as u32, nexp: nexp as u32, pad: 0 };
                     e.bytes(&a, 5);
                     e.dispatch((nexp, w.rows as usize / bm, 1), tg);
@@ -1931,9 +1948,8 @@ impl Engine {
     }
 
     /// Whether a persona's LoRA can run in this engine's prefill. Only the M5 fp16 tensor prefill (quad accumulator layout)
-    /// applies it: the pair layout lacks a `k_moe_sg_lora` epilogue, and the fallback prefill (`hgemm` off: INK_NO_HGEMM,
-    /// INK_NO_TENSOR, or a GPU without the fp16 path) applies none of the LoRA (attention q/k/v and output projection, MoE
-    /// gate-up and down), while decode applies all of it, so a persona would silently differ between prefill and decode.
+    /// applies it: the pair layout lacks a `k_moe_sg_lora` epilogue, and the fallback prefill applies none of the LoRA while
+    /// decode applies all of it, so a persona would silently differ between prefill and decode.
     pub fn persona_prefill_support(hgemm: bool, layout: AccumLayout) -> Result<(), String> {
         match (hgemm, layout) {
             (true, AccumLayout::Quad) => Ok(()),
@@ -1964,13 +1980,19 @@ impl Engine {
     /// Bind weight chunk `ch` at index 0. Every dispatch that reads a tensor must have the chunk of that tensor bound: callers
     /// select at the embedding, at the start of each layer and at the head. A no-op while the file is one buffer.
     #[inline] pub(crate) fn wsel(&self, e: &Enc, ch: u16) {
+        BOUND_CH.set(ch);
         if self.wx.len() > 1 { self.wcur.set(ch); e.buf(&self.wx[ch as usize], 0, 0); }
+    }
+    /// Bind chunk 0, the whole mapping when the file is one buffer, at index 0 of a new encoder.
+    #[inline] pub(crate) fn wbase(&self, e: &Enc) {
+        BOUND_CH.set(0);
+        e.buf(&self.w, 0, 0);
     }
     /// bind the chunk holding physical layer `ip`
     #[inline] pub(crate) fn wsel_layer(&self, e: &Enc, ip: usize) { self.wsel(e, self.layers[ip].ch()); }
 
     fn bind(&self, e: &Enc) {
-        e.buf(&self.w, 0, 0);
+        self.wbase(e);
         if let Some(p) = self.persona.borrow().as_ref() {
             e.buf(&p.pb_live, 0, 1);
             e.buf(&p.ad0.ad_buf, 0, 10);
@@ -1984,7 +2006,7 @@ impl Engine {
 
     pub(crate) fn seg(w: &QW, in_off: u32, out_off: u32) -> Seg {
         debug_assert!(w.ty == T_Q4_K || w.ty == T_Q6_K);
-        Seg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
+        Seg { w_lo: w.lo(), w_hi: w.hi(), row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
               in_off, in2_off: -1, norm_off: -1, ss_off: -1, ss_n: 0, out_off, ..Default::default() }
     }
     pub(crate) fn seg_pb(off: u32, rows: u32, k: u32, in_off: u32, out_off: u32) -> Seg {
@@ -2019,7 +2041,8 @@ impl Engine {
         // INK_OLD_MIXB (dev A/B) sends prefill jobs to the decode-layout `k_mix` instead of the batch kernels. `k_mix` does not
         // write the fp16 outputs the tensor path reads, so it is honoured only with INK_NO_HGEMM (or INK_NO_TENSOR) set, where
         // no job carries them; otherwise it is ignored.
-        if batch && !(std::env::var("INK_OLD_MIXB").is_ok() && !self.hgemm) {
+        let old_mixb = batch && !self.hgemm && std::env::var("INK_OLD_MIXB").is_ok();
+        if batch && !old_mixb {
             // independent jobs run concurrently (no barrier between them)
             for j in jobs {
                 let j = MixJob { ntok: t as u32, ..*j };
@@ -2080,7 +2103,7 @@ impl Engine {
         self.wsel(e, self.tok_embd.ch);
         let ar = self.ar;
         // embedding -> vec 0 (x0)
-        let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
+        let ea = EmbedArgs { emb_lo: self.tok_embd.lo(), emb_hi: self.tok_embd.hi(), row_bytes: self.tok_embd.row_bytes,
                              norm_off: self.tok_norm, out0: Arena::vec(0), out1: Arena::vec(0), tok_index: pos as u32, eps: self.eps };
         self.go(e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
 
@@ -2295,9 +2318,9 @@ impl Engine {
         let ma = MoeArgs {
             logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, x_off,
             norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eps,
-            gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
+            gu_lo: l.gu.lo(), gu_hi: l.gu.hi(), gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
             act_off: ar.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
-            dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
+            dn_lo: l.dn.lo(), dn_hi: l.dn.hi(), dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
             dn_type: l.dn.ty, out_off: Arena::vec(out), res_off: Arena::vec(mid) as i32, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
             convw_off: l.ffn_post_conv, pad: [0; 3],
         };
@@ -2401,14 +2424,14 @@ impl Engine {
         else { self.go(e, cls, if self.is_pair() { "k_gemm_sg4_p" } else { "k_gemm_sg4" }, &a, (1, tiles as usize, 1), 128); }
     }
     pub(crate) fn hseg(w: &QW, xh: u32, out: u32) -> HSeg {
-        HSeg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k, xh_off: xh, out_off: out, ldo: w.rows, ..Default::default() }
+        HSeg { w_lo: w.lo(), w_hi: w.hi(), row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k, xh_off: xh, out_off: out, ldo: w.rows, ..Default::default() }
     }
     pub(crate) fn hseg_pb(off: u32, rows: u32, k: u32, xh: u32, out: u32) -> HSeg {
         HSeg { w_lo: off, w_hi: 0, row_bytes: k * 2, wtype: T_BF16, nrows: rows, k, xh_off: xh, out_off: out, ldo: rows, wsrc: 1, ..Default::default() }
     }
 
     fn gseg(w: &QW, in_off: u32, out_off: u32) -> GSeg {
-        GSeg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
+        GSeg { w_lo: w.lo(), w_hi: w.hi(), row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
                in_off, out_off, ldo: w.rows, ..Default::default() }
     }
 
@@ -2420,7 +2443,7 @@ impl Engine {
         self.bind(&e);
         self.wsel(&e, self.tok_embd.ch);
         let b = self.ba.get();
-        let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
+        let ea = EmbedArgs { emb_lo: self.tok_embd.lo(), emb_hi: self.tok_embd.hi(), row_bytes: self.tok_embd.row_bytes,
                              norm_off: self.tok_norm, out0: b.vec(0), out1: b.vec(0), tok_index: p0 as u32, eps: self.eps };
         self.go(&e, C_EMBED, "k_embed", &ea, (t, 1, 1), 256);
         // Last layer: nothing after the batch reads its outputs except the final token (logits) and the conv states (last 3
@@ -2669,19 +2692,16 @@ impl Engine {
         }
         let max_tiles = (t * TOPK).div_ceil(tile) + NEXP;
         let gu = MoeGemmArgs {
-            w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
+            w_lo: l.gu.lo(), w_hi: l.gu.hi(), expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: x, gather: 1, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
             out_off: b.act, ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
         };
         let mg = if self.tensor { "k_moe_gemm_t" } else { "k_moe_gemm" };
         if self.hgemm {
             // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
-            // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
             self.tohalf_x(e, C_GATHER, sh(b.fh, E / 2), E, b.xgh, E, E, n * TOPK, Some(b.perm), true);
             e.barrier();
             let moe_lora = self.persona.borrow().as_ref().is_some_and(|p| p.has_moe_lora());
-            // unreachable through attach_persona (persona_prefill_support): kept as the invariant at the one kernel that needs it
-            assert!(!(moe_lora && self.is_pair()), "persona MoE LoRA prefill (k_moe_sg_lora) has only the M5 quad epilogue: a persona needs the M5 fp16 tensor prefill, and attach_persona refuses it on any other");
             // tiles in four widths, sized on the GPU by the routing kernel (indirect dispatch); classes run concurrently
             if self.skip.get() & (1 << C_GU) == 0 {
                 if moe_lora {
@@ -2691,7 +2711,7 @@ impl Engine {
                     let lora_names = ["k_moe_sg8_lora", "k_moe_sg4_lora"];
                     for (c, (_, _, tg)) in self.moe_cls().iter().enumerate() {
                         let g = MoeGemmHArgs {
-                            w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
+                            w_lo: l.gu.lo(), w_hi: l.gu.hi(), expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
                             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
                             out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
                         };
@@ -2701,7 +2721,7 @@ impl Engine {
                 } else {
                     for (c, (name, _, tg)) in self.moe_cls().iter().enumerate() {
                         let g = MoeGemmHArgs {
-                            w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
+                            w_lo: l.gu.lo(), w_hi: l.gu.hi(), expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
                             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
                             out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
                         };
@@ -2714,7 +2734,7 @@ impl Engine {
             if self.skip.get() & (1 << C_DOWN) == 0 {
                 for (c, (name, _, tg)) in self.moe_cls().iter().enumerate() {
                     let d = MoeGemmHArgs {
-                        w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
+                        w_lo: l.dn.lo(), w_hi: l.dn.hi(), expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
                         wtype: l.dn.ty, nrows: es, k: FF as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
                         out_off: b.yd, ldo: es, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                     };
@@ -2726,7 +2746,7 @@ impl Engine {
         } else {
         self.go(e, C_GU, mg, &gu, (FF / 32, max_tiles, 1), 128);
         let dn = MoeGemmArgs {
-            w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
+            w_lo: l.dn.lo(), w_hi: l.dn.hi(), expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
             wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
             out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
         };
@@ -2753,11 +2773,10 @@ impl Engine {
     }
 }
 
-/// The tier-aware core of `Engine::wait_step_check` (not of `wait_step`, which aborts at once): `wait_step_check` on the final
-/// buffer and the intermediates, then, only on failure, wait every in-flight staging buffer in `pending`, clear the slots, and
-/// empty `mids`. Waiting (not just dropping) matters because command buffers hold unretained references (`Gpu::cmd`):
-/// dropping the handle of a step still running could free what it reads. Emptying `mids` matters because the staging buffers
-/// are also logged there (`tier_load`): one that failed during this wait would otherwise abort the next `tier_wait`.
+/// The tier-aware core of `Engine::wait_step_check`: `wait_step_check` on the final buffer and the intermediates, then, on
+/// failure only, wait every in-flight staging buffer in `pending` (command buffers hold unretained references, so dropping a
+/// running one could free what it reads), clear the slots, and empty `mids` (a staging buffer that failed during this wait
+/// would otherwise abort the next `tier_wait`).
 fn wait_step_tier(cb: &CmdBuf, mids: Option<&CmdLog>, pending: Option<&RefCell<[Option<CmdBuf>; 2]>>) -> Result<(), String> {
     let r = wait_step_check(cb, mids);
     if r.is_err() {
@@ -2789,10 +2808,9 @@ mod checked_tests {
         (g, out)
     }
 
-    /// The `--kv-disk` tier logic of `Engine::wait_step_check`, without an engine. The final buffer has failed and returned;
-    /// behind it in the queue sit a long-running staging buffer (step N+1) and one that fails while it is waited for. The
-    /// call must wait both (the first is observably unfinished when it starts), clear the slots, and empty the intermediates
-    /// log, which also holds those two (`tier_load` logs what it parks in `pending`).
+    /// The `--kv-disk` logic of `Engine::wait_step_check`, without an engine. The final buffer has failed; behind it sit a
+    /// long-running staging buffer and one that fails while waited for. The call waits both, clears the slots and empties
+    /// the intermediates log.
     #[test]
     fn a_failed_step_waits_the_in_flight_staging_buffers_and_empties_the_log() {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2818,8 +2836,8 @@ mod checked_tests {
         panic!("could not make a staging buffer fail during the quiesce in 100 attempts");
     }
 
-    /// `wait_step` (the aborting path) must abort at once, as before the checked variants: it may not go through
-    /// `wait_step_tier`, which waits the other staging buffers first. Source check: it needs an engine to run.
+    /// `wait_step` must abort at once, so it may not go through `wait_step_tier`, which waits the other staging buffers
+    /// first (a source check: running it needs an engine).
     #[test]
     fn wait_step_aborts_at_once_and_does_not_reach_the_tier_quiesce() {
         let src = include_str!("engine.rs");
@@ -2847,6 +2865,27 @@ mod checked_tests {
 }
 
 #[cfg(test)]
+mod weight_chunk_tests {
+    use super::*;
+
+    fn qw(ch: u16, off: u64) -> QW { QW { ch, off, ..Default::default() } }
+
+    #[test]
+    fn a_tensor_reads_its_offset_only_while_its_chunk_is_bound() {
+        let t = qw(2, (1u64 << 32) + 5);
+        BOUND_CH.set(2);
+        assert_eq!((t.off(), t.lo(), t.hi()), ((1u64 << 32) + 5, 5, 1));
+        for bound in [0u16, 1, 3] {
+            BOUND_CH.set(bound);
+            let r = std::panic::catch_unwind(|| qw(2, 7).lo());
+            assert!(r.is_err(), "a read with chunk {bound} bound went through");
+        }
+        BOUND_CH.set(0);
+        assert_eq!(qw(0, 9).lo(), 9, "chunk 0 is bound on a fresh encoder");
+    }
+}
+
+#[cfg(test)]
 mod ctx_limit_tests {
     use super::*;
 
@@ -2867,12 +2906,12 @@ mod ctx_limit_tests {
 
     #[test]
     fn the_serve_cap_is_the_limit_rounded_down_to_64_and_the_model_has_eight_full_slots() {
-        assert_eq!(N_SLOT - crate::batch::N_SWA, crate::batch::N_FULL, "the constant the cap uses is the slot split");
-        assert_eq!(crate::batch::N_FULL, 8);
+        assert_eq!(N_SLOT - crate::batch::N_SWA, N_FULL_SLOTS, "the constant the cap uses is the slot split");
+        assert_eq!(crate::batch::N_FULL, N_FULL_SLOTS);
         assert_eq!(max_dense_ctx(), 262080);
         assert_eq!(max_dense_ctx() % 64, 0);
-        assert!(reserve_accepts(crate::batch::N_FULL, max_dense_ctx()), "a request that fills the context reserves max_ctx");
-        assert!(!reserve_accepts(crate::batch::N_FULL, max_dense_ctx() + 64), "the next multiple of 64 aborts");
+        assert!(reserve_accepts(N_FULL_SLOTS, max_dense_ctx()), "a request that fills the context reserves max_ctx");
+        assert!(!reserve_accepts(N_FULL_SLOTS, max_dense_ctx() + 64), "the next multiple of 64 aborts");
     }
 }
 
@@ -3352,12 +3391,9 @@ mod accum_layout_tests {
         }
     }
 
-    /// The fp16 GEMM must accumulate in f32 on this GPU's matmul2d lowering (the M1-M4 pair layout included) at the model's
-    /// real K. Inputs are exact in half and bf16, so f64 is an exact reference: f32 accumulation lands within ~1e-7 of it,
-    /// half accumulation near 1e-3. (bead qwen-coprocessor-stack-rdm2: rules out reduced-precision accumulation as the
-    /// cause of the pair path's larger G1b KL.) It runs the float-output form (`hout = 0`), which stores the accumulators
-    /// with `cT.store`, so it checks the accumulation itself; the half register epilogues are covered by
-    /// `gpu_detected_layout_kernels_match_reference`.
+    /// The fp16 GEMM must accumulate in f32 on this GPU's matmul2d lowering at the model's real K. Inputs are exact in half
+    /// and bf16, so f64 is an exact reference: f32 accumulation lands within ~1e-7 of it, half near 1e-3. It runs the
+    /// float-output form (`hout = 0`); the half register epilogues are covered by `gpu_detected_layout_kernels_match_reference`.
     #[test]
     fn fp16_gemm_accumulates_in_f32() {
         let gpu = Gpu::new(&gpu_src(false), &[]);

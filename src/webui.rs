@@ -9,10 +9,8 @@
 //!   - Legacy raw-framed V3 adapters (`native_framing = false`).
 
 use crate::engine::Engine;
-use crate::multistream::{
-    json_escape, parse_json, MsAdapter, MsEngine, MsSamplerCfg, TickOut, CH_AGENT_IN, CH_TOOL_IN,
-    CH_USER_IN,
-};
+use crate::json::{json_escape, parse_json};
+use crate::multistream::{MsAdapter, MsEngine, MsSamplerCfg, TickOut, CH_AGENT_IN, CH_TOOL_IN, CH_USER_IN};
 use crate::tokenizer::Tokenizer;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};

@@ -1,4 +1,10 @@
 //! CPU sampler over the GPU logits: softcap -> top-k -> temperature -> top-p -> draw.
+//!
+//! A NaN logit only comes from a GPU fault, and a draw that skips it is a wrong answer that looks like a right one. These
+//! paths abort on any NaN in the row they read (`abort_on_nan`, `Sampler::sample_or_abort`): CPU-sampled decode in `Session`
+//! and in the batch modes' first token, and greedy single-stream decode in `Session` (the logits row of each step and of the
+//! prefill's last position). Not checked: the batch modes' GPU argmax and GPU sampler, multistream, the persona servers
+//! and the 256K pool, which never read a logits row on the CPU.
 
 /// A temperature below this is greedy. Dividing a logit by a temperature of 1e-30 overflows to infinity, and the
 /// softmax of infinities is NaN; at 1e-6 the distribution is already a single token to f32 precision.
@@ -9,8 +15,8 @@ const FINITE: f32 = 1e30;
 
 /// A top-k as a client or a flag gives it, held to `cap` (the most candidates the consumer keeps; `usize::MAX` for one
 /// with no limit): 0 turns the cut off, as in llama.cpp, which is every candidate the consumer keeps, so `cap`; anything
-/// else is held to `1..=cap`. Every reader of a top-k flag or request field (`serve-openai`, `run` / `chat`, the batch
-/// modes, multistream, the persona and web-UI servers) goes through here, so one value means one thing on all of them.
+/// else is held to `1..=cap`. Every reader of a top-k flag or request field goes through here, so one value means one thing
+/// everywhere.
 /// `Sampler::new` itself takes the cut already resolved (it clamps 0 to 1).
 pub fn top_k_capped(flag: u64, cap: usize) -> usize {
     let k = if flag == 0 { usize::MAX } else { usize::try_from(flag).unwrap_or(usize::MAX) };
@@ -23,7 +29,7 @@ const RADIX_MIN: usize = 4096;
 /// Sort `v` by value, largest first, exactly as `v.sort_by(|a, b| b.0.total_cmp(&a.0))` does (the sort is stable, so
 /// equal values keep their order in `v`), but in three counting passes over an order-preserving integer key instead
 /// of `n log n` comparisons. With the top-k cut off every token of a 200k vocabulary is a candidate, and the
-/// comparison sort alone took about a fifth of a decode step (bead v1fg). `v` must hold no NaN. `scratch` is only a
+/// comparison sort alone took about a fifth of a decode step. `v` must hold no NaN. `scratch` is only a
 /// buffer of the same length.
 fn sort_desc(v: &mut Vec<(f32, u32)>, scratch: &mut Vec<(f32, u32)>) {
     if v.len() < RADIX_MIN {
@@ -90,27 +96,34 @@ impl Sampler {
         (z >> 40) as f32 / (1u64 << 24) as f32
     }
 
-    /// `sample`, and a row with no usable logit is a GPU fault: report it and abort (`metal::fatal`), the way a failed
-    /// command buffer does. Token 0 would be a wrong answer that looks like a right one.
+    /// `sample`, but any NaN logit in the row is a GPU fault: report it and abort (`metal::fatal`), the way a failed command
+    /// buffer does.
     pub fn sample_or_abort(&mut self, logits: &[f32]) -> u32 {
-        self.sample(logits).unwrap_or_else(|| crate::metal::fatal("sampler: every logit is NaN (a GPU fault); refusing to guess a token"))
+        let (token, nan) = self.sample_counting(logits);
+        if nan > 0 { nan_fault(nan, logits.len()); }
+        token.unwrap_or_else(|| crate::metal::fatal("sampler: no logits to draw from"))
     }
 
     /// Draw a token from `logits`. NaN logits are never candidates and infinite ones are clamped to a huge finite
     /// value, so a broken row of logits cannot panic (the release profile aborts on panic) or produce NaN weights. With
     /// no usable logit at all (every one NaN, which only a GPU fault produces) the answer is `None`. A `top_k` of
     /// `usize::MAX` (what the server passes for `top_k: 0`, "off") makes every token a candidate.
-    pub fn sample(&mut self, logits: &[f32]) -> Option<u32> {
+    pub fn sample(&mut self, logits: &[f32]) -> Option<u32> { self.sample_counting(logits).0 }
+
+    /// `sample`, and how many logits of the row were NaN.
+    fn sample_counting(&mut self, logits: &[f32]) -> (Option<u32>, usize) {
+        let mut nan = 0usize;
         // top-k on raw logits (softcap is monotonic, so the order is the same)
         let k = self.top_k.min(logits.len());
         self.cand.clear();
         if k >= logits.len() {
             // every token is a candidate: no selection loop
             self.cand.extend(logits.iter().enumerate().filter(|(_, x)| !x.is_nan()).map(|(i, &x)| (x.clamp(f32::MIN, f32::MAX), i as u32)));
+            nan = logits.len() - self.cand.len();
         } else {
             let mut floor = f32::NEG_INFINITY;
             for (i, &x) in logits.iter().enumerate() {
-                if x.is_nan() { continue; }
+                if x.is_nan() { nan += 1; continue; }
                 let x = x.clamp(f32::MIN, f32::MAX);
                 if x <= floor && self.cand.len() == k { continue; }
                 if self.cand.len() < k {
@@ -123,7 +136,7 @@ impl Sampler {
                 }
             }
         }
-        if self.cand.is_empty() { return None; }
+        if self.cand.is_empty() { return (None, nan); }
         sort_desc(&mut self.cand, &mut self.scratch);
         let c = self.softcap;
         let t = self.temp.max(GREEDY_BELOW);
@@ -143,8 +156,18 @@ impl Sampler {
         let mut pick = self.cand[n - 1].1;
         for i in 0..n { r -= p[i]; if r <= 0.0 { pick = self.cand[i].1; break; } }
         self.weights = p;
-        Some(pick)
+        (Some(pick), nan)
     }
+}
+
+fn nan_fault(nan: usize, len: usize) -> ! {
+    crate::metal::fatal(&format!("sampler: {nan} of {len} logits are NaN (a GPU fault); refusing to guess a token"))
+}
+
+/// Abort (`metal::fatal`) if any logit of the row is NaN. For the paths that read a row without sampling it on the CPU.
+pub fn abort_on_nan(logits: &[f32]) {
+    let nan = logits.iter().filter(|x| x.is_nan()).count();
+    if nan > 0 { nan_fault(nan, logits.len()); }
 }
 
 #[cfg(test)]
@@ -180,12 +203,35 @@ mod tests {
     }
 
     #[test]
-    fn sample_or_abort_aborts_on_an_all_nan_row_and_not_on_a_usable_one() {
-        crate::metal::induce::assert_aborts("sampler::tests::sample_or_abort_aborts_on_an_all_nan_row_and_not_on_a_usable_one", || {
+    fn sample_or_abort_aborts_on_an_all_nan_row_and_draws_from_a_clean_one() {
+        crate::metal::induce::assert_aborts("sampler::tests::sample_or_abort_aborts_on_an_all_nan_row_and_draws_from_a_clean_one", || {
             let mut s = Sampler::new(1.0, 64, 0.95, 0.0, 1);
-            assert!(s.sample_or_abort(&[1.0, f32::NAN, 2.0]) != 1, "a usable row is drawn from");
+            assert!(s.sample_or_abort(&[1.0, 5.0, 2.0]) < 3, "a clean row is drawn from");
             s.sample_or_abort(&[f32::NAN; 4]);
-        }, "every logit is NaN");
+        }, "4 of 4 logits are NaN");
+    }
+
+    /// One NaN among usable logits, with the cut off and with a small cut (the two selection paths).
+    #[test]
+    fn sample_or_abort_aborts_on_a_single_nan_with_top_k_off() {
+        crate::metal::induce::assert_aborts("sampler::tests::sample_or_abort_aborts_on_a_single_nan_with_top_k_off", || {
+            Sampler::new(1.0, usize::MAX, 1.0, 0.0, 1).sample_or_abort(&[1.0, f32::NAN, 3.0, 2.0]);
+        }, "1 of 4 logits are NaN");
+    }
+
+    #[test]
+    fn sample_or_abort_aborts_on_a_single_nan_under_a_small_top_k() {
+        crate::metal::induce::assert_aborts("sampler::tests::sample_or_abort_aborts_on_a_single_nan_under_a_small_top_k", || {
+            Sampler::new(1.0, 2, 1.0, 0.0, 1).sample_or_abort(&[1.0, f32::NAN, 3.0, 2.0]);
+        }, "1 of 4 logits are NaN");
+    }
+
+    #[test]
+    fn abort_on_nan_aborts_on_one_nan_and_passes_a_clean_row() {
+        crate::metal::induce::assert_aborts("sampler::tests::abort_on_nan_aborts_on_one_nan_and_passes_a_clean_row", || {
+            abort_on_nan(&[0.0, f32::INFINITY, f32::NEG_INFINITY]);
+            abort_on_nan(&[0.0, f32::NAN]);
+        }, "1 of 2 logits are NaN");
     }
 
     #[test]

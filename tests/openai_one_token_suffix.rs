@@ -42,8 +42,8 @@ fn a_one_token_suffix_on_the_fallback_prefill_gives_a_cold_prefills_logits() {
 fn one_token_suffix(allow_hgemm: bool) {
     let path = common::gguf();
     let eng = Engine::load_opts(&path, 4096, false, allow_hgemm);
-    if !allow_hgemm { assert!(!eng.hgemm, "load_opts(.., false) must leave the fp16 tensor prefill off"); }
-    eprintln!("prefill path: {}", if eng.hgemm { "fp16 tensor" } else { "fallback" });
+    if !allow_hgemm { assert!(!eng.hgemm(), "load_opts(.., false) must leave the fp16 tensor prefill off"); }
+    eprintln!("prefill path: {}", if eng.hgemm() { "fp16 tensor" } else { "fallback" });
     let tk: SharedTokenizer = Arc::new(OnceLock::new());
     let _ = tk.set(Tokenizer::load(&eng.g));
     let mut ctx = EngineCtx::new(eng, tk);
