@@ -18,13 +18,12 @@
 //! first, by evicting the oldest. "Used" means parked: an entry's place in the order is when its conversation last
 //! gave up the live slot, and taking an entry out (a swap-in) is not a use of what is left.
 //!
-//! Weak entries (bead 2k83). qwen-code sends side requests (compression, a forked agent, a recap) that share nothing
-//! with the main conversation, and a client that rewrites its early history leaves a stale context behind. Parking
-//! them in plain LRU order would push a live main conversation out for a context that will not be resumed (a 60 to 90
-//! second re-prefill for the main). So an entry is weak when its conversation was served once or looks stale
-//! (`STALE_SHARE_TOKENS`): weak entries go first when room is needed, and a weak context is parked only if weak
-//! entries alone can make the room (`park_skip ... reason=would_evict` otherwise). A context served twice or more is
-//! strong, and the order among strong ones is the LRU as before.
+//! Weak entries (bead 2k83; the rules are in `prefix.rs`, "Weak and strong"). qwen-code sends side requests
+//! (compression, a forked agent, a recap) that share nothing with the main conversation, and a client that rewrites its
+//! early history leaves a stale context behind. Parking them in plain LRU order would push a live main conversation out
+//! for a context that will not be resumed (a 60 to 90 second re-prefill for the main). Weak entries go first when room
+//! is needed, and a weak context is parked only if weak entries alone can make the room. Strong entries are the LRU as
+//! before and never age.
 
 use super::engine_api::{KvCopy, SnapshotInfo};
 use std::collections::VecDeque;
@@ -60,6 +59,9 @@ pub struct Parked<S> {
     /// How many requests the conversation had been served when it was parked (1 for a context that was only ever
     /// prefilled once).
     pub turns: usize,
+    /// The conversation had been swapped in from the store at least once: it has been seen to alternate with another,
+    /// which a side agent that runs once and ends never does.
+    pub resumed: bool,
     /// Parked on weak terms (bead 2k83): a context that was served once (a side request: a recap, a title, a
     /// compression call) or that looks like the stale pre-rewrite version of the live conversation. A weak entry is
     /// evicted before any other, and never evicts a strong one to get in.
@@ -166,6 +168,7 @@ mod tests {
             tip: Sz(10),
             cks: (0..cks).map(|i| Checkpoint { pos: i, snap: Sz(10) }).collect(),
             turns: 2,
+            resumed: false,
             weak: false,
         }
     }
