@@ -3,7 +3,7 @@ use inkling::engine::{self, Engine};
 use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
 use inkling::openai::{convert, engine_api as openai_engine, launch as openai_launch, render, server as openai_server};
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
-use inkling::sampler::{top_k_from_flag, Sampler};
+use inkling::sampler::{top_k_capped, Sampler};
 use inkling::session::{Renderer, Session};
 use inkling::tokenizer::Tokenizer;
 use inkling::metal::CmdBufWait;
@@ -236,7 +236,7 @@ fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x }
 
 /// The sampler of `run` and `chat`. `--top-k 0` turns the cut off, as a `top_k` of 0 does on `serve-openai`.
 fn run_sampler(o: &Opts, softcap: f32) -> Sampler {
-    Sampler::new(o.temp, top_k_from_flag(o.top_k as u64), o.top_p, softcap, o.seed)
+    Sampler::new(o.temp, top_k_capped(o.top_k as u64, usize::MAX), o.top_p, softcap, o.seed)
 }
 
 /// The GPU sampler's settings for the batch modes (`run-batch`, `bench-batch`, `prof-batch`). `--top-k 0` is off, which
@@ -247,7 +247,7 @@ fn sample_cfg(o: &Opts) -> SampleCfg {
 
 /// The sampler of `run-multistream`. `--top-k 0` is off, which there means the 128 candidates its sampler keeps.
 fn ms_sampler(o: &Opts, temp: f32) -> MsSamplerCfg {
-    MsSamplerCfg::new(temp, top_k_from_flag(o.top_k as u64), o.top_p, o.silence_penalty, o.seed)
+    MsSamplerCfg::new(temp, top_k_capped(o.top_k as u64, MsSamplerCfg::TOP_K_MAX), o.top_p, o.silence_penalty, o.seed)
 }
 
 fn run(o: &Opts) {
@@ -1451,10 +1451,10 @@ mod tests {
         assert_eq!(run_sampler(&zero, 0.0).top_k, usize::MAX);
         assert_eq!(run_sampler(&forty, 0.0).top_k, 40);
         // the batch modes: the GPU sampler's most (64), for the kernels and for the first token's CPU sampler alike
-        assert_eq!(sample_cfg(&zero).gpu_top_k(), inkling::batch::GPU_TOP_K_MAX);
-        assert_eq!(sample_cfg(&forty).gpu_top_k(), 40);
-        assert_eq!(sample_cfg(&off(&["--top-k", "1"])).gpu_top_k(), 1);
-        assert_eq!(sample_cfg(&off(&["--top-k", "500"])).gpu_top_k(), inkling::batch::GPU_TOP_K_MAX);
+        assert_eq!(sample_cfg(&zero).top_k, inkling::batch::GPU_TOP_K_MAX);
+        assert_eq!(sample_cfg(&forty).top_k, 40);
+        assert_eq!(sample_cfg(&off(&["--top-k", "1"])).top_k, 1);
+        assert_eq!(sample_cfg(&off(&["--top-k", "500"])).top_k, inkling::batch::GPU_TOP_K_MAX);
         // run-multistream: its sampler's most (128) over the whole vocabulary
         assert_eq!(ms_sampler(&zero, 1.0).cut(200_000), 128);
         assert_eq!(ms_sampler(&forty, 1.0).cut(200_000), 40);

@@ -7,11 +7,14 @@ pub const GREEDY_BELOW: f32 = 1e-6;
 /// Logits and scaled logits are kept inside this, so differences and `exp` stay finite.
 const FINITE: f32 = 1e30;
 
-/// A top-k as a client or a flag gives it: 0 turns the cut off (every token stays a candidate), as in llama.cpp.
-/// `serve-openai` (`Sampling::for_request`) and `run` / `chat` (`--top-k`) both read it through here, so one value
-/// means one thing on both. `Sampler::new` itself takes the cut already resolved (it clamps 0 to 1).
-pub fn top_k_from_flag(k: u64) -> usize {
-    if k == 0 { usize::MAX } else { usize::try_from(k).unwrap_or(usize::MAX) }
+/// A top-k as a client or a flag gives it, held to `cap` (the most candidates the consumer keeps; `usize::MAX` for one
+/// with no limit): 0 turns the cut off, as in llama.cpp, which is every candidate the consumer keeps, so `cap`; anything
+/// else is held to `1..=cap`. Every reader of a top-k flag or request field (`serve-openai`, `run` / `chat`, the batch
+/// modes, multistream, the persona and web-UI servers) goes through here, so one value means one thing on all of them.
+/// `Sampler::new` itself takes the cut already resolved (it clamps 0 to 1).
+pub fn top_k_capped(flag: u64, cap: usize) -> usize {
+    let k = if flag == 0 { usize::MAX } else { usize::try_from(flag).unwrap_or(usize::MAX) };
+    k.clamp(1, cap.max(1))
 }
 
 /// Below this many candidates `sort_desc` uses the comparison sort: the counting passes cost more than they save.
@@ -218,17 +221,20 @@ mod tests {
     }
 
     #[test]
-    fn a_top_k_flag_of_zero_is_off_and_anything_else_is_the_cut() {
-        assert_eq!(top_k_from_flag(0), usize::MAX);
-        assert_eq!(top_k_from_flag(1), 1);
-        assert_eq!(top_k_from_flag(64), 64);
-        assert_eq!(top_k_from_flag(u64::MAX), usize::MAX);
+    fn a_top_k_flag_of_zero_is_off_and_anything_else_is_the_cut_held_to_the_cap() {
+        for (cap, want) in [(usize::MAX, [usize::MAX, 1, 64, usize::MAX]), (64, [64, 1, 64, 64]), (128, [128, 1, 64, 128]), (512, [512, 1, 64, 512])] {
+            let got = [0u64, 1, 64, u64::MAX].map(|flag| top_k_capped(flag, cap));
+            assert_eq!(got, want, "cap {cap}");
+        }
+        assert_eq!(top_k_capped(40, 128), 40);
+        assert_eq!(top_k_capped(5000, 128), 128);
+        assert_eq!(top_k_capped(7, 0), 1, "a cap of 0 still keeps one candidate");
         // through a sampler: 0 reaches every token, 1 is the argmax
         let logits = [0.0f32; 5];
-        let mut off = Sampler::new(1.0, top_k_from_flag(0), 1.0, 0.0, 5);
+        let mut off = Sampler::new(1.0, top_k_capped(0, usize::MAX), 1.0, 0.0, 5);
         let seen: std::collections::BTreeSet<u32> = draws(&mut off, &logits, 400).into_iter().collect();
         assert_eq!(seen.len(), 5, "{seen:?}");
-        let mut one = Sampler::new(1.0, top_k_from_flag(1), 1.0, 0.0, 5);
+        let mut one = Sampler::new(1.0, top_k_capped(1, usize::MAX), 1.0, 0.0, 5);
         assert_eq!(draws(&mut one, &[1.0, 3.0, 2.0], 50), vec![1; 50]);
     }
 

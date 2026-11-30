@@ -1004,6 +1004,9 @@ pub struct MsSamplerCfg {
 }
 
 impl MsSamplerCfg {
+    /// Most candidates this sampler keeps.
+    pub const TOP_K_MAX: usize = 128;
+
     pub fn new(temp: f32, top_k: usize, top_p: f32, silence_penalty: f32, seed: u64) -> Self {
         Self {
             temp,
@@ -1016,9 +1019,9 @@ impl MsSamplerCfg {
     }
 
     /// How many candidates the top-k keeps over `n` logits: the cut (`usize::MAX` is "off", see
-    /// `sampler::top_k_from_flag`), held to this sampler's most, 128.
+    /// `sampler::top_k_capped`), held to this sampler's most, `TOP_K_MAX`.
     pub fn cut(&self, n: usize) -> usize {
-        self.top_k.min(n).min(128)
+        self.top_k.min(n).min(Self::TOP_K_MAX)
     }
 
     fn next_f32(&mut self) -> f32 {
