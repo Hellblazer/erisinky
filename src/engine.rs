@@ -3318,4 +3318,92 @@ mod accum_layout_tests {
             }
         }
     }
+
+    /// The fp16 GEMM must accumulate in f32 on this GPU's matmul2d lowering (the M1-M4 pair layout included) at the model's
+    /// real K. Inputs are exact in half and bf16, so f64 is an exact reference: f32 accumulation lands within ~1e-7 of it,
+    /// half accumulation near 1e-3. (bead qwen-coprocessor-stack-rdm2: rules out reduced-precision accumulation as the
+    /// cause of the pair path's larger G1b KL.)
+    #[test]
+    fn fp16_gemm_accumulates_in_f32() {
+        let gpu = Gpu::new(&gpu_src(false), &[]);
+        let pair = probe_gpu_layout(&gpu) == AccumLayout::Pair;
+        let dummy_pb = gpu.buffer(4096);
+        let mut s = 0x1234_5678u64;
+        let mut rnd = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 33) as u32 };
+        let (t, rows, k) = (131usize, 128usize, E);
+        let row_bytes = k * 2;
+        let buf_w = gpu.buffer(rows * row_bytes);
+        let mut wf = vec![0f32; rows * k];
+        unsafe {
+            let wp = buf_w.contents().as_ptr() as *mut u16;
+            for i in 0..rows * k { let v = ((rnd() % 255) as i32 - 127) as f32 / 128.0; wf[i] = v; *wp.add(i) = make_bf16(v); }
+        }
+        let xh_off = (t * k) as u32;
+        let ref_off = xh_off + (t * k).div_ceil(2) as u32;
+        let got_off = ref_off + (t * rows) as u32;
+        let buf_a = gpu.buffer((got_off as usize + t * rows) * 4);
+        let mut xf = vec![0f32; t * k];
+        unsafe {
+            let af = buf_a.contents().as_ptr() as *mut f32;
+            let ah = af.add(xh_off as usize) as *mut u16;
+            for i in 0..t * k { let v = ((rnd() % 2047) as i32 - 1023) as f32 / 1024.0; xf[i] = v; *af.add(i) = v; *ah.add(i) = f32_to_f16(v); }
+        }
+        let mut ga = GemmArgs { nseg: 1, t: t as u32, ..Default::default() };
+        ga.seg[0] = GSeg { w_lo: 0, w_hi: 0, row_bytes: row_bytes as u32, wtype: 30, nrows: rows as u32, k: k as u32,
+                           tile_start: 0, in_off: 0, out_off: ref_off, ldo: rows as u32, wsrc: 0, in2: 0 };
+        let mut ha = GemmHArgs { nseg: 1, t: t as u32, ..Default::default() };
+        ha.seg[0] = HSeg { w_lo: 0, w_hi: 0, row_bytes: row_bytes as u32, wtype: 30, nrows: rows as u32, k: k as u32,
+                           tile_start: 0, xh_off, out_off: got_off, ldo: rows as u32, wsrc: 0, hout: 0 };
+        let sg_name = if pair { "k_gemm_sg8_p" } else { "k_gemm_sg8" };
+        let cb = gpu.cmd();
+        let e = Enc::new(&cb);
+        e.buf(&buf_w, 0, 0); e.buf(&dummy_pb, 0, 1); e.buf(&buf_a, 0, 2);
+        e.pso(&gpu.pso("k_gemm_t")); e.bytes(&ga, 5);
+        e.dispatch((rows / 64, t.div_ceil(32), 1), 128);
+        e.barrier();
+        e.pso(&gpu.pso(sg_name)); e.bytes(&ha, 5);
+        e.dispatch((t.div_ceil(128), rows / 64, 1), 256);
+        e.end(); cb.commit(); cb.wait_ok();
+        let (mut e_t, mut e_sg) = (0f64, 0f64);
+        unsafe {
+            let af = buf_a.contents().as_ptr() as *const f32;
+            for tok in 0..t { for r in 0..rows {
+                let (mut acc, mut l1) = (0f64, 0f64);
+                for kk in 0..k { let p = xf[tok * k + kk] as f64 * wf[r * k + kk] as f64; acc += p; l1 += p.abs(); }
+                e_t = e_t.max((*af.add(ref_off as usize + tok * rows + r) as f64 - acc).abs() / l1);
+                e_sg = e_sg.max((*af.add(got_off as usize + tok * rows + r) as f64 - acc).abs() / l1);
+            } }
+        }
+        assert!(e_t <= 1e-6, "k_gemm_t relative error {e_t:.3e} at K={k}");
+        assert!(e_sg <= 1e-6, "{sg_name} relative error {e_sg:.3e} at K={k}: not f32 accumulation");
+    }
+
+    /// k_attn_h computes the relative-position bias with a float x float matmul2d (k_attn_bt uses an ALU dot product).
+    /// It must keep f32 precision on this GPU's lowering: full-mantissa inputs, worst error relative to sum |r_i b_i|.
+    #[test]
+    fn attn_bias_tensor_op_is_f32() {
+        let gpu = Gpu::new(&gpu_src(false), &[]);
+        let (aq, ag) = (32usize, 96usize);
+        let out_off = ((aq + ag) * NREL) as u32;
+        let buf = gpu.buffer((out_off as usize + aq * ag) * 4);
+        let mut s = 0x9e37_79b9u64;
+        let mut rnd = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((s >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0 };
+        let v: Vec<f32> = (0..(aq + ag) * NREL).map(|_| rnd() as f32).collect();
+        unsafe { let p = buf.contents().as_ptr() as *mut f32; for (i, x) in v.iter().enumerate() { *p.add(i) = *x; } }
+        let cb = gpu.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&gpu.pso("k_probe_attn_bias")); e.buf(&buf, 0, 2); e.bytes(&out_off, 5);
+        e.dispatch((1, 1, 1), 256);
+        e.end(); cb.commit(); cb.wait_ok();
+        let mut worst = 0f64;
+        unsafe {
+            let p = buf.contents().as_ptr() as *const f32;
+            for j in 0..aq { for c in 0..ag {
+                let (mut acc, mut l1) = (0f64, 0f64);
+                for r in 0..NREL { let x = v[j * NREL + r] as f64 * v[(aq + c) * NREL + r] as f64; acc += x; l1 += x.abs(); }
+                worst = worst.max((*p.add(out_off as usize + j * ag + c) as f64 - acc).abs() / l1);
+            } }
+        }
+        assert!(worst <= 1e-5, "attention bias tensor op relative error {worst:.3e}: not f32");
+    }
 }
