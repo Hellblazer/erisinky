@@ -1034,7 +1034,7 @@ impl MoEOptBench {
 /// Directly benchmark 6-class MoE router (`k_moe_route6` + `k_moe_dir_gu/dn_dyn4/8` + `k_moe_sg1/2/4/8`)
 /// + FP16 `CS_POOL` vs baseline 4-class MoE (`k_moe_route4` + FP32 `CS_POOL`) across `batches`.
 pub fn run_bench_moe_opt(eng: &Engine, batches: &[usize], max_mem_gb: Option<f64>) {
-    assert!(eng.hgemm, "run_bench_moe_opt requires M5 fp16 tensor path (hgemm)");
+    assert!(eng.quad_hgemm(), "run_bench_moe_opt requires M5 fp16 tensor path (hgemm)");
     let max_mem = BatchEngine::safe_mem_limit(eng, max_mem_gb);
     let ctx_pos = 63usize; // 2 pages/seq (keeps focus sharply on MoE + FP16 CS, tiny KV RAM!)
     let full_pt_stride = 4usize;
@@ -2497,7 +2497,7 @@ impl<'a> Kv256kPool<'a> {
     }
 
     pub fn try_new(eng: &'a Engine, mut cfg: Kv256kConfig) -> Result<Self, String> {
-        assert!(eng.hgemm, "Kv256kPool requires M5 fp16 tensor path");
+        assert!(eng.quad_hgemm(), "Kv256kPool requires M5 fp16 tensor path");
         assert!(cfg.page_toks == 64 || cfg.page_toks == 128, "page_toks must be 64 or 128");
         assert!(matches!(cfg.kv_bits, 4 | 3 | 33 | 2), "kv_bits must be 4, 3 (K3V2), 33 (KV3), or 2");
         cfg.max_active_batch = cfg.max_active_batch.max(1);
@@ -5354,7 +5354,7 @@ pub fn run_bench_256k(
     eng: &Engine, tk: &Tokenizer, n_instances: usize, ctx_len: usize,
     top_k_pages: usize, kv_bits: u32, max_mem_gb: Option<f64>,
 ) {
-    assert!(eng.hgemm, "run_bench_256k requires M5 fp16 tensor path");
+    assert!(eng.quad_hgemm(), "run_bench_256k requires M5 fp16 tensor path");
     let kv_bits = match kv_bits {
         4 | 3 | 33 | 2 => kv_bits,
         _ => 3, // default to winning WHT-K3V2 recipe
@@ -7685,7 +7685,7 @@ mod checked_tests {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());     // `inject` is process-global
         let path = std::env::var("INK_TEST_MODEL").expect("set INK_TEST_MODEL to the Inkling-2-Mini GGUF");
         let eng = Engine::load(&path, 1024);
-        assert!(eng.hgemm, "the Kv256kPool needs the M5 fp16 tensor path, which this device lacks");
+        assert!(eng.quad_hgemm(), "the Kv256kPool needs the M5 fp16 tensor path, which this device lacks");
         eng.reserve(256, false);
 
         let mut pool = Kv256kPool::try_new(&eng, pool_cfg()).expect("pool");
@@ -7921,7 +7921,7 @@ mod checked_tests {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = std::env::var("INK_TEST_MODEL").expect("set INK_TEST_MODEL to the Inkling-2-Mini GGUF");
         let eng = Engine::load(&path, 1024);
-        assert!(eng.hgemm, "the Kv256kPool needs the M5 fp16 tensor path, which this device lacks");
+        assert!(eng.quad_hgemm(), "the Kv256kPool needs the M5 fp16 tensor path, which this device lacks");
         eng.reserve(1024, false);
         let mut pool = Kv256kPool::try_new(&eng, pool_cfg()).expect("pool");
         let base = books(&pool);

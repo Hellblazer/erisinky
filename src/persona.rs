@@ -991,7 +991,7 @@ pub fn run_persona_check(model: &str, eris_path: &str, ziz_path: &str, ctx: usiz
         }
         println!("[Struct check] '{}': max|trained - base_gguf| = {:.5} (in {})", ad.name, worst.0, worst.1);
     }
-    eng.attach_persona(PersonaHook::new(&eng, ad0, ad1));
+    eng.attach_persona(PersonaHook::new(&eng, ad0, ad1)).unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
 
     // Base pf vs dec reference
     eng.set_persona_blend(0.0, 0.0, PersonaParts::All);
@@ -1366,7 +1366,7 @@ pub fn run_persona_serve(
         .unwrap_or(model)
         .to_string();
 
-    eng.attach_persona(PersonaHook::new(&eng, ad0, ad1));
+    eng.attach_persona(PersonaHook::new(&eng, ad0, ad1)).unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
 
     let contexts_json = if !contexts_path.is_empty() && Path::new(contexts_path).exists() {
         std::fs::read_to_string(contexts_path).unwrap_or_else(|_| "[]".to_string())

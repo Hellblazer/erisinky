@@ -604,9 +604,11 @@ kernel void kg_mode(device const uchar * W [[buffer(0)]], device float * A [[buf
         threadgroup_barrier(mem_flags::mem_threadgroup);
         buf ^= 1;
     }
-    for (short q = 0; q < 8; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
-        *(device float4 *) (A + S.out_off + (ulong) (t0 + ix[1]) * S.ldo + r0 + ix[0]) = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
+    for (short i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            const auto ix = cT.get_multidimensional_index(i);
+            A[S.out_off + (ulong) (t0 + ix[1]) * S.ldo + r0 + ix[0]] = float(cT[i]);
+        }
     }
 }
 template [[host_name("kgmode_0_0")]] kernel void kg_mode<0, 0>(device const uchar *, device float *, constant GSeg &, constant uint &, uint2, ushort, ushort);
@@ -928,3 +930,17 @@ template [[host_name("kb_dir2_dn_8")]] kernel void kb_dir2_dn<8>(device const uc
 
 
 
+
+// precision probe for k_attn_h's relative-bias op (float R x float B^T through matmul2d, as the attention kernel runs it):
+// A[0, AQ*NREL) = R [AQ][NREL], then B [AG][NREL]; G [AQ][AG] (row-major) lands at out_off. One threadgroup of 256 threads.
+kernel void k_probe_attn_bias(device float * A [[buffer(2)]], constant uint & out_off [[buffer(5)]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup float G[AQ * AG];
+    auto tr = tensor(A, dextents<int32_t, 2>(NREL, AQ), array<int, 2>({1, NREL}));
+    auto tb = tensor(A + AQ * NREL, dextents<int32_t, 2>(NREL, AG), array<int, 2>({1, NREL}));
+    auto tg = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(G, dextents<int32_t, 2>(AG, AQ));
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(AQ, AG, NREL, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+                              execution_simdgroups<8>> mm_g;
+    auto cg = mm_g.template get_destination_cooperative_tensor<decltype(tr), decltype(tb), float>(); mm_g.run(tr, tb, cg); cg.store(tg);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < AQ * AG; i += 256) A[out_off + i] = G[i];
+}

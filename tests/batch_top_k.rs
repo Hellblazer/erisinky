@@ -31,13 +31,14 @@ fn draw(eng: &Engine, tk: &Tokenizer, top_k_flag: u64, seed: u64, shared: bool) 
 }
 
 #[test]
-#[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf>, Metal and the M5 fp16 tensor path (fails by design on an M4 until the pair-layout hgemm path lands)"]
+#[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf>, Metal and the M5 fp16 tensor path with the quad accumulator layout (fails by design on M1-M4)"]
 fn top_k_zero_in_the_batch_modes_is_the_gpu_samplers_most_for_the_first_token_too() {
     let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
     let eng = Engine::load_with(&path, 4096, false);
-    // the batch engine needs the M5 fp16 tensor path (an M4 until the pair-layout hgemm path lands); on anything else this
-    // test cannot say anything, so it says so loudly instead of passing (`SampleCfg::first_token_sampler`'s cut is also a unit test in batch.rs)
-    assert!(eng.hgemm, "this machine has no fp16 tensor path (M5): the batch engine cannot run here");
+    // the batch engine needs the M5 fp16 tensor path with the quad accumulator layout (M1-M4 have the pair layout, which
+    // the batch kernels do not support); on anything else this test cannot say anything, so it says so loudly instead of
+    // passing (`SampleCfg::first_token_sampler`'s cut is also a unit test in batch.rs)
+    assert!(eng.quad_hgemm(), "this machine has no M5 fp16 tensor path (quad layout): the batch engine cannot run here");
     let tk = Tokenizer::load(&eng.g);
     let mut differs_from_top_one = false;
     for shared in [false, true] {
