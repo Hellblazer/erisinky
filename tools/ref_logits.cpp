@@ -1,7 +1,7 @@
 // Reference oracle: run llama.cpp on a prompt one token at a time (greedy), dump token ids + full logits.
 // usage: ref_logits model.gguf "prompt" n_gen out_prefix [batch=0|1]
 // env: REF_CTX=n  context size (default 4096); REF_LAST=n  write logits only for the last n fed tokens (all by default;
-//      n must be at least n_gen + 1). `inkling check --ref` aligns a trimmed dump to the end of the token list.
+//      n must be at least n_gen + 1). `phlegethon check --ref` aligns a trimmed dump to the end of the token list.
 //      With fewer outputs llama.cpp runs a slightly different graph: on the 2,379-token G1b prompt the 25 trimmed rows
 //      differ from the full dump's by at most 0.0055 in a logit and a KL that rounds to 0 (unset, the dump is unchanged).
 #include "llama.h"

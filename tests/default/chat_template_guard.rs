@@ -6,8 +6,8 @@
 //! * The built binary is run on a GGUF with another template and must refuse before it binds a port or loads a model,
 //!   so deleting the call in `run_serve_openai` fails.
 
-use inkling::openai::launch::{check_template_hash, VALIDATED_TEMPLATE_SHA256};
-use inkling::openai::sha256::sha256_hex;
+use phlegethon::openai::launch::{check_template_hash, VALIDATED_TEMPLATE_SHA256};
+use phlegethon::openai::sha256::sha256_hex;
 use std::process::Command;
 
 const T: &[u8] = include_bytes!("../fixtures/g1a/chat-template-T.jinja");
@@ -44,7 +44,7 @@ fn gguf_with(template: Option<&str>) -> std::path::PathBuf {
     b.extend_from_slice(&s(k));
     b.extend_from_slice(&8u32.to_le_bytes());
     b.extend_from_slice(&s(v));
-    let p = std::env::temp_dir().join(format!("inkling-guard-bin-{}-{}.gguf", std::process::id(), template.is_some()));
+    let p = std::env::temp_dir().join(format!("phlegethon-guard-bin-{}-{}.gguf", std::process::id(), template.is_some()));
     std::fs::write(&p, b).unwrap();
     p
 }
@@ -53,14 +53,14 @@ fn gguf_with(template: Option<&str>) -> std::path::PathBuf {
 fn serve_openai_refuses_a_gguf_with_another_template_before_binding_or_loading() {
     for template in [Some("{{ bos_token }}another template"), None] {
         let p = gguf_with(template);
-        let out = Command::new(env!("CARGO_BIN_EXE_inkling"))
+        let out = Command::new(env!("CARGO_BIN_EXE_phlegethon"))
             .args(["serve-openai", "-m", p.to_str().unwrap(), "--port", "0"])
             .output()
             .unwrap();
         let _ = std::fs::remove_file(&p);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "stderr: {err}");
-        assert!(err.contains("[inkling] error:") && err.contains("template T") && err.contains("G1a validated"), "{err}");
+        assert!(err.contains("[phlegethon] error:") && err.contains("template T") && err.contains("G1a validated"), "{err}");
         assert!(err.contains(VALIDATED_TEMPLATE_SHA256), "the pinned hash is named: {err}");
         if let Some(t) = template {
             assert!(err.contains(&sha256_hex(t.as_bytes())), "the GGUF's own hash is named: {err}");

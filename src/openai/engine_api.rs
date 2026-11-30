@@ -688,7 +688,7 @@ pub struct RealEngine {
 impl RealEngine {
     /// Build the tokenizer from the engine's GGUF, publish it in `tk` (the connection threads tokenize through it), and
     /// size the window ring to its final size so a snapshot's buffers keep their length for the life of the process.
-    /// Request lines go to stderr as `[inkling] <line>`, and so do the park, swap, evict and pin lines.
+    /// Request lines go to stderr as `[phlegethon] <line>`, and so do the park, swap, evict and pin lines.
     pub fn new(eng: Engine, tk: SharedTokenizer, opts: RealOptions) -> Result<RealEngine, String> {
         let tokenizer = Tokenizer::load(&eng.g);
         let specials = Specials::from_tokenizer(&tokenizer)?;
@@ -701,11 +701,11 @@ impl RealEngine {
         Ok(RealEngine {
             ctx: EngineCtx::new(eng, tk),
             specials,
-            cache: PrefixCache::new(|l| eprintln!("[inkling] {l}")).with_parking(opts.park_bytes).with_pin(opts.pin_head),
+            cache: PrefixCache::new(|l| eprintln!("[phlegethon] {l}")).with_parking(opts.park_bytes).with_pin(opts.pin_head),
             opts,
             next_id: 0,
             malformed_total: 0,
-            log: Box::new(|l| eprintln!("[inkling] {l}")),
+            log: Box::new(|l| eprintln!("[phlegethon] {l}")),
         })
     }
 
@@ -788,7 +788,7 @@ impl EngineApi for RealEngine {
             ctx.logits_at = Some(n_past);
             if let Some(path) = &self.opts.token_log {
                 if let Err(e) = append_token_log(path, token_log_ids(&tokens, stopped_on_eos)) {
-                    eprintln!("[inkling] WARN token log {path}: {e}");
+                    eprintln!("[phlegethon] WARN token log {path}: {e}");
                 }
             }
             Decoded { sampled, tokens, n_past, finish, decode_secs, cancelled, malformed_calls }
@@ -907,7 +907,7 @@ mod real_tests {
     fn a_token_log_line_is_the_ids_separated_by_spaces_and_files_are_appended_to() {
         assert_eq!(token_line(&[1, 22, 333]), "1 22 333");
         assert_eq!(token_line(&[]), "");
-        let dir = std::env::temp_dir().join(format!("inkling-tokenlog-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("phlegethon-tokenlog-{}", std::process::id()));
         let _ = std::fs::remove_file(&dir);
         let p = dir.to_str().unwrap();
         append_token_log(p, &[1, 2]).unwrap();

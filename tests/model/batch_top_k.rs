@@ -9,10 +9,10 @@
 //! vacuous.
 
 use crate::rig::load_engine;
-use inkling::batch::{self, BatchEngine, SampleCfg};
-use inkling::engine::Engine;
-use inkling::openai::testing::has_quad;
-use inkling::tokenizer::Tokenizer;
+use phlegethon::batch::{self, BatchEngine, SampleCfg};
+use phlegethon::engine::Engine;
+use phlegethon::openai::testing::has_quad;
+use phlegethon::tokenizer::Tokenizer;
 
 fn draw(eng: &Engine, tk: &Tokenizer, top_k_flag: u64, seed: u64, shared: bool) -> Vec<Vec<u32>> {
     let sample = Some(SampleCfg::from_flags(1.5, top_k_flag, 1.0, seed));

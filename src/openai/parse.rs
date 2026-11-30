@@ -219,7 +219,7 @@ impl OutputParser {
     }
 
     fn warn(&mut self, msg: String) {
-        eprintln!("[inkling] WARN openai output: {msg}");
+        eprintln!("[phlegethon] WARN openai output: {msg}");
         self.warnings.push(msg);
     }
 

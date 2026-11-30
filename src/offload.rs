@@ -2822,7 +2822,7 @@ pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
     let safe_total_cap = BatchEngine::safe_mem_limit(eng, max_mem_gb);
     println!("================================================================================");
     println!(
-        "inkling F_NOCACHE Disk Expert Offloader Benchmark | kv={} | mem_cap={:.2} GiB | policies={:?}",
+        "phlegethon F_NOCACHE Disk Expert Offloader Benchmark | kv={} | mem_cap={:.2} GiB | policies={:?}",
         if eng.kv8 { "kv8" } else { "fp16" },
         safe_total_cap as f64 / (1u64 << 30) as f64,
         policies.iter().map(|p| p.name()).collect::<Vec<_>>(),

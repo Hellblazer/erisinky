@@ -1,4 +1,4 @@
-//! The request log line of `serve-openai`: one `key=value` line per request, on stderr as `[inkling] <line>`. External
+//! The request log line of `serve-openai`: one `key=value` line per request, on stderr as `[phlegethon] <line>`. External
 //! extractors read it, so the field set and order are fixed: every line, success or not, carries the same keys in the
 //! same order (`KEYS`), and a field a line cannot know is `-`.
 //!

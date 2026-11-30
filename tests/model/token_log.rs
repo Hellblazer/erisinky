@@ -1,6 +1,6 @@
 //! Does the next request re-tokenize to the ids the model generated?
 //!
-//! `tests/fixtures/token-log/turn_*.json` are real turns captured from `inkling serve-openai --token-log` (greedy and
+//! `tests/fixtures/token-log/turn_*.json` are real turns captured from `phlegethon serve-openai --token-log` (greedy and
 //! sampled, Inkling-2-Mini Q4_K_M): the request, the reply message exactly as the server sent it, and the ids of the
 //! token log line (the end-of-sampling token is not in it). The test sends the reply back as the assistant turn of the
 //! next request, the way qwen-code does, and compares the ids the renderer and tokenizer make for that turn with the
@@ -9,11 +9,11 @@
 //! show as a mismatch here; none did in the 4,022 sampled ids, which is evidence and not proof.
 
 use crate::common::{text_of, tokenizer};
-use inkling::json::{parse_json, JVal};
-use inkling::openai::convert::prompt_tokens;
-use inkling::openai::parse::to_json_compact;
-use inkling::openai::request::parse_chat_request;
-use inkling::tokenizer::Tokenizer;
+use phlegethon::json::{parse_json, JVal};
+use phlegethon::openai::convert::prompt_tokens;
+use phlegethon::openai::parse::to_json_compact;
+use phlegethon::openai::request::parse_chat_request;
+use phlegethon::tokenizer::Tokenizer;
 
 fn fixture(name: &str) -> JVal {
     let p = format!("{}/tests/fixtures/token-log/{name}.json", env!("CARGO_MANIFEST_DIR"));

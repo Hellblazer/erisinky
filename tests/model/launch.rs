@@ -3,16 +3,16 @@
 
 use crate::common::{gguf, text_of};
 use crate::rig::{load_engine, Collect};
-use inkling::openai::engine_api::{EngineApi, RealEngine};
-use inkling::openai::guard::{Prompt, PromptTokens};
-use inkling::openai::launch::{wire, LaunchOptions};
-use inkling::openai::request::parse_chat_request;
+use phlegethon::openai::engine_api::{EngineApi, RealEngine};
+use phlegethon::openai::guard::{Prompt, PromptTokens};
+use phlegethon::openai::launch::{wire, LaunchOptions};
+use phlegethon::openai::request::parse_chat_request;
 
 #[test]
 #[ignore = "needs INKLING_GGUF and Metal"]
 fn the_effort_flag_reaches_the_tokenized_prompt_and_the_token_log_gets_a_line_per_request() {
     let path = gguf();
-    let log = std::env::temp_dir().join(format!("inkling-launch-tokenlog-{}.txt", std::process::id()));
+    let log = std::env::temp_dir().join(format!("phlegethon-launch-tokenlog-{}.txt", std::process::id()));
     let _ = std::fs::remove_file(&log);
     let w = wire(&LaunchOptions {
         model: path.clone(),

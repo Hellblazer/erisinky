@@ -23,11 +23,11 @@
 //!
 //! Only the GGUF header is read; `Engine::load` is never called.
 
-use inkling::gguf::Gguf;
-use inkling::openai::convert::render_input;
-use inkling::openai::render::{segments_text, tokenize_segments};
-use inkling::openai::request::parse_chat_request;
-use inkling::tokenizer::Tokenizer;
+use phlegethon::gguf::Gguf;
+use phlegethon::openai::convert::render_input;
+use phlegethon::openai::render::{segments_text, tokenize_segments};
+use phlegethon::openai::request::parse_chat_request;
+use phlegethon::tokenizer::Tokenizer;
 use std::fs;
 use std::path::{Path, PathBuf};
 

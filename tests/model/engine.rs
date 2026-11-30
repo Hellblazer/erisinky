@@ -4,9 +4,9 @@
 
 use crate::common::{field, num};
 use crate::rig::{chat, Collect, Serve};
-use inkling::openai::engine_api::{EngineApi, JobSink};
-use inkling::openai::guard::Prompt;
-use inkling::openai::parse::{Delta, FinishReason};
+use phlegethon::openai::engine_api::{EngineApi, JobSink};
+use phlegethon::openai::guard::Prompt;
+use phlegethon::openai::parse::{Delta, FinishReason};
 
 /// Cancels once `after` deltas have arrived.
 struct Stopper {
@@ -113,7 +113,7 @@ fn the_real_engine_generates_reuses_prefixes_and_matches_a_cold_prefill() {
     assert_eq!(all.len(), 9, "run() x7 (cold, retry, reuse, cold again, two sampled, one after the cancel) + the cancelled one + the same-request: {all:?}");
     for l in &all {
         let keys: Vec<&str> = l.split(' ').map(|kv| kv.split_once('=').unwrap().0).collect();
-        assert_eq!(keys, inkling::openai::reqlog::KEYS, "{l}");
+        assert_eq!(keys, phlegethon::openai::reqlog::KEYS, "{l}");
         assert!(field(l, "ts").parse::<u64>().unwrap() > 1_700_000_000_000, "{l}");
     }
     // /health's counters are the same numbers the lines show

@@ -26,7 +26,7 @@
 # the table says (`want`: 0, or 1 for the negative control), prints every verdict line its row names (`;`-separated),
 # and prints no replay failure. A real arm also checks its own shape (the rollback happened, the swap or the pin restore
 # was served as intended) and a control fails when its arm's shape is wrong, so none of them can pass by running nothing.
-# Engines run one at a time: before each, no inkling, ref_logits or g1c_prefix_check process may be running.
+# Engines run one at a time: before each, no phlegethon, ref_logits or g1c_prefix_check process may be running.
 set -euo pipefail
 OUT=${1:?usage: tools/g1c_run.sh OUTDIR}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -51,7 +51,7 @@ if [ -z "${G1C_REPORT_ONLY:-}" ] && [ -z "${G1C_BIN:-}" ]; then
 fi
 
 wait_engines() {
-  while ps -Ao command= | grep -Eq '^([^ ]*/)?(inkling|ref_logits|g1c_prefix_check)( |$)'; do sleep 10; done
+  while ps -Ao command= | grep -Eq '^([^ ]*/)?(phlegethon|ref_logits|g1c_prefix_check)( |$)'; do sleep 10; done
 }
 
 # the argmax agreement and worst KL of every comparison the arm printed, as `64/64 0.000e0; ...`

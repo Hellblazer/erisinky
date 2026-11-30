@@ -44,13 +44,13 @@ mod common;
 
 use common::{text_of, with_model};
 
-use inkling::gguf::Gguf;
-use inkling::json::{parse_json, JVal};
-use inkling::openai::render::render_segments;
-use inkling::openai::convert::render_input;
-use inkling::openai::render::{segments_text, tokenize_segments, Segment};
-use inkling::openai::request::parse_chat_request;
-use inkling::tokenizer::Tokenizer;
+use phlegethon::gguf::Gguf;
+use phlegethon::json::{parse_json, JVal};
+use phlegethon::openai::render::render_segments;
+use phlegethon::openai::convert::render_input;
+use phlegethon::openai::render::{segments_text, tokenize_segments, Segment};
+use phlegethon::openai::request::parse_chat_request;
+use phlegethon::tokenizer::Tokenizer;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

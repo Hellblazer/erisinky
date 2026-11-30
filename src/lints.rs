@@ -565,7 +565,7 @@ fn the_scan_reaches_every_depth_of_src_tests_and_examples() {
 
 #[test]
 fn the_walk_descends_into_nested_directories() {
-    let root = std::env::temp_dir().join(format!("inkling-lints-walk-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("phlegethon-lints-walk-{}", std::process::id()));
     let deep = root.join("a").join("b").join("c");
     std::fs::create_dir_all(&deep).unwrap();
     for p in [root.join("top.rs"), root.join("a/mid.rs"), deep.join("leaf.rs"), deep.join("not_rust.txt")] { std::fs::write(p, "").unwrap(); }

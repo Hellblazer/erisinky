@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn a_model_path_that_cannot_be_loaded_is_refused_with_a_reason() {
-        let dir = std::env::temp_dir().join(format!("inkling-modelcheck-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("phlegethon-modelcheck-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = |n: &str| dir.join(n).to_str().unwrap().to_string();
         assert!(check_model_file(&p("missing.gguf")).unwrap_err().contains("cannot open"));
@@ -233,7 +233,7 @@ mod tests {
             b.extend_from_slice(&ty.to_le_bytes());
             b.extend_from_slice(v);
         }
-        let p = std::env::temp_dir().join(format!("inkling-tmplguard-{}-{name}.gguf", std::process::id()));
+        let p = std::env::temp_dir().join(format!("phlegethon-tmplguard-{}-{name}.gguf", std::process::id()));
         std::fs::write(&p, b).unwrap();
         p.to_str().unwrap().to_string()
     }

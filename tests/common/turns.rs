@@ -3,9 +3,9 @@
 //! The default suite feeds it one-byte and few-byte tokens (`tests/default/roundtrip.rs`), the model suite the real
 //! tokenizer's ids (`tests/model/tokenize.rs`).
 
-use inkling::json::parse_json;
-use inkling::openai::parse::{Delta, FinishReason, OutputParser, Specials, ToolCall as ParsedCall};
-use inkling::openai::render::{render_chat, Content, Message, Role, ToolCall};
+use phlegethon::json::parse_json;
+use phlegethon::openai::parse::{Delta, FinishReason, OutputParser, Specials, ToolCall as ParsedCall};
+use phlegethon::openai::render::{render_chat, Content, Message, Role, ToolCall};
 
 pub const S: Specials = Specials::INKLING;
 
@@ -37,7 +37,7 @@ pub fn parse_tokens(toks: &[(u32, Vec<u8>)]) -> Turn {
 }
 
 /// The assistant turn's own text: `render_chat` of `base + assistant` minus `render_chat` of `base`.
-pub fn generated(base: &[Message], assistant: Message, tools: &[inkling::openai::render::ToolSpec]) -> String {
+pub fn generated(base: &[Message], assistant: Message, tools: &[phlegethon::openai::render::ToolSpec]) -> String {
     let prefix = render_chat(base, tools, None).unwrap();
     let mut all = base.to_vec();
     all.push(assistant);

@@ -1,12 +1,12 @@
 //! What the model tests share: a `RealEngine` with the prompts and the request log of the serve path, and a sink that
 //! keeps what a request streamed.
 
-use inkling::engine::Engine;
-use inkling::openai::engine_api::{EngineApi, EngineCtx, GenSummary, JobSink, RealEngine, RealOptions, ServerPrompts, SharedTokenizer};
-use inkling::openai::guard::{Prompt, PromptTokens};
-use inkling::openai::parse::Delta;
-use inkling::openai::request::{parse_chat_request, ChatRequest};
-use inkling::tokenizer::Tokenizer;
+use phlegethon::engine::Engine;
+use phlegethon::openai::engine_api::{EngineApi, EngineCtx, GenSummary, JobSink, RealEngine, RealOptions, ServerPrompts, SharedTokenizer};
+use phlegethon::openai::guard::{Prompt, PromptTokens};
+use phlegethon::openai::parse::Delta;
+use phlegethon::openai::request::{parse_chat_request, ChatRequest};
+use phlegethon::tokenizer::Tokenizer;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -20,7 +20,7 @@ thread_local! {
 /// Takes the process-wide engine lock for the rest of the test's thread, unless this thread has it: an engine is about
 /// 16 GiB, so no two tests may hold one at once, whatever `--test-threads` says. The lock is released when the thread
 /// ends, after the test's engine is dropped. Every load in this binary goes through `load_engine` or `Serve::load`;
-/// a test that starts the `inkling` binary (`weight_chunks`) calls this first.
+/// a test that starts the `phlegethon` binary (`weight_chunks`) calls this first.
 pub fn one_engine() {
     HELD.with(|h| {
         let mut h = h.borrow_mut();

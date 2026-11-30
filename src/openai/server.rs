@@ -133,18 +133,18 @@ impl Default for ServerConfig {
     }
 }
 
-/// `erisinky-` plus the first 12 characters of the commit, or `erisinky-unknown` when there is none. The
+/// `phlegethon-` plus the first 12 characters of the commit, or `phlegethon-unknown` when there is none. The
 /// supervisor's `expected_build` is matched against this as a substring.
 pub fn build_info_from(commit: Option<&str>) -> String {
     match commit {
-        Some(c) if !c.is_empty() => format!("erisinky-{}", c.chars().take(12).collect::<String>()),
-        _ => "erisinky-unknown".to_string(),
+        Some(c) if !c.is_empty() => format!("phlegethon-{}", c.chars().take(12).collect::<String>()),
+        _ => "phlegethon-unknown".to_string(),
     }
 }
 
-/// `build_info_from` the commit baked in at compile time (`ERISINKY_COMMIT`, set by the build).
+/// `build_info_from` the commit baked in at compile time (`PHLEGETHON_COMMIT`, set by the build).
 pub fn build_info() -> String {
-    build_info_from(option_env!("ERISINKY_COMMIT"))
+    build_info_from(option_env!("PHLEGETHON_COMMIT"))
 }
 
 /// Everything the three static routes answer from. Built once; `loaded` is the only field that changes.
@@ -159,7 +159,7 @@ pub struct StaticState {
     /// Bit per ignored request field already warned about (`Ignored`).
     warned: AtomicU64,
     /// Where the server's own request lines go (`reqlog`): requests it refused before queueing and jobs it skipped.
-    /// The engine writes the lines of the requests it served. Stderr as `[inkling] <line>` unless replaced.
+    /// The engine writes the lines of the requests it served. Stderr as `[phlegethon] <line>` unless replaced.
     log: Box<dyn Fn(&str) + Send + Sync>,
 }
 
@@ -175,7 +175,7 @@ impl StaticState {
             born: Instant::now(),
             gauges: Gauges::default(),
             warned: AtomicU64::new(0),
-            log: Box::new(|l| eprintln!("[inkling] {l}")),
+            log: Box::new(|l| eprintln!("[phlegethon] {l}")),
         }
     }
 
@@ -1266,7 +1266,7 @@ mod tests {
             r.body,
             format!(
                 r#"{{"build_info":"{}","n_ctx":131072,"model":"inkling-test","effort":"medium"}}"#,
-                build_info_from(option_env!("ERISINKY_COMMIT"))
+                build_info_from(option_env!("PHLEGETHON_COMMIT"))
             )
         );
         assert!(r.head.contains("Content-Type: application/json"), "{}", r.head);
@@ -2188,13 +2188,13 @@ mod tests {
     // ---- build_info ----
 
     #[test]
-    fn build_info_is_erisinky_plus_twelve_chars_of_the_commit() {
-        assert_eq!(build_info_from(Some("0123456789abcdef0123")), "erisinky-0123456789ab");
-        assert_eq!(build_info_from(Some("abc")), "erisinky-abc");
-        assert_eq!(build_info_from(Some("0123456789ab")), "erisinky-0123456789ab");
-        assert_eq!(build_info_from(None), "erisinky-unknown");
-        assert_eq!(build_info_from(Some("")), "erisinky-unknown");
-        assert_eq!(build_info_from(Some("ééééééééééééééé")), "erisinky-éééééééééééé", "12 characters, not 12 bytes");
+    fn build_info_is_phlegethon_plus_twelve_chars_of_the_commit() {
+        assert_eq!(build_info_from(Some("0123456789abcdef0123")), "phlegethon-0123456789ab");
+        assert_eq!(build_info_from(Some("abc")), "phlegethon-abc");
+        assert_eq!(build_info_from(Some("0123456789ab")), "phlegethon-0123456789ab");
+        assert_eq!(build_info_from(None), "phlegethon-unknown");
+        assert_eq!(build_info_from(Some("")), "phlegethon-unknown");
+        assert_eq!(build_info_from(Some("ééééééééééééééé")), "phlegethon-éééééééééééé", "12 characters, not 12 bytes");
     }
 
     #[test]

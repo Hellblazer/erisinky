@@ -3,8 +3,8 @@
 //! built from two empty adapters (`PersonaAdapter::empty`), so no adapter file is needed, only the GGUF and Metal.
 
 use crate::rig::load_engine;
-use inkling::engine::Engine;
-use inkling::persona::{PersonaAdapter, PersonaHook};
+use phlegethon::engine::Engine;
+use phlegethon::persona::{PersonaAdapter, PersonaHook};
 
 fn hook(eng: &Engine) -> PersonaHook {
     PersonaHook::new(eng, PersonaAdapter::empty(eng, "a"), PersonaAdapter::empty(eng, "b"))

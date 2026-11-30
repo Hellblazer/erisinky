@@ -1,12 +1,12 @@
-use inkling::batch::{self, BatchEngine, SampleCfg};
-use inkling::engine::{self, Engine};
-use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
-use inkling::openai::{convert, engine_api as openai_engine, launch as openai_launch, render, server as openai_server};
-use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
-use inkling::sampler::{top_k_capped, Sampler};
-use inkling::session::{Renderer, Session};
-use inkling::tokenizer::Tokenizer;
-use inkling::metal::CmdBufWait;
+use phlegethon::batch::{self, BatchEngine, SampleCfg};
+use phlegethon::engine::{self, Engine};
+use phlegethon::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
+use phlegethon::openai::{convert, engine_api as openai_engine, launch as openai_launch, render, server as openai_server};
+use phlegethon::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
+use phlegethon::sampler::{top_k_capped, Sampler};
+use phlegethon::session::{Renderer, Session};
+use phlegethon::tokenizer::Tokenizer;
+use phlegethon::metal::CmdBufWait;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -14,9 +14,9 @@ use std::io::{BufRead, Write};
 const DEFAULT_MODEL: &str = "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
 const DEFAULT_ADAPTER: &str = "/Users/eris/Documents/Programming/Projects/inkling-multistream/checkpoints/native_ms_v5_selfplay_rl_best.imsa";
 
-const USAGE: &str = "inkling - a hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini
+const USAGE: &str = "phlegethon - a hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini
 
-usage: inkling <command> [options]
+usage: phlegethon <command> [options]
 
 commands:
   chat              interactive multi-turn chat (KV cache reused across turns)
@@ -268,10 +268,10 @@ fn run(o: &Opts) {
     sess.generate(first, o.n, &mut sampler, |t| { ids.push(t); if !o.quiet { r.push(&tk, t, &mut out); } true });
     r.end(&mut out);
     if let Some(path) = &o.token_log {
-        if let Err(e) = openai_engine::append_token_log(path, &ids) { eprintln!("[inkling] WARN token log {path}: {e}"); }
+        if let Err(e) = openai_engine::append_token_log(path, &ids) { eprintln!("[phlegethon] WARN token log {path}: {e}"); }
     }
     let s = sess.stats;
-    eprintln!("\n[inkling] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s{} | {} at {} tokens",
+    eprintln!("\n[phlegethon] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s{} | {} at {} tokens",
               s.prompt_tokens, s.prompt_tokens as f64 / s.prompt_time.as_secs_f64(), s.gen_tokens, s.gen_tokens as f64 / s.gen_time.as_secs_f64(),
               if sampler.greedy() { " (greedy)" } else { "" }, kv_note(&eng, sess.n_past), sess.n_past);
 }
@@ -283,7 +283,7 @@ fn chat(o: &Opts) {
     let mut sampler = run_sampler(o, eng.softcap);
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
-    eprintln!("[inkling] chat ready (effort {}, {}). empty line or Ctrl-D to quit, /reset to clear the context.",
+    eprintln!("[phlegethon] chat ready (effort {}, {}). empty line or Ctrl-D to quit, /reset to clear the context.",
               o.effort, if sampler.greedy() { "greedy".to_string() } else { format!("temp {}", o.temp) });
     let mut turn = 0;
     loop {
@@ -433,11 +433,11 @@ fn plan_splits(spec: &str, len: usize) -> Result<(Vec<usize>, Vec<String>), Stri
 /// equal, since a split moves every later token to a different batch, tile slot and set of neighbours.
 fn binv(o: &Opts) {
     let toks: Vec<u32> = std::fs::read_to_string(format!("{}.tokens", o.reference)).unwrap_or_else(|e| {
-        eprintln!("[inkling] error: binv --ref P reads P.tokens (a prefix, as check does; got {:?}): {e}", o.reference); std::process::exit(2)
+        eprintln!("[phlegethon] error: binv --ref P reads P.tokens (a prefix, as check does; got {:?}): {e}", o.reference); std::process::exit(2)
     }).lines().map(|l| l.trim().parse().unwrap()).collect();
     let spec = std::env::var("INK_SPLITS").unwrap_or(DEFAULT_SPLITS.into());
-    let (splits, notes) = plan_splits(&spec, toks.len()).unwrap_or_else(|e| { eprintln!("[inkling] error: {e}"); std::process::exit(2) });
-    for n in &notes { eprintln!("[inkling] note: {n}"); }
+    let (splits, notes) = plan_splits(&spec, toks.len()).unwrap_or_else(|e| { eprintln!("[phlegethon] error: {e}"); std::process::exit(2) });
+    for n in &notes { eprintln!("[phlegethon] note: {n}"); }
     // both prefill paths: the fp16 tensor path when this GPU has it, then the fallback (INK_NO_HGEMM's path) in a fresh
     // engine, so neither loses batch-invariance coverage on a machine that runs the other by default. One engine at a time.
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
@@ -641,7 +641,7 @@ fn vcost(o: &Opts) {
 
 fn main() {
     let (cmd, o) = parse();
-    if let Err(e) = metal::WorkingSetPolicy::from_env() { eprintln!("[inkling] error: {e}"); std::process::exit(2); }
+    if let Err(e) = metal::WorkingSetPolicy::from_env() { eprintln!("[phlegethon] error: {e}"); std::process::exit(2); }
     match cmd.as_str() {
         "check" => check(&o),
         "binv" => binv(&o),
@@ -945,7 +945,7 @@ fn run_batch(o: &Opts) {
         }
     }
     eprintln!(
-        "[inkling batch] {} seqs (peak B={}) | prefill {} tok @ {:.1} tok/s ({:.1} ms) | decode {} tok in {} steps @ {:.1} tok/s ({:.2} tok/s/seq, {:.2} ms/step) | mem KV {:.0} MiB + CS {:.0} MiB + Act {:.0} MiB (cap {:.1} GiB)",
+        "[phlegethon batch] {} seqs (peak B={}) | prefill {} tok @ {:.1} tok/s ({:.1} ms) | decode {} tok in {} steps @ {:.1} tok/s ({:.2} tok/s/seq, {:.2} ms/step) | mem KV {:.0} MiB + CS {:.0} MiB + Act {:.0} MiB (cap {:.1} GiB)",
         results.len(), stats.peak_batch,
         stats.prompt_tokens, stats.prompt_tokens as f64 / stats.prompt_time.as_secs_f64().max(1e-9), stats.prompt_time.as_secs_f64() * 1e3,
         stats.gen_tokens, stats.decode_steps,
@@ -1290,8 +1290,8 @@ fn run_serve_openai(o: &Opts) {
     use openai_engine::RealEngine;
     use openai_launch::{check_chat_template, check_model_file, wire, LaunchOptions};
 
-    if let Err(e) = check_model_file(&o.model) { eprintln!("[inkling] error: {e}"); std::process::exit(1) }
-    if let Err(e) = check_chat_template(&o.model) { eprintln!("[inkling] error: {e}"); std::process::exit(1) }
+    if let Err(e) = check_model_file(&o.model) { eprintln!("[phlegethon] error: {e}"); std::process::exit(1) }
+    if let Err(e) = check_chat_template(&o.model) { eprintln!("[phlegethon] error: {e}"); std::process::exit(1) }
     let w = wire(&LaunchOptions {
         model: o.model.clone(), model_name: o.model_name.clone(), ctx: o.ctx, effort: o.serve_effort, host: o.serve_host,
         port: o.port, token_log: o.token_log.clone(), seed: o.seed, park_bytes: o.park_bytes, pin_head: o.pin_head,
@@ -1299,23 +1299,23 @@ fn run_serve_openai(o: &Opts) {
     let (model, ctx, loaded, tk, real_opts) = (o.model.clone(), o.ctx, w.state.clone(), w.tk.clone(), w.real);
     let server = openai_server::spawn_with(w.cfg, w.state, w.prompts, move || {
         let t0 = std::time::Instant::now();
-        eprintln!("[inkling] loading {model} (context {ctx})");
+        eprintln!("[phlegethon] loading {model} (context {ctx})");
         // dense fp16 K/V: the third argument is kv8, and the disk tier and the sparse pool are not built at all
         let eng = Engine::load_with(&model, ctx, false);
         let real = match RealEngine::new(eng, tk, real_opts) {
             Ok(r) => r,
-            Err(e) => { eprintln!("[inkling] error: {e}"); std::process::exit(1) }
+            Err(e) => { eprintln!("[phlegethon] error: {e}"); std::process::exit(1) }
         };
         loaded.set_loaded(true);
-        eprintln!("[inkling] model loaded in {:.1} s", t0.elapsed().as_secs_f64());
+        eprintln!("[phlegethon] model loaded in {:.1} s", t0.elapsed().as_secs_f64());
         Box::new(real)
     });
     let server = match server {
         Ok(s) => s,
-        Err(e) => { eprintln!("[inkling] error: cannot listen on {}:{}: {e}", o.host, o.port); std::process::exit(1) }
+        Err(e) => { eprintln!("[phlegethon] error: cannot listen on {}:{}: {e}", o.host, o.port); std::process::exit(1) }
     };
-    if let Some(warning) = openai_launch::host_warning(server.local_addr().ip()) { eprintln!("[inkling] {warning}"); }
-    eprintln!("[inkling] {}", openai_launch::listening_line(server.local_addr(), &o.model_name, w.effort));
+    if let Some(warning) = openai_launch::host_warning(server.local_addr().ip()) { eprintln!("[phlegethon] {warning}"); }
+    eprintln!("[phlegethon] {}", openai_launch::listening_line(server.local_addr(), &o.model_name, w.effort));
     loop { std::thread::park(); }
 }
 
@@ -1432,7 +1432,7 @@ mod tests {
 
     #[test]
     fn run_and_serve_openai_read_top_k_zero_the_same_way() {
-        use inkling::openai::engine_api::Sampling;
+        use phlegethon::openai::engine_api::Sampling;
         let (_, o) = parse_args(&["run", "--top-k", "0"]).unwrap();
         let (_, one) = parse_args(&["run", "--top-k", "1"]).unwrap();
         let (_, dflt) = parse_args(&["run"]).unwrap();
@@ -1440,7 +1440,7 @@ mod tests {
         assert_eq!(run_sampler(&one, 0.0).top_k, 1);
         assert_eq!(run_sampler(&dflt, 0.0).top_k, 64);
         // and it is the value serve-openai gives a request's top_k of 0
-        let req = |extra: &str| inkling::openai::request::parse_chat_request(format!(r#"{{"model":"m","messages":[{{"role":"user","content":"x"}}]{extra}}}"#).as_bytes()).unwrap();
+        let req = |extra: &str| phlegethon::openai::request::parse_chat_request(format!(r#"{{"model":"m","messages":[{{"role":"user","content":"x"}}]{extra}}}"#).as_bytes()).unwrap();
         assert_eq!(Sampling::for_request(&req(r#","top_k":0"#), 1, 1).top_k, run_sampler(&o, 0.0).top_k);
         assert_eq!(Sampling::for_request(&req(r#","top_k":1"#), 1, 1).top_k, run_sampler(&one, 0.0).top_k);
     }
@@ -1453,10 +1453,10 @@ mod tests {
         assert_eq!(run_sampler(&zero, 0.0).top_k, usize::MAX);
         assert_eq!(run_sampler(&forty, 0.0).top_k, 40);
         // the batch modes: the GPU sampler's most (64), for the kernels and for the first token's CPU sampler alike
-        assert_eq!(sample_cfg(&zero).top_k(), inkling::batch::GPU_TOP_K_MAX);
+        assert_eq!(sample_cfg(&zero).top_k(), phlegethon::batch::GPU_TOP_K_MAX);
         assert_eq!(sample_cfg(&forty).top_k(), 40);
         assert_eq!(sample_cfg(&off(&["--top-k", "1"])).top_k(), 1);
-        assert_eq!(sample_cfg(&off(&["--top-k", "500"])).top_k(), inkling::batch::GPU_TOP_K_MAX);
+        assert_eq!(sample_cfg(&off(&["--top-k", "500"])).top_k(), phlegethon::batch::GPU_TOP_K_MAX);
         // run-multistream: its sampler's most (128) over the whole vocabulary
         assert_eq!(ms_sampler(&zero, 1.0).cut(200_000), 128);
         assert_eq!(ms_sampler(&forty, 1.0).cut(200_000), 40);

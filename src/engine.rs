@@ -673,17 +673,17 @@ impl Engine {
             groups.push(vec![tok_embd.span()]);
             groups.push(vec![output.span()]);
             let (chunks, of_group) = crate::wchunk::plan(&groups, g.map_len, limit, page)
-                .unwrap_or_else(|e| panic!("[inkling] cannot load {path}: {e} (device maxBufferLength {:.2} GiB)", gpu.max_buffer_len() as f64 / (1u64 << 30) as f64));
+                .unwrap_or_else(|e| panic!("[phlegethon] cannot load {path}: {e} (device maxBufferLength {:.2} GiB)", gpu.max_buffer_len() as f64 / (1u64 << 30) as f64));
             let rebase = |q: &mut QW, ch: usize| { q.ch = ch as u16; q.off = q.abs - chunks[ch].start as u64; };
             for (i, l) in layers.iter_mut().enumerate() { for q in l.qws_mut() { rebase(q, of_group[i]); } }
             rebase(&mut tok_embd, of_group[N_PHYS]);
             rebase(&mut output, of_group[N_PHYS + 1]);
             if chunks.len() > 1 {
                 let sizes: Vec<String> = chunks.iter().map(|c| format!("{:.2}", c.len as f64 / (1u64 << 30) as f64)).collect();
-                eprintln!("[inkling] weights in {} Metal buffers (maxBufferLength {:.2} GiB, limit {:.2} GiB): {} GiB",
+                eprintln!("[phlegethon] weights in {} Metal buffers (maxBufferLength {:.2} GiB, limit {:.2} GiB): {} GiB",
                           chunks.len(), gpu.max_buffer_len() as f64 / (1u64 << 30) as f64, limit as f64 / (1u64 << 30) as f64, sizes.join(" + "));
             } else {
-                eprintln!("[inkling] weights in 1 Metal buffer ({:.2} GiB)", chunks[0].len as f64 / (1u64 << 30) as f64);
+                eprintln!("[phlegethon] weights in 1 Metal buffer ({:.2} GiB)", chunks[0].len as f64 / (1u64 << 30) as f64);
             }
             chunks
         };
@@ -716,11 +716,11 @@ impl Engine {
         let cs = gpu.buffer(N_SLOT * NCH * 3 * 4);
         let toks = gpu.buffer((max_ctx + 8) * 4);
         let ctr = gpu.buffer(4096 * 4);
-        eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
+        eprintln!("[phlegethon] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
             path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, t0.elapsed());
         let tier = if KV_DISK.load(std::sync::atomic::Ordering::Relaxed) {
             assert!(!kv8, "--kv-disk keeps the exact fp16 cache; it cannot be combined with --kv8");
-            let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
+            let path = std::env::temp_dir().join(format!("phlegethon-kv-{}.bin", std::process::id()));
             let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).expect("create the K/V file");
             // uncached I/O: the point of the file is that its contents are NOT in memory
             unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_NOCACHE, 1); }
@@ -756,7 +756,7 @@ impl Engine {
             eng.accum_layout = eng.detect_layout();
             eng.release_batch();
             if eng.accum_layout == AccumLayout::Unsupported {
-                eprintln!("[inkling] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");
+                eprintln!("[phlegethon] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");
                 eng.hgemm = false;
             }
         }
@@ -1150,7 +1150,7 @@ impl Engine {
             } else {
                 // (tiny hot rings in tests) no common boundary: divide the file part and the hot part separately - the same
                 // keys, summed in a different grouping
-                if lo > w0 && !t.unaligned.replace(true) { eprintln!("[inkling] --kv-disk: hot ring shorter than a split, sums are grouped differently from the in-memory path"); }
+                if lo > w0 && !t.unaligned.replace(true) { eprintln!("[phlegethon] --kv-disk: hot ring shorter than a split, sums are grouped differently from the in-memory path"); }
                 let spl = |nk: usize| { let kps = KPS_CHUNK * nk.div_ceil(KPS_CHUNK * Self::split_target()); (kps, nk.div_ceil(kps)) };
                 let (mut c, mut sp) = (w0, 0usize);
                 while c < lo {
@@ -1591,7 +1591,7 @@ impl Engine {
             }
         }
         e.end(); cb.commit(); cb.wait_ok();
-        eprintln!("[inkling] warmed {:.1} GiB of weights in {:.0?}", self.g.file_len as f64 / (1u64 << 30) as f64, t0.elapsed());
+        eprintln!("[phlegethon] warmed {:.1} GiB of weights in {:.0?}", self.g.file_len as f64 / (1u64 << 30) as f64, t0.elapsed());
     }
 
     /// raw GPU read bandwidth over the mapped weights
