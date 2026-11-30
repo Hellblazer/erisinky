@@ -1178,6 +1178,9 @@ const META_KVW_OFF: u32 = 32;
 
 impl<'a> MsEngine<'a> {
     pub fn new(eng: &'a Engine, adapter: MsAdapter, max_kv: usize) -> MsEngine<'a> {
+        // k_gemm_sg4, k_moe_sg8/4 and the k_moe_dir_* batch kernels below have only the M5 quad register epilogue: on the
+        // Apple7-9 pair layout (or with no fp16 tensor path at all) they would write their outputs to the wrong places
+        assert!(eng.quad_hgemm(), "multistream needs the M5 fp16 tensor path (quad accumulator layout); this GPU or INK_NO_HGEMM leaves it off");
         let max_kv = max_kv.clamp(512, 8192);
         let init_cap = 512usize.min(max_kv);
         let n_swa = eng.slot_kind.iter().filter(|k| k.0).count();

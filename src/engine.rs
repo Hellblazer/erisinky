@@ -1805,6 +1805,7 @@ impl Engine {
 
     /// dev: probe GPU memory limits and small/medium-batch MoE kernel efficiency (GB/s & TFLOPs)
     pub fn kbench_batch_probe(&self) {
+        assert!(self.quad_hgemm(), "kbench_batch_probe runs the batch kernels and k_gemm_sg8/4, which have only the M5 quad register epilogue");
         use objc2_metal::MTLDevice;
         println!("GPU: {} | maxWorkingSet: {:.2} GiB | maxBufferLength: {:.2} GiB",
                  self.gpu.dev.name(),
@@ -1926,8 +1927,14 @@ impl Engine {
         }
     }
 
-    pub fn attach_persona(&self, hook: crate::persona::PersonaHook) {
+    /// Attach a persona hook. Refused on the Apple7-9 pair layout: its MoE-LoRA prefill kernel (`k_moe_sg_lora`) has only
+    /// the M5 quad register epilogue, and whether a blend reaches the MoE LoRA is decided later by `set_persona_blend`.
+    pub fn attach_persona(&self, hook: crate::persona::PersonaHook) -> Result<(), String> {
+        if self.hgemm && !self.quad_hgemm() {
+            return Err("persona adapters need the M5 fp16 tensor path or the fallback prefill: on Apple7-9 (M1-M4) set INK_NO_HGEMM=1".into());
+        }
         *self.persona.borrow_mut() = Some(hook);
+        Ok(())
     }
     pub fn set_persona_blend(&self, mix: f32, strength: f32, parts: crate::persona::PersonaParts) {
         if let Some(p) = self.persona.borrow_mut().as_mut() {
@@ -3322,7 +3329,9 @@ mod accum_layout_tests {
     /// The fp16 GEMM must accumulate in f32 on this GPU's matmul2d lowering (the M1-M4 pair layout included) at the model's
     /// real K. Inputs are exact in half and bf16, so f64 is an exact reference: f32 accumulation lands within ~1e-7 of it,
     /// half accumulation near 1e-3. (bead qwen-coprocessor-stack-rdm2: rules out reduced-precision accumulation as the
-    /// cause of the pair path's larger G1b KL.)
+    /// cause of the pair path's larger G1b KL.) It runs the float-output form (`hout = 0`), which stores the accumulators
+    /// with `cT.store`, so it checks the accumulation itself; the half register epilogues are covered by
+    /// `gpu_detected_layout_kernels_match_reference`.
     #[test]
     fn fp16_gemm_accumulates_in_f32() {
         let gpu = Gpu::new(&gpu_src(false), &[]);
@@ -3405,5 +3414,150 @@ mod accum_layout_tests {
             } }
         }
         assert!(worst <= 1e-5, "attention bias tensor op relative error {worst:.3e}: not f32");
+    }
+    /// Splitmix-style deterministic stream in [-1, 1).
+    fn unit(seed: &mut u64) -> f32 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+
+    /// How the relative-bias inputs are filled.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Bias { Small, Cancel }
+
+    /// k_attn_h (the variant for this GPU's layout) against k_attn_bt on the same inputs: T queries over T keys from
+    /// p0 = 0 (T > 64 crosses key chunks, so the online-softmax rescale of the register accumulators runs), half Q and gate
+    /// exact in half, random K/V (fp16 values, or KV8 int8 rows with a moderate scale code), optional sliding window.
+    /// Returns the largest |bt - h| over the outputs and the largest |bt|, for scale.
+    fn attn_h_vs_bt(gpu: &Gpu, kv8: bool, t: usize, window: u32, bias: Bias) -> (f32, f32) {
+        let pair = probe_gpu_layout(gpu) == AccumLayout::Pair;
+        let cap = t.div_ceil(64) * 64;
+        let mut s = 0x5eed_0000u64 + t as u64 + kv8 as u64 * 7 + window as u64 * 13 + (bias == Bias::Cancel) as u64 * 101;
+        let qf_off = 0u32;
+        let qh_off = (t * NH * HD) as u32;
+        let rp_off = qh_off + (t * NH * HD / 2) as u32;
+        let sk_off = rp_off + (t * NH * NREL) as u32;
+        let gf_off = sk_off + (t * NH) as u32;
+        let gh_off = gf_off + (t * NH * HD) as u32;
+        let obt_off = gh_off + (t * NH * HD / 2) as u32;
+        let oh_off = obt_off + (t * NH * HD) as u32;
+        let buf_a = gpu.buffer((oh_off as usize + t * NH * HD / 2) * 4);
+        let kv_bytes = if kv8 { 1 } else { 2 };
+        let buf_kv = gpu.buffer(2 * NKV * cap * HD * kv_bytes);
+        let buf_rel = gpu.buffer((EXT + 128) * NREL * 4);
+        unsafe {
+            let af = buf_a.contents().as_ptr() as *mut f32;
+            let qh = af.add(qh_off as usize) as *mut u16;
+            let gh = af.add(gh_off as usize) as *mut u16;
+            for i in 0..t * NH * HD {
+                // exact in half, so both kernels see the same Q and gate; Q stays small when the bias is to dominate
+                let qs = if bias == Bias::Cancel { 1.0 / 512.0 } else { 1.0 / 64.0 };
+                let qv = (unit(&mut s) * 64.0).round() * qs;
+                *af.add(qf_off as usize + i) = qv; *qh.add(i) = f32_to_f16(qv);
+                let gv = (unit(&mut s) * 128.0).round() / 32.0;
+                *af.add(gf_off as usize + i) = gv; *gh.add(i) = f32_to_f16(gv);
+            }
+            let rel = buf_rel.contents().as_ptr() as *mut f32;
+            for i in 0..(EXT + 128) * NREL { *rel.add(i) = 0.0; }
+            match bias {
+                Bias::Small => {
+                    for i in 0..t * NH * NREL { *af.add(rp_off as usize + i) = unit(&mut s) * 0.5; }
+                    for i in 0..EXT * NREL { *rel.add(i) = unit(&mut s) * 0.2; }
+                }
+                Bias::Cancel => {
+                    // r = (R, R) per pair and B = (S, -S + e): the bias is sum R * e, but each product is ~400. Only an f32
+                    // bias path gets it right; with half inputs (ulp 1/64 at 20) the cancellation leaves errors of order 1.
+                    for j in 0..t * NH { for k in 0..NREL / 2 {
+                        let r = 20.0 + unit(&mut s);
+                        *af.add(rp_off as usize + j * NREL + 2 * k) = r; *af.add(rp_off as usize + j * NREL + 2 * k + 1) = r;
+                    } }
+                    for d in 0..EXT { for k in 0..NREL / 2 {
+                        let sv = 20.0 + unit(&mut s);
+                        *rel.add(d * NREL + 2 * k) = sv; *rel.add(d * NREL + 2 * k + 1) = -sv + 0.05 * unit(&mut s);
+                    } }
+                }
+            }
+            for i in 0..t * NH { *af.add(sk_off as usize + i) = unit(&mut s) * 0.5; }
+            if kv8 {
+                // any bytes are a KV8 vector; the low bits of its first 8 bytes carry the scale code c (bit 7 - i in byte i).
+                // c >> 3 = 11 gives steps of (8..15) * 2^-9, values within about +-3; the low 3 bits vary per row.
+                let kv = buf_kv.contents().as_ptr() as *mut u8;
+                for row in 0..2 * NKV * cap {
+                    let c = (11u32 << 3) | (((unit(&mut s) + 1.0) * 4.0) as u32).min(7);
+                    for i in 0..HD {
+                        let mut b = ((unit(&mut s) * 127.0).round() as i32 as i8) as u8;
+                        if i < 8 { b = (b & !1) | ((c >> (7 - i)) & 1) as u8; }
+                        *kv.add(row * HD + i) = b;
+                    }
+                }
+            } else {
+                let kv = buf_kv.contents().as_ptr() as *mut u16;
+                for i in 0..2 * NKV * cap * HD { *kv.add(i) = f32_to_f16(unit(&mut s)); }
+            }
+        }
+        let ab = AttnBArgs {
+            t: t as u32, p0: 0, ring: 0, cap: cap as u32, k_base: 0, v_base: (NKV * cap * HD) as u32,
+            window, qp_off: qf_off, rp_off, sink_off: sk_off, gate_off: gf_off, out_off: obt_off,
+            relbias_w: 0, ghalf: 0, kpos0: 0, pad: 0,
+        };
+        let ah = AttnBArgs { qp_off: qh_off, gate_off: gh_off, out_off: oh_off, ghalf: 1, ..ab };
+        let cb = gpu.cmd();
+        let e = Enc::new(&cb);
+        e.buf(&buf_rel, 0, 1); e.buf(&buf_a, 0, 2); e.buf(&buf_kv, 0, 3);
+        e.pso(&gpu.pso("k_attn_bt")); e.bytes(&ab, 5);
+        e.dispatch((t.div_ceil(32), NH, 1), 256);
+        e.barrier();
+        e.pso(&gpu.pso(if pair { "k_attn_h_p" } else { "k_attn_h" })); e.bytes(&ah, 5);
+        e.dispatch((t.div_ceil(32), NH, 1), 256);
+        e.end(); cb.commit(); cb.wait_ok();
+        let (mut md, mut mx) = (0f32, 0f32);
+        unsafe {
+            let af = buf_a.contents().as_ptr() as *const f32;
+            let got = af.add(oh_off as usize) as *const u16;
+            for i in 0..t * NH * HD {
+                let r = *af.add(obt_off as usize + i);
+                md = md.max((r - f16_to_f32(*got.add(i))).abs());
+                mx = mx.max(r.abs());
+            }
+        }
+        (md, mx)
+    }
+
+    /// k_attn_h(_p) against k_attn_bt beyond the single-chunk case of `gpu_detected_layout_kernels_match_reference`:
+    /// three key chunks with a ragged last query tile (the per-row rescale of the register accumulators between chunks),
+    /// a sliding window, the KV8 cache, and a relative bias that only an f32 bias path computes right.
+    #[test]
+    fn attn_h_matches_bt_across_chunks_kv8_window_and_bias() {
+        let gpu = Gpu::new(&gpu_src(false), &[]);
+        let gpu8 = Gpu::new(&gpu_src(true), &[]);
+        // the cancellation bias must actually need f32: rounding its inputs to half moves the logits by more than 0.25
+        {
+            let mut s = 0x5eed_0000u64 + 150 + 101;
+            let mut worst = 0f64;
+            for _ in 0..64 {
+                let (mut f, mut h) = (0f64, 0f64);
+                for _ in 0..NREL / 2 {
+                    let (r, sv) = (20.0 + unit(&mut s), 20.0 + unit(&mut s));
+                    let b2 = -sv + 0.05 * unit(&mut s);
+                    let hr = f16_to_f32(f32_to_f16(r)) as f64;
+                    f += r as f64 * sv as f64 + r as f64 * b2 as f64;
+                    h += hr * f16_to_f32(f32_to_f16(sv)) as f64 + hr * f16_to_f32(f32_to_f16(b2)) as f64;
+                }
+                worst = worst.max((f - h).abs());
+            }
+            assert!(worst > 0.25, "the cancellation bias is not sensitive to half inputs (worst logit change {worst})");
+        }
+        for (name, g, kv8, t, window, bias, tol) in [
+            ("fp16 cache, 3 key chunks", &gpu, false, 150usize, 0u32, Bias::Small, 2e-3f32),
+            ("fp16 cache, window 100", &gpu, false, 150, 100, Bias::Small, 2e-3),
+            ("KV8 cache, 3 key chunks", &gpu8, true, 150, 0, Bias::Small, 2e-3),
+            ("fp16 cache, cancellation bias", &gpu, false, 150, 0, Bias::Cancel, 2e-3),
+        ] {
+            let (md, mx) = attn_h_vs_bt(g, kv8, t, window, bias);
+            eprintln!("{name}: max diff {md:.2e} (bound {:.2e}), outputs up to {mx:.3}", tol * mx.max(1.0));
+            assert!(mx > 0.05, "{name}: outputs vanish (max {mx}), the comparison says nothing");
+            // half output: its rounding grows with the magnitude, so the bound is relative to the largest output (>= 1)
+            assert!(md <= tol * mx.max(1.0), "{name}: k_attn_h vs k_attn_bt max diff {md} (outputs up to {mx})");
+        }
     }
 }
