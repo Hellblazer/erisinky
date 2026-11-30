@@ -180,6 +180,15 @@ mod tests {
     }
 
     #[test]
+    fn sample_or_abort_aborts_on_an_all_nan_row_and_not_on_a_usable_one() {
+        crate::metal::induce::assert_aborts("sampler::tests::sample_or_abort_aborts_on_an_all_nan_row_and_not_on_a_usable_one", || {
+            let mut s = Sampler::new(1.0, 64, 0.95, 0.0, 1);
+            assert!(s.sample_or_abort(&[1.0, f32::NAN, 2.0]) != 1, "a usable row is drawn from");
+            s.sample_or_abort(&[f32::NAN; 4]);
+        }, "every logit is NaN");
+    }
+
+    #[test]
     fn infinite_logits_stay_finite() {
         let mut s = Sampler::new(1.0, 64, 0.95, 0.0, 3);
         for t in draws(&mut s, &[f32::INFINITY, 1.0, f32::NEG_INFINITY, 0.5], 100) {
