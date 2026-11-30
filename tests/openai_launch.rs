@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! The `serve-openai` wiring against the real model (gj36.2.17 S2). Needs the GGUF and Metal, so it is ignored:
 //!
 //!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_launch -- --ignored --test-threads=1

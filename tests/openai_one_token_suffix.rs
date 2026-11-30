@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! A request whose new suffix is exactly one token, on the serve path (bead und7, upstream PR #2): the logits after
 //! `PrefixCache::prepare` must be the logits of a cold prefill of the same tokens, bit for bit. A one-token prefill
 //! batch used to run the decode mix kernel on batch-layout jobs and gave wrong, run-to-run varying logits.

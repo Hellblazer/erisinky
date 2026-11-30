@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! `RealEngine` against the real model (bead gj36.2.14). Needs the GGUF and Metal, so every test is ignored:
 //!
 //!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_engine -- --ignored --test-threads=1

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! The request log line of `serve-openai` (gj36.2.17 S3): one `key=value` line per request, on stderr as
 //! `[inkling] <line>`. The P3 extractor (`scripts/erisinky/battery_metrics.py`, bead gj36.4.1) and the gates G1d
 //! (rollback rate) and G2e (no full re-prefill on a switch) read it, so the field set and order are fixed.

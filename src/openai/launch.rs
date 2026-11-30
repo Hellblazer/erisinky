@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! What `serve-openai` builds from its command line before the model loads (gj36.2.17 S2): the server's static
 //! state, its prompt renderer with the `--effort` default, the engine options (`--token-log`, `--seed`) and the
 //! listener config (`--host`, `--port`). It lives here, not in `main.rs`, so a test can check that each flag reaches

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! Weights split across several Metal buffers give the same output as one buffer (qwen-coprocessor-stack-51cj). The real
 //! trigger is a device whose `maxBufferLength` is smaller than the model (13.3 GiB on a 24 GB M5 Pro against 16.3 GiB);
 //! `INK_WEIGHT_CHUNK_GIB` lowers the limit on any device, so a laptop with a larger limit can exercise the same code.

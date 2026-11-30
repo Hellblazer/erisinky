@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! Parked contexts on the real engine (bead gj36.3.1). Needs the GGUF and Metal, so the test is ignored:
 //!
 //!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_parked -- --ignored --test-threads=1

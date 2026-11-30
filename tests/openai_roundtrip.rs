@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! The real renderer against the real output parser.
 //!
 //! A turn is rendered by `render_chat` (what the next request sends back), its tokens go through

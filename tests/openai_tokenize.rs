@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! Prompt tokenization with the real vocab (ignored; the command is in `tests/common/mod.rs`): template text parses control tokens, message text never does.
 //!
 //! The segment structure itself (what is `Template`, what is `Body`) is tested without a vocab in

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! Does the next request re-tokenize to the ids the model generated? (gj36.2.17 S5, RDR-017 Decision item 1.) Needs the
 //! GGUF for its vocab, so it is ignored:
 //!

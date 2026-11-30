@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! `Engine::attach_persona` itself refuses a persona wherever the prefill would not apply its LoRA (bead
 //! qwen-coprocessor-stack-rdm2): everywhere but the M5 fp16 tensor prefill with the quad accumulator layout. The hook is
 //! built from two empty adapters (`PersonaAdapter::empty`), so no adapter file is needed, only the GGUF and Metal:

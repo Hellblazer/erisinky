@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared by the OpenAI-layer integration tests.
 //!
 //! # The ignored tests

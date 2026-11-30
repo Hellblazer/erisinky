@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! The context-length guard with the real vocab (ignored; the command is in `tests/common/mod.rs`): one `Arc<Tokenizer>` shared by the connection threads, the counted length
 //! equal to the length the engine is handed, and the 400 for a prompt that cannot fit. Everything that needs no
 //! vocab is in `src/openai/guard.rs` and `src/openai/server.rs`. The `Engine` is never loaded: a `FakeEngine`
