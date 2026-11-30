@@ -12,6 +12,10 @@
 //! design on an M1-M4: `--skip m5_` leaves them out there. The tests that read only the GGUF header and vocabulary load
 //! no engine and take about a second together.
 //!
+//! # The gates
+//! Next to `cargo +1.95.0 test --release --locked`, run `cargo +1.95.0 ban` (an alias, `.cargo/config.toml`): it fails on a call to a
+//! method `clippy.toml` bans (the raw command-buffer wait). `cargo test` only checks that the ban is still configured.
+//!
 //! `reference_*` is the G1a reference mapper (also compiled into `examples/g1a_tokens.rs` for its `direct` mode): fixture JSON straight to `render::Message`, `ToolSpec` and
 //! `Effort`, with no request parser in between. It is the oracle the request path
 //! (`parse_chat_request` -> `convert::render_input`) is compared against.

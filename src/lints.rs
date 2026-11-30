@@ -3,32 +3,38 @@
 //! Every lint sees all of `src/`, at any depth (`sources`), through two views of each file with the code behind
 //! `#[cfg(test)]` removed: `code` (comments, string and char literals blanked, so a word in a comment or a string is never
 //! a call and a brace in a string never unbalances a body) and `text` (comments blanked, strings kept, for a lint that
-//! names a string argument). Both views have the file's length and line numbers.
+//! names a string argument). Both views have the file's length and line numbers. The lint on lint-silencing attributes also
+//! reads `all_code` (nothing cut) and `tests/` and `examples/` (`all_sources`).
 //!
-//! A lint is `fn(&[Source]) -> Result<(), String>`, so a test can run it over the real tree plus a planted file and require
+//! A lint is `fn(&[Source]) -> Result<..., String>`, so a test can run it over the real tree plus a planted file and require
 //! the failure (`a_violation_planted_in_openai_fails_*`); a rule that only ever passed has not been shown to bite.
 //!
 //! "Never call X outside Y" is not here: that is `clippy.toml` (`disallowed-methods`), which sees calls and not words. The
-//! raw command-buffer wait is the one such rule; `the_raw_wait_ban_is_configured` keeps that configuration from going away.
+//! raw command-buffer wait is the one such rule. Its gate is `cargo ban` (an alias in `.cargo/config.toml`, run next to
+//! `cargo test`: exit 0 on a clean tree, 101 on a violation); `the_raw_wait_ban_is_configured` and
+//! `no_attribute_silences_the_raw_wait_ban` keep the configuration and the allow list from going away or being bypassed.
 
 use std::path::{Path, PathBuf};
 
 // ---- the source set -----------------------------------------------------------------------------------------------
 
-/// One file of `src/`: `rel` is its path under `src/`, with `/` separators.
+/// One file: `rel` is its path under the crate root (`src/metal.rs`), with `/` separators.
 #[derive(Clone)]
-pub(crate) struct Source {
+struct Source {
     rel: String,
     code: String,
     text: String,
+    all_code: String,
 }
 
 impl Source {
-    pub(crate) fn parse(rel: &str, raw: &str) -> Source {
+    fn parse(rel: &str, raw: &str) -> Source {
+        let (all_code, _) = blank_views(raw);
         let (mut code, mut text) = blank_views(raw);
         cut_test_items(rel, &mut code, &mut text);
-        // both views only ever had ASCII bytes replaced by ASCII, or whole non-ASCII characters by spaces
-        Source { rel: rel.to_string(), code: String::from_utf8(code).unwrap(), text: String::from_utf8(text).unwrap() }
+        // the views only ever had ASCII bytes replaced by ASCII, or whole non-ASCII characters by spaces
+        let s = |v: Vec<u8>| String::from_utf8(v).unwrap();
+        Source { rel: rel.to_string(), code: s(code), text: s(text), all_code: s(all_code) }
     }
 }
 
@@ -41,19 +47,25 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The crate's own sources, parsed.
-pub(crate) fn sources() -> Vec<Source> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+/// The `.rs` files under each of `dirs` (relative to the crate root), parsed.
+fn sources_in(dirs: &[&str]) -> Vec<Source> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    walk(&root, &mut files);
+    for d in dirs { walk(&root.join(d), &mut files); }
     files.iter().map(|p| {
-        let rel = p.strip_prefix(&root).unwrap().components().map(|c| c.as_os_str().to_str().unwrap()).collect::<Vec<_>>().join("/");
+        let rel = p.strip_prefix(root).unwrap().components().map(|c| c.as_os_str().to_str().unwrap()).collect::<Vec<_>>().join("/");
         Source::parse(&rel, &std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())))
     }).collect()
 }
 
+/// The crate's own sources.
+fn sources() -> Vec<Source> { sources_in(&["src"]) }
+
+/// Everything that is compiled by `cargo clippy --all-targets`: `src/`, `tests/`, `examples/`.
+fn all_sources() -> Vec<Source> { sources_in(&["src", "tests", "examples"]) }
+
 fn file<'s>(srcs: &'s [Source], rel: &str) -> Result<&'s Source, String> {
-    srcs.iter().find(|s| s.rel == rel).ok_or_else(|| format!("src/{rel} is not among the {} scanned files", srcs.len()))
+    srcs.iter().find(|s| s.rel == rel).ok_or_else(|| format!("{rel} is not among the {} scanned files", srcs.len()))
 }
 
 // ---- comments and literals ----------------------------------------------------------------------------------------
@@ -154,20 +166,22 @@ fn matching(code: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-/// Is the attribute text `cfg(test)`, or `cfg(all(.., test, ..))` (spaces ignored)? `any(test, ..)` and `not(test)` are not:
-/// code that builds without `cfg(test)` is live.
-fn is_cfg_test(attr: &str) -> bool {
+/// What `#[cfg(..)]` text (spaces ignored) does to the item behind it: `Some(true)` for `cfg(test)`, `Some(false)` for a cfg that
+/// builds without `test` (`any(test, ..)`, `not(test)`), `None` when `test` is not named. Any other form naming `test`
+/// (`all(test, ..)`) is not understood: the scan fails rather than guess.
+fn cfg_test_attr(rel: &str, attr: &str) -> Option<bool> {
     let a: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
-    if a == "cfg(test)" { return true; }
-    a.strip_prefix("cfg(all(").and_then(|r| r.strip_suffix("))"))
-        .is_some_and(|args| { let mut d = 0; args.split(|c| { match c { '(' => d += 1, ')' => d -= 1, _ => {} } c == ',' && d == 0 }).any(|x| x == "test") })
+    if a == "cfg(test)" { return Some(true); }
+    if !a.starts_with("cfg(") || !a.split(|c: char| !is_ident(c as u8)).any(|w| w == "test") { return None; }
+    if a.starts_with("cfg(any(") || a.starts_with("cfg(not(") { return Some(false); }
+    panic!("{rel}: #[{attr}] is a cfg(test) form the lint scan does not understand; extend cut_test_items or avoid it")
 }
 
-/// Blank, in both views, every item (and the attribute) behind `#[cfg(test)]`, whatever its kind or name; a `#![cfg(test)]`
-/// blanks the file. The item ends at its `;`, at the close of its first `{}` at bracket depth 0, or (a field, a statement
-/// or an argument) at a `,` or the enclosing close.
+/// Blank, in both views, every item behind `#[cfg(test)]` (with the attribute). Supported items: `mod`, `fn`, `use`, `impl`,
+/// `const`, `static`, optionally `pub` / `pub(..)`; a `mod`, `fn` or `impl` ends at its `;` or the close of its first `{}`,
+/// a `use`, `const` or `static` at its `;`. A `#![cfg(test)]` or any other item behind `#[cfg(test)]` panics: a scan that
+/// cannot tell where the item ends must not pass.
 fn cut_test_items(rel: &str, code: &mut [u8], text: &mut [u8]) {
-    const ITEM_WORDS: [&str; 17] = ["pub", "fn", "mod", "impl", "use", "const", "static", "struct", "enum", "trait", "type", "unsafe", "async", "extern", "union", "macro_rules", "default"];
     let n = code.len();
     let mut i = 0;
     while i < n {
@@ -175,35 +189,46 @@ fn cut_test_items(rel: &str, code: &mut [u8], text: &mut [u8]) {
         let inner = code.get(i + 1) == Some(&b'!');
         let open = i + 1 + inner as usize;
         if code.get(open) != Some(&b'[') { i += 1; continue; }
-        let close = matching(code, open).unwrap_or_else(|| panic!("src/{rel}: unbalanced attribute at byte {i}"));
-        if !is_cfg_test(std::str::from_utf8(&code[open + 1..close]).unwrap()) { i = close + 1; continue; }
-        if inner { blank(code, 0, n); blank(text, 0, n); return; }
-        // further attributes of the same item, then the item
+        let close = matching(code, open).unwrap_or_else(|| panic!("{rel}: unbalanced attribute at byte {i}"));
+        let attr = std::str::from_utf8(&code[open + 1..close]).unwrap();
+        if cfg_test_attr(rel, attr) != Some(true) { i = close + 1; continue; }
+        assert!(!inner, "{rel}: #![cfg(test)] is not supported by the lint scan");
+        // further attributes of the same item, then `pub`, `pub(..)`, then the item keyword
         let mut j = close + 1;
+        let skip_ws = |j: &mut usize, code: &[u8]| while *j < n && code[*j].is_ascii_whitespace() { *j += 1; };
         loop {
-            while j < n && code[j].is_ascii_whitespace() { j += 1; }
-            if code.get(j) == Some(&b'#') && code.get(j + 1) == Some(&b'[') { j = matching(code, j + 1).unwrap_or_else(|| panic!("src/{rel}: unbalanced attribute at byte {j}")) + 1; } else { break; }
+            skip_ws(&mut j, code);
+            if code.get(j) == Some(&b'#') && code.get(j + 1) == Some(&b'[') { j = matching(code, j + 1).unwrap_or_else(|| panic!("{rel}: unbalanced attribute at byte {j}")) + 1; } else { break; }
         }
-        let word: String = code[j..].iter().take_while(|&&c| is_ident(c)).map(|&c| c as char).collect();
-        let item_like = ITEM_WORDS.contains(&word.as_str());
+        let word = |j: usize, code: &[u8]| -> String { code[j..].iter().take_while(|&&c| is_ident(c)).map(|&c| c as char).collect() };
+        let mut w = word(j, code);
+        if w == "pub" {
+            j += 3;
+            skip_ws(&mut j, code);
+            if code.get(j) == Some(&b'(') { j = matching(code, j).unwrap_or_else(|| panic!("{rel}: unbalanced pub(..) at byte {j}")) + 1; skip_ws(&mut j, code); }
+            w = word(j, code);
+        }
+        if w == "const" {                                                   // `const fn` is a fn, `const X` an item that ends at `;`
+            let mut k = j + 5;
+            skip_ws(&mut k, code);
+            if matches!(word(k, code).as_str(), "fn" | "unsafe" | "async") { w = "fn".into(); }
+        }
+        let to_semicolon = match w.as_str() {
+            "use" | "const" | "static" => true,
+            "mod" | "fn" | "impl" => false,
+            _ => panic!("{rel}: the item behind #[cfg(test)] at byte {i} is `{w}`; the lint scan handles mod, fn, use, impl, const and static"),
+        };
         let mut depth = 0usize;
         let mut k = j;
         let end = loop {
-            assert!(k < n, "src/{rel}: the item behind #[cfg(test)] at byte {i} never ends");
+            assert!(k < n, "{rel}: the item behind #[cfg(test)] at byte {i} never ends");
             match code[k] {
                 b'(' | b'[' => depth += 1,
-                b')' | b']' => { if depth == 0 { break k; } depth -= 1; }
-                b'}' if depth == 0 => break k,
-                b'{' if depth == 0 => {
-                    let c = matching(code, k).unwrap_or_else(|| panic!("src/{rel}: unbalanced braces in the item behind #[cfg(test)] at byte {i}"));
-                    let mut e = c + 1;
-                    let mut w = e;
-                    while w < n && code[w].is_ascii_whitespace() { w += 1; }
-                    if code.get(w) == Some(&b';') { e = w + 1; }          // `use a::{b};`, `const X: u8 = { 1 };`
-                    break e;
-                }
+                b')' | b']' => depth = depth.saturating_sub(1),
+                b'{' if to_semicolon => depth += 1,
+                b'}' if to_semicolon => depth = depth.saturating_sub(1),
+                b'{' if depth == 0 => break matching(code, k).unwrap_or_else(|| panic!("{rel}: unbalanced braces in the item behind #[cfg(test)] at byte {i}")) + 1,
                 b';' if depth == 0 => break k + 1,
-                b',' if depth == 0 && !item_like => break k + 1,
                 _ => {}
             }
             k += 1;
@@ -239,7 +264,7 @@ fn fns(src: &Source) -> Vec<FnItem<'_>> {
                 b')' | b']' => depth = depth.saturating_sub(1),
                 b';' if depth == 0 => break (k, None),
                 b'{' if depth == 0 => {
-                    let close = matching(c, k).unwrap_or_else(|| panic!("src/{}: unbalanced braces in fn {name}", src.rel));
+                    let close = matching(c, k).unwrap_or_else(|| panic!("{}: unbalanced braces in fn {name}", src.rel));
                     break (k, Some((k, close + 1)));
                 }
                 _ => {}
@@ -258,8 +283,8 @@ fn fns(src: &Source) -> Vec<FnItem<'_>> {
 /// name is an error, never a silent pass.
 fn fn_body<'s>(src: &'s Source, name: &str) -> Result<(&'s str, &'s str), String> {
     let mut hit = fns(src).into_iter().filter(|f| f.name == name && !f.body_code.is_empty());
-    let first = hit.next().ok_or_else(|| format!("src/{}: no fn {name} with a body", src.rel))?;
-    if hit.next().is_some() { return Err(format!("src/{}: more than one fn {name}; name a unique one", src.rel)); }
+    let first = hit.next().ok_or_else(|| format!("{}: no fn {name} with a body", src.rel))?;
+    if hit.next().is_some() { return Err(format!("{}: more than one fn {name}; name a unique one", src.rel)); }
     Ok((first.body_code, first.body_text))
 }
 
@@ -286,7 +311,7 @@ fn check_decode_step_callers(srcs: &[Source]) -> Result<usize, String> {
             while !code.is_char_boundary(end) { end -= 1; }
             let line = code[..at].matches('\n').count() + 1;
             require(waits.iter().any(|w| code[at..end].contains(w)),
-                    || format!("src/{}:{line}: a caller of upload_and_encode_decode_step never waits through wait_ok or a checked wait", s.rel))?;
+                    || format!("{}:{line}: a caller of upload_and_encode_decode_step never waits through wait_ok or a checked wait", s.rel))?;
         }
     }
     Ok(calls)
@@ -295,16 +320,16 @@ fn check_decode_step_callers(srcs: &[Source]) -> Result<usize, String> {
 /// `wait_step_check` reads the intermediates with `check`, not `check_final`: a later step's buffer committed ahead of time
 /// (the two-deep pipeline) is legitimately pending and must stay in the log, not be an error.
 fn check_wait_step_check_uses_check(srcs: &[Source]) -> Result<(), String> {
-    let (body, _) = fn_body(file(srcs, "metal.rs")?, "wait_step_check")?;
-    require(body.contains(".check()") && !body.contains("check_final"), || format!("metal.rs wait_step_check must call `check` and never `check_final`: {body}"))
+    let (body, _) = fn_body(file(srcs, "src/metal.rs")?, "wait_step_check")?;
+    require(body.contains("m.check()") && !body.contains("check_final"), || format!("metal.rs wait_step_check must call `check` and never `check_final`: {body}"))
 }
 
 /// `Engine::wait_step` aborts at once, so it may not go through `wait_step_tier`, which waits the other staging buffers first;
 /// the checked method is the one that does.
 fn check_wait_step_aborts_at_once(srcs: &[Source]) -> Result<(), String> {
-    let e = file(srcs, "engine.rs")?;
+    let e = file(srcs, "src/engine.rs")?;
     let (body, _) = fn_body(e, "wait_step")?;
-    require(body.contains("wait_step_check(") && body.contains("fatal("), || format!("engine.rs wait_step must call wait_step_check and fatal: {body}"))?;
+    require(body.contains("wait_step_check(cb,") && body.contains("fatal(&msg)"), || format!("engine.rs wait_step must call wait_step_check and fatal: {body}"))?;
     require(!body.contains("wait_step_tier") && !body.contains("self.wait_step_check"), || format!("engine.rs wait_step reaches the tier quiesce: {body}"))?;
     let (checked, _) = fn_body(e, "wait_step_check")?;
     require(checked.contains("wait_step_tier("), || format!("engine.rs wait_step_check no longer calls wait_step_tier: {checked}"))
@@ -332,7 +357,7 @@ const SESSION_ENTRY_EXEMPT: [&str; 1] = ["reset_session"];
 /// Every pub entry point that takes a session refuses a poisoned one, directly or through the `_impl` it delegates to; the
 /// census finds the entry points itself and must equal `SESSION_ENTRY_POINTS` plus `SESSION_ENTRY_EXEMPT`.
 fn check_session_entry_points(srcs: &[Source]) -> Result<usize, String> {
-    let k = file(srcs, "kv256k.rs")?;
+    let k = file(srcs, "src/kv256k.rs")?;
     let mut found: Vec<String> = fns(k).into_iter().filter(|f| f.public && f.sig.contains("Kv256kSession")).map(|f| f.name).collect();
     found.sort();
     let mut want: Vec<String> = SESSION_ENTRY_POINTS.iter().map(|e| e.0).chain(SESSION_ENTRY_EXEMPT).map(String::from).collect();
@@ -346,9 +371,10 @@ fn check_session_entry_points(srcs: &[Source]) -> Result<usize, String> {
 }
 
 /// The kernel each wait of `append_fp16_steps` waits on, in source order (the argument of the nearest `pso(` before the
-/// wait). The pool test that sweeps an injected failure over the append's waits (`append_failure_sweep`) covers exactly
-/// these; a wait added or removed fails here until this list and that sweep are updated together. `kname` is the page
-/// summarize kernel, chosen by a variable.
+/// wait). A change detector, deliberately: the pool test that sweeps an injected failure over the append's waits
+/// (`append_failure_sweep`) finds how many there are at run time and needs no update, so this list is not what keeps it
+/// honest. It makes adding or removing a wait a decision someone sees (does the new wait take `checked`, does it poison?).
+/// `kname` is the page summarize kernel, chosen by a variable. That every wait takes the flag is checked separately.
 const APPEND_WAITS: [&str; 6] = ["k_broadcast_cs_hcs", "k_swa_compress_outer", "k_swa_load_from_engine", "k_copy_kv_to_paged", "k_fp16_to_wht_compress", "kname"];
 
 /// The kernel argument of the nearest `pso(` before `at` in `text`.
@@ -358,18 +384,28 @@ fn kernel_before(text: &str, at: usize) -> Option<String> {
     Some(text[p..end].trim().trim_matches('"').to_string())
 }
 
-/// The append has one body for both forms, so every wait in it takes the flag.
+/// How many waits of each form `body` (code view) has: `(all forms, the ones that are exactly `wait_mode(&cb, checked)`)`.
+/// The forms are `wait_mode(`, `wait_for(`, `.wait_check()` and `.wait_ok()`; only the first, with the flag, is a wait that
+/// returns its failure in the checked form.
+fn wait_counts(body: &str) -> (usize, usize) {
+    let all = ["wait_mode(", "wait_for(", ".wait_check()", ".wait_ok()"].iter().map(|w| body.matches(w).count()).sum();
+    (all, body.matches("wait_mode(&cb, checked)").count())
+}
+
+/// The append has one body for both forms, so every wait in it takes the flag: no wait of any form but `wait_mode(&cb,
+/// checked)`, and the census of those equals `APPEND_WAITS`.
 fn check_append_has_one_body(srcs: &[Source]) -> Result<usize, String> {
-    let k = file(srcs, "kv256k.rs")?;
+    let k = file(srcs, "src/kv256k.rs")?;
     let (imp, _) = fn_body(k, "append_fp16_impl")?;
     let (steps, steps_text) = fn_body(k, "append_fp16_steps")?;
     for (name, body) in [("append_fp16_impl", imp), ("append_fp16_steps", steps)] {
-        require(!body.contains("wait_ok"), || format!("{name} has an aborting wait"))?;
+        let (all, flagged) = wait_counts(body);
+        require(all == flagged, || format!("{name} has {} wait(s) that are not `wait_mode(&cb, checked)`: an aborting or unflagged wait would abort the checked form", all - flagged))?;
         require(!body.contains("zero_cs_slots("), || format!("{name} zeroes through the aborting zero_cs_slots"))?;
     }
     let wait = "wait_mode(&cb, checked)";
     let census: Vec<String> = steps_text.match_indices(wait).map(|(at, _)| kernel_before(steps_text, at).unwrap_or_else(|| "?".into())).collect();
-    require(census == APPEND_WAITS, || format!("the waits of append_fp16_steps changed: found {census:?}, listed {APPEND_WAITS:?}: update the ignored pool test's append sweeps, then APPEND_WAITS"))?;
+    require(census == APPEND_WAITS, || format!("the waits of append_fp16_steps changed: found {census:?}, listed {APPEND_WAITS:?}: check the new wait takes `checked` and poisons, then update APPEND_WAITS"))?;
     require(steps.contains("zero_cs_slots_impl(&[cs_slot], checked)"), || "append_fp16_steps no longer zeroes the CS slot through zero_cs_slots_impl(.., checked)".into())?;
     require(flat(imp).contains("sess.poison_on_err(Err(m))"), || "a failed append must poison the session in both forms".into())?;
     let args = "(sess, src_pos0, n_toks, swa_src_first_pos, swa_nkeys, load_cs, ";
@@ -383,7 +419,7 @@ fn check_append_has_one_body(srcs: &[Source]) -> Result<usize, String> {
 /// Everything after the load's CS broadcast runs inside one call whose `Err` goes through `poison_on_err`, and the summary
 /// pages are claimed all or nothing (`m5_failed_allocations_...` is the behavioural check).
 fn check_load_poisons_after_cs_broadcast(srcs: &[Source]) -> Result<(), String> {
-    let k = file(srcs, "kv256k.rs")?;
+    let k = file(srcs, "src/kv256k.rs")?;
     let steps = flat(fn_body(k, "load_session_steps")?.1);
     let tail = flat(fn_body(k, "load_session_after_cs")?.1);
     let at = |h: &str, n: &str| h.find(n).ok_or_else(|| format!("`{n}` is missing from {h}"));
@@ -403,7 +439,7 @@ fn check_load_poisons_after_cs_broadcast(srcs: &[Source]) -> Result<(), String> 
 /// The append's summary step claims its pages all or nothing through `claim_missing_summary_pages`, before the kernel list is
 /// built.
 fn check_append_claims_summary_pages_whole(srcs: &[Source]) -> Result<(), String> {
-    let steps = flat(fn_body(file(srcs, "kv256k.rs")?, "append_fp16_steps")?.1);
+    let steps = flat(fn_body(file(srcs, "src/kv256k.rs")?, "append_fp16_steps")?.1);
     require(steps.contains("claim_missing_summary_pages(&mut self.free_sum, sess, first_lp..completed_end)?"), || format!("the append no longer claims its summary pages whole: {steps}"))?;
     require(!steps.contains("alloc_sum_page"), || "the append takes summary pages one at a time again".into())?;
     require(!steps.contains("sess.sum_pages[lp] ="), || "the append records a summary page itself, before its kernel".into())?;
@@ -413,7 +449,7 @@ fn check_append_claims_summary_pages_whole(srcs: &[Source]) -> Result<(), String
 
 /// `load_session_impl` refuses a radix-attached session before the CS broadcast: the refusal writes and poisons nothing.
 fn check_load_refuses_radix_first(srcs: &[Source]) -> Result<(), String> {
-    let imp = flat(fn_body(file(srcs, "kv256k.rs")?, "load_session_impl")?.1);
+    let imp = flat(fn_body(file(srcs, "src/kv256k.rs")?, "load_session_impl")?.1);
     let at = |n: &str| imp.find(n).ok_or_else(|| format!("`{n}` is missing from {imp}"));
     require(at("sess.refuse_if_poisoned(")? < at("sess.refuse_if_radix_attached(\"load_session_from_engine\")?;")?, || "the poison guard must come first".into())?;
     require(at("sess.refuse_if_radix_attached(")? < at("self.load_session_steps(")?, || format!("the radix guard must come before the steps: {imp}"))?;
@@ -424,269 +460,338 @@ fn check_load_refuses_radix_first(srcs: &[Source]) -> Result<(), String> {
     require(!before[body_open + 1..].contains(['{', '}']), || format!("a guard sits inside a block: {before}"))
 }
 
-/// `#[allow(clippy::disallowed_methods)]` is how a module is permitted a method `clippy.toml` bans; only the module that owns
-/// the raw wait may carry one.
-fn check_disallowed_methods_allowed_only_in_metal(srcs: &[Source]) -> Result<usize, String> {
+/// Every attribute (`#[..]` and `#![..]`) in `code`, with its spaces removed.
+fn attributes(code: &str) -> Vec<String> {
+    let c = code.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] == b'#' {
+            let open = i + 1 + (c.get(i + 1) == Some(&b'!')) as usize;
+            if c.get(open) == Some(&b'[') {
+                if let Some(close) = matching(c, open) {
+                    out.push(code[open + 1..close].chars().filter(|ch| !ch.is_whitespace()).collect());
+                    i = close;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Does the attribute text (spaces removed) name the lint or group `name` (`clippy::all` is not `clippy::allow_attributes`)?
+fn names_lint(attr: &str, name: &str) -> bool {
+    attr.match_indices(name).any(|(at, _)| !attr[at + name.len()..].chars().next().is_some_and(|c| is_ident(c as u8)))
+}
+
+/// `clippy.toml` bans a method and `[lints.clippy]` denies the ban; an attribute that allows, expects or warns on the lint
+/// (`clippy::disallowed_methods`) or on a group holding it (`clippy::all`, `clippy::style`) lifts it for what it covers. Run
+/// over `src/`, `tests/` and `examples/`, with test code kept: no file may name a group in such an attribute, and only
+/// `src/metal.rs` may name the lint itself (the one raw wait, and the fixture that needs one). Returns how many allows of the
+/// lint it saw.
+fn check_no_attribute_silences_the_ban(srcs: &[Source]) -> Result<usize, String> {
     let mut n = 0;
     for s in srcs {
-        let squeezed: String = s.code.chars().filter(|c| !c.is_whitespace()).collect();
-        if !squeezed.contains("clippy::disallowed_methods") { continue; }
-        n += 1;
-        require(s.rel == "metal.rs", || format!("src/{} names clippy::disallowed_methods (an allow): only metal.rs may permit a banned method", s.rel))?;
+        for attr in attributes(&s.all_code) {
+            if !["allow(", "expect(", "warn("].iter().any(|w| attr.contains(w)) { continue; }
+            for group in ["clippy::all", "clippy::style"] {
+                require(!names_lint(&attr, group), || format!("{}: #[{attr}] silences clippy::disallowed_methods through the group {group}", s.rel))?;
+            }
+            if names_lint(&attr, "clippy::disallowed_methods") {
+                n += 1;
+                require(s.rel == "src/metal.rs", || format!("{}: #[{attr}] lifts the ban on the raw wait; only src/metal.rs may", s.rel))?;
+            }
+        }
     }
     Ok(n)
 }
 
 // ---- tests --------------------------------------------------------------------------------------------------------
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn src(rel: &str, text: &str) -> Source { Source::parse(rel, text) }
+fn src(rel: &str, text: &str) -> Source { Source::parse(rel, text) }
 
-    /// The real tree plus one planted file.
-    fn with(srcs: &[Source], rel: &str, text: &str) -> Vec<Source> {
-        let mut v = srcs.to_vec();
-        v.push(src(rel, text));
-        v
+/// The real tree plus one planted file.
+fn with(srcs: &[Source], rel: &str, text: &str) -> Vec<Source> {
+    let mut v = srcs.to_vec();
+    v.push(src(rel, text));
+    v
+}
+
+// -- the scan sees everything --
+
+#[test]
+fn the_scan_reaches_every_depth_of_src_tests_and_examples() {
+    let all = all_sources();
+    for must in ["src/metal.rs", "src/kv256k.rs", "src/engine.rs", "src/openai/server.rs", "src/openai/mod.rs", "src/openai/prefix.rs", "src/openai/engine_api.rs"] {
+        assert!(all.iter().any(|s| s.rel == must), "the scan never saw {must}");
     }
-
-    // -- the scan sees everything --
-
-    #[test]
-    fn the_scan_reaches_every_depth_of_src() {
-        let all = sources();
-        for must in ["metal.rs", "kv256k.rs", "engine.rs", "openai/server.rs", "openai/mod.rs", "openai/prefix.rs", "openai/engine_api.rs"] {
-            assert!(all.iter().any(|s| s.rel == must), "the scan never saw src/{must}");
-        }
-        let openai = all.iter().filter(|s| s.rel.starts_with("openai/")).count();
-        assert!(openai >= 10, "scanned only {openai} files under src/openai");
-        // and it is the whole directory: every .rs under src, counted by a second walk that follows no rule of ours
-        fn count(d: &Path) -> usize { std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()).map(|p| if p.is_dir() { count(&p) } else { (p.extension().is_some_and(|e| e == "rs")) as usize }).sum() }
-        assert_eq!(all.len(), count(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src")));
+    let under = |d: &str| all.iter().filter(|s| s.rel.starts_with(d)).count();
+    assert!(under("src/openai/") >= 10, "scanned only {} files under src/openai", under("src/openai/"));
+    // every .rs under each directory, counted by a second walk that follows no rule of ours
+    fn count(d: &Path) -> usize { std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()).map(|p| if p.is_dir() { count(&p) } else { (p.extension().is_some_and(|e| e == "rs")) as usize }).sum() }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for d in ["src", "tests", "examples"] {
+        assert!(under(&format!("{d}/")) > 0, "nothing scanned under {d}/");
+        assert_eq!(under(&format!("{d}/")), count(&root.join(d)), "{d}/");
     }
+    assert_eq!(sources().len(), under("src/"));
+}
 
-    #[test]
-    fn the_walk_descends_into_nested_directories() {
-        let root = std::env::temp_dir().join(format!("inkling-lints-walk-{}", std::process::id()));
-        let deep = root.join("a").join("b").join("c");
-        std::fs::create_dir_all(&deep).unwrap();
-        for p in [root.join("top.rs"), root.join("a/mid.rs"), deep.join("leaf.rs"), deep.join("not_rust.txt")] { std::fs::write(p, "").unwrap(); }
-        let mut out = Vec::new();
-        walk(&root, &mut out);
-        std::fs::remove_dir_all(&root).unwrap();
-        let rels: Vec<String> = out.iter().map(|p| p.strip_prefix(&root).unwrap().to_str().unwrap().to_string()).collect();
-        assert_eq!(rels, vec!["a/b/c/leaf.rs", "a/mid.rs", "top.rs"]);
+#[test]
+fn the_walk_descends_into_nested_directories() {
+    let root = std::env::temp_dir().join(format!("inkling-lints-walk-{}", std::process::id()));
+    let deep = root.join("a").join("b").join("c");
+    std::fs::create_dir_all(&deep).unwrap();
+    for p in [root.join("top.rs"), root.join("a/mid.rs"), deep.join("leaf.rs"), deep.join("not_rust.txt")] { std::fs::write(p, "").unwrap(); }
+    let mut out = Vec::new();
+    walk(&root, &mut out);
+    std::fs::remove_dir_all(&root).unwrap();
+    let rels: Vec<String> = out.iter().map(|p| p.strip_prefix(&root).unwrap().to_str().unwrap().to_string()).collect();
+    assert_eq!(rels, vec!["a/b/c/leaf.rs", "a/mid.rs", "top.rs"]);
+}
+
+// -- comments and literals --
+
+fn views(s: &str) -> (String, String) { let (c, t) = blank_views(s); (String::from_utf8(c).unwrap(), String::from_utf8(t).unwrap()) }
+
+#[test]
+fn comments_are_blanked_in_both_views_and_offsets_hold() {
+    let s = "a(); // x.wait_ok()\n/// y.wait_ok()\n/* z.wait_ok() /* nested */ still */ b();\n";
+    let (c, t) = views(s);
+    assert_eq!((c.len(), t.len()), (s.len(), s.len()));
+    assert!(!c.contains("wait_ok") && !t.contains("wait_ok"), "{c:?}");
+    assert!(c.contains("a();") && c.contains("b();") && c.matches('\n').count() == 3);
+}
+
+#[test]
+fn strings_are_blanked_in_code_and_kept_in_text() {
+    let s = r##"f("// not a comment { ", r#"raw "quoted" } "#, b"bytes {", br#"raw bytes {"#); g();"##;
+    let (c, t) = views(s);
+    assert!(!c.contains('{') && !c.contains("raw") && !c.contains("bytes"), "{c}");
+    assert!(c.contains("g();"), "an item after the strings was lost: {c}");
+    assert!(t.contains("// not a comment {") && t.contains(r#"raw "quoted" } "#), "{t}");
+    let (c, _) = views(r#"x("a \" // still a string"); y();"#);
+    assert!(c.contains("y();") && !c.contains("still"), "an escaped quote ended the string: {c}");
+}
+
+#[test]
+fn a_char_literal_is_told_from_a_lifetime() {
+    let (c, _) = views(r#"fn f<'a>(x: &'a str) { let q = '"'; let b = '{'; let e = '\''; let u = '\u{7b}'; let w = 'é'; x }"#);
+    assert!(c.contains("fn f<'a>(x: &'a str)"), "{c}");
+    assert_eq!(c.matches('{').count(), 1, "a char literal's brace survived, or the body's did not: {c}");
+    assert_eq!(c.matches('}').count(), 1, "{c}");
+    let (c, _) = views("'outer: loop { break 'outer; }");
+    assert!(c.contains("'outer: loop") && c.contains("break 'outer;"), "{c}");
+}
+
+// -- cfg(test) --
+
+fn live(s: &str) -> String { src("t.rs", s).code }
+
+#[test]
+fn every_cfg_test_item_is_cut_whatever_its_name() {
+    for name in ["tests", "checked_tests", "real_tests", "anything_at_all"] {
+        let l = live(&format!("fn keep_a() {{}}\n#[cfg(test)]\nmod {name} {{\n    fn bad() {{ x.waitUntilCompleted(); let s = \"}}\"; }}\n}}\nfn keep_b() {{}}\n"));
+        assert!(l.contains("keep_a") && l.contains("keep_b") && !l.contains("bad") && !l.contains("waitUntilCompleted"), "mod {name}: {l}");
     }
+}
 
-    // -- comments and literals --
+#[test]
+fn the_supported_item_kinds_are_cut_to_their_end() {
+    let l = live("#[cfg(test)]\n#[allow(dead_code)]\npub(crate) fn a() -> Result<(), String> { x }\n#[cfg(test)] pub use crate::m::{b, c};\n#[cfg(test)] const N: usize = { 3 };\n\
+                  #[cfg(test)] static L: Mutex<()> = Mutex::new(());\n#[cfg(test)] impl<T: Fn(u8) -> u8> S<T> where T: Copy { fn z() {} }\n#[cfg(test)] const fn f() -> [u8; 2] { [0; 2] }\n#[cfg(test)] mod m;\nfn keep() {}\n");
+    assert_eq!(l.split_whitespace().collect::<Vec<_>>(), ["fn", "keep()", "{}"], "{l}");
+}
 
-    fn views(s: &str) -> (String, String) { let (c, t) = blank_views(s); (String::from_utf8(c).unwrap(), String::from_utf8(t).unwrap()) }
-
-    #[test]
-    fn comments_are_blanked_in_both_views_and_offsets_hold() {
-        let s = "a(); // x.wait_ok()\n/// y.wait_ok()\n/* z.wait_ok() /* nested */ still */ b();\n";
-        let (c, t) = views(s);
-        assert_eq!((c.len(), t.len()), (s.len(), s.len()));
-        assert!(!c.contains("wait_ok") && !t.contains("wait_ok"), "{c:?}");
-        assert!(c.contains("a();") && c.contains("b();") && c.matches('\n').count() == 3);
+#[test]
+fn a_cfg_test_shape_the_scan_does_not_know_fails_instead_of_guessing() {
+    for bad in ["#![cfg(test)]\nfn a() {}\n", "struct S {\n    #[cfg(test)]\n    t: u8,\n}\n", "fn f() {\n    #[cfg(test)]\n    check();\n}\n",
+                "#[cfg(test)]\nstruct S;\n", "#[cfg(all(test, unix))]\nfn a() {}\n"] {
+        assert!(std::panic::catch_unwind(|| live(bad)).is_err(), "{bad:?} was passed over");
     }
+}
 
-    #[test]
-    fn strings_are_blanked_in_code_and_kept_in_text() {
-        let s = r##"f("// not a comment { ", r#"raw "quoted" } "#, b"bytes {", br#"raw bytes {"#); g();"##;
-        let (c, t) = views(s);
-        assert!(!c.contains('{') && !c.contains("raw") && !c.contains("bytes"), "{c}");
-        assert!(c.contains("g();"), "an item after the strings was lost: {c}");
-        assert!(t.contains("// not a comment {") && t.contains(r#"raw "quoted" } "#), "{t}");
-        let (c, _) = views(r#"x("a \" // still a string"); y();"#);
-        assert!(c.contains("y();") && !c.contains("still"), "an escaped quote ended the string: {c}");
+#[test]
+fn code_that_builds_without_cfg_test_is_live() {
+    let l = live("#[cfg(any(test, feature = \"test-inject\"))]\npub mod inject { fn kept() {} }\n#[cfg(not(test))]\nfn also_kept() {}\n#[cfg(unix)]\nfn unix() {}\n#[cfg(any(test, feature = \"x\"))]\nif r.is_ok() { go() }\n");
+    assert!(l.contains("kept()") && l.contains("also_kept") && l.contains("unix()") && l.contains("go()"), "{l}");
+}
+
+// -- fn bodies --
+
+#[test]
+fn fn_body_does_not_depend_on_indentation_or_neighbours() {
+    let s = src("t.rs", "mod m {\n  impl X {\n      pub fn one(&self) -> Result<(), String> { if a { b } else { c } }\n\
+               fn two<F: Fn(u8) -> u8>(f: F) where F: Copy {\n        let s = \"}\"; let c = '}';\n        inner();\n    }\n  }\n}\npub fn one_more() { x }\nfn three() { y }\n");
+    assert_eq!(fn_body(&s, "one").unwrap().0.split_whitespace().collect::<String>(), "{ifa{b}else{c}}");
+    let two = fn_body(&s, "two").unwrap().1;
+    assert!(two.contains("inner();") && two.contains("\"}\"") && !two.contains("pub fn one_more") && !two.contains("three"), "{two}");
+    assert!(fn_body(&s, "one_more").unwrap().0.contains('x'), "a prefix of another name matched");
+    assert!(fn_body(&s, "missing").is_err());
+    let dup = src("t.rs", "fn a() { 1 }\nmod m { fn a() { 2 } }\n");
+    assert!(fn_body(&dup, "a").unwrap_err().contains("more than one"));
+    let decl = src("t.rs", "trait T { fn a(&self); }\n");
+    assert!(fn_body(&decl, "a").is_err(), "a body-less declaration passed");
+}
+
+#[test]
+fn fns_reports_bare_pub_and_the_signature() {
+    let s = src("t.rs", "impl X {\n pub fn a(s: &mut Kv256kSession) -> u8 { 0 }\n pub(crate) fn b(s: &mut Kv256kSession) {}\n fn c(s: &Kv256kSession) {}\n}\npub fn d(s: &Kv256kSession,\n  n: usize) {}\n");
+    let got: Vec<(String, bool, bool)> = fns(&s).into_iter().map(|f| (f.name, f.public, f.sig.contains("Kv256kSession"))).collect();
+    assert_eq!(got, vec![("a".into(), true, true), ("b".into(), false, true), ("c".into(), false, true), ("d".into(), true, true)]);
+}
+
+// -- the lints, on the real tree --
+
+#[test]
+fn every_caller_of_upload_and_encode_decode_step_waits_through_wait_ok_or_a_checked_wait() {
+    let all = sources();
+    let calls = check_decode_step_callers(&all).unwrap();
+    eprintln!("{} files, {calls} callers of upload_and_encode_decode_step", all.len());
+    assert!(calls >= 3, "found only {calls} callers: the scan no longer sees them");
+}
+
+#[test]
+fn the_decode_step_caller_scan_sees_a_bare_wait_and_a_missing_one() {
+    let one = |code: &str| check_decode_step_callers(&[src("t.rs", code)]);
+    assert_eq!(one("let (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0)?;\ncb.commit();\ncb.wait_ok();"), Ok(1));
+    assert_eq!(one("let (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0)?;\ncb.commit();\nwait_mode(&cb, true)?;"), Ok(1));
+    assert!(one("let (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0)?;\ncb.commit();\ncb.waitUntilCompleted();").is_err(), "a raw wait passed");
+    assert!(one("let (cb, p) = pool.upload_and_encode_decode_step(a, 0, 0, 1, 0)?;\ncb.commit();\nlet (cb2, p2) = pool.upload_and_encode_decode_step(b, 0, 0, 1, 0)?;\ncb2.wait_ok();").is_err(),
+            "a caller with no wait before the next call passed");
+    assert!(one("let (cb, p) = Kv256kPool::upload_and_encode_decode_step(&mut pool, s, 0, 0, 1, 0)?;\ncb.commit();").is_err(), "a path-style caller with no wait passed");
+    assert_eq!(one("    pub fn upload_and_encode_decode_step(&mut self) {}"), Ok(0), "the definition was counted as a caller");
+    assert!(one("// cb.wait_ok();\nlet (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0)?;\ncommit(\"cb.wait_ok()\");").is_err(), "a wait named in a comment or a string counted");
+    assert_eq!(one("#[cfg(test)]\nmod checked_tests { fn t() { pool.upload_and_encode_decode_step(s, 0, 0, 1, 0); } }"), Ok(0), "a test-only caller was scanned as live");
+}
+
+#[test]
+fn wait_step_check_reads_intermediates_with_check_and_not_check_final() {
+    check_wait_step_check_uses_check(&sources()).unwrap();
+}
+
+#[test]
+fn wait_step_aborts_at_once_and_does_not_reach_the_tier_quiesce() {
+    check_wait_step_aborts_at_once(&sources()).unwrap();
+}
+
+#[test]
+fn every_session_entry_point_refuses_a_poisoned_session() {
+    let n = check_session_entry_points(&sources()).unwrap();
+    eprintln!("{n} session entry points guarded, {} exempt", SESSION_ENTRY_EXEMPT.len());
+}
+
+#[test]
+fn the_append_has_one_body_and_every_wait_in_it_takes_the_flag() {
+    let n = check_append_has_one_body(&sources()).unwrap();
+    eprintln!("{n} waits in append_fp16_steps, each in APPEND_WAITS");
+}
+
+#[test]
+fn a_load_that_fails_after_the_cs_broadcast_poisons_and_claims_its_summary_pages_whole() {
+    check_load_poisons_after_cs_broadcast(&sources()).unwrap();
+}
+
+#[test]
+fn the_append_claims_its_summary_pages_whole() {
+    check_append_claims_summary_pages_whole(&sources()).unwrap();
+}
+
+#[test]
+fn the_load_refuses_radix_pages_before_it_runs_anything() {
+    check_load_refuses_radix_first(&sources()).unwrap();
+}
+
+#[test]
+fn no_attribute_silences_the_raw_wait_ban() {
+    let all = all_sources();
+    let n = check_no_attribute_silences_the_ban(&all).unwrap();
+    assert!(n >= 1, "src/metal.rs carries no allow: the raw wait inside CmdBufWait is not permitted, or the scan sees nothing");
+    eprintln!("{} files (src, tests, examples), {n} allow(s) of clippy::disallowed_methods, all in src/metal.rs", all.len());
+}
+
+/// The raw-wait ban is a clippy rule, so deleting its configuration would silence it without failing anything. `cargo ban`
+/// enforces it; this keeps the configuration in place under `cargo test`.
+#[test]
+fn the_raw_wait_ban_is_configured() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let squeeze = |f: &str| -> String { std::fs::read_to_string(root.join(f)).unwrap_or_else(|e| panic!("{f}: {e}")).chars().filter(|c| !c.is_whitespace()).collect() };
+    let clippy = squeeze("clippy.toml");
+    assert!(clippy.contains("objc2_metal::MTLCommandBuffer::waitUntilCompleted"), "clippy.toml no longer bans the raw wait: {clippy}");
+    let cargo = squeeze("Cargo.toml");
+    assert!(cargo.contains("[lints.clippy]") && cargo.contains("disallowed_methods=\"deny\""), "Cargo.toml no longer denies clippy::disallowed_methods");
+    let alias = squeeze(".cargo/config.toml");
+    assert!(alias.contains("ban=\"clippy--locked--all-targets--all-features--") && alias.contains("-Dclippy::disallowed_methods"), "`cargo ban` is gone or no longer runs the ban over every target: {alias}");
+}
+
+// -- a violation planted in src/openai/ fails each lint that scans every file --
+
+#[test]
+fn a_violation_planted_in_openai_fails_the_decode_step_scan() {
+    let real = sources();
+    let bad = with(&real, "src/openai/planted.rs", "fn f(pool: &mut Pool) {\n    let (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0).unwrap();\n    cb.commit();\n}\n");
+    let e = check_decode_step_callers(&bad).unwrap_err();
+    assert!(e.contains("src/openai/planted.rs:2"), "{e}");
+    let ok = with(&real, "src/openai/planted.rs", "fn f(pool: &mut Pool) {\n    let (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0).unwrap();\n    cb.commit();\n    cb.wait_ok();\n}\n");
+    check_decode_step_callers(&ok).unwrap();
+}
+
+#[test]
+fn a_violation_planted_in_openai_tests_or_examples_fails_the_allow_scan() {
+    let real = all_sources();
+    let fails = |rel: &str, attr: &str| check_no_attribute_silences_the_ban(&with(&real, rel, &format!("{attr}\nfn f() {{}}\n"))).is_err();
+    for rel in ["src/openai/planted.rs", "tests/planted.rs", "examples/planted.rs"] {
+        assert!(fails(rel, "#[allow(clippy::disallowed_methods)]"), "{rel}: the lint itself");
+        assert!(fails(rel, "#![allow( clippy :: disallowed_methods )]"), "{rel}: inner, spaced");
+        assert!(fails(rel, "#[allow(clippy::all)]"), "{rel}: the group all");
+        assert!(fails(rel, "#[allow(clippy::style)]"), "{rel}: the group style");
+        assert!(fails(rel, "#[expect(clippy::style)]"), "{rel}: expect");
+        assert!(fails(rel, "#[warn(clippy::all)]"), "{rel}: warn lowers a deny");
+        assert!(fails(rel, "#[cfg_attr(test, allow(clippy::all))]"), "{rel}: through cfg_attr");
+        assert!(!fails(rel, "#[allow(clippy::too_many_arguments)]"), "{rel}: an unrelated allow was refused");
+        assert!(!fails(rel, "#[allow(clippy::allow_attributes)]"), "{rel}: a name that only starts like the group was refused");
     }
+    // test-only code is read too: an allow behind #[cfg(test)] is still an allow
+    assert!(check_no_attribute_silences_the_ban(&with(&real, "src/planted.rs", "#[cfg(test)]\nmod m {\n    #[allow(clippy::all)]\n    fn f() {}\n}\n")).is_err());
+}
 
-    #[test]
-    fn a_char_literal_is_told_from_a_lifetime() {
-        let (c, _) = views(r#"fn f<'a>(x: &'a str) { let q = '"'; let b = '{'; let e = '\''; let u = '\u{7b}'; let w = 'é'; x }"#);
-        assert!(c.contains("fn f<'a>(x: &'a str)"), "{c}");
-        assert_eq!(c.matches('{').count(), 1, "a char literal's brace survived, or the body's did not: {c}");
-        assert_eq!(c.matches('}').count(), 1, "{c}");
-        let (c, _) = views("'outer: loop { break 'outer; }");
-        assert!(c.contains("'outer: loop") && c.contains("break 'outer;"), "{c}");
+// -- a violation planted in the file a single-file lint reads fails it --
+
+/// The real tree with `from` replaced by `to` in the live code and text of `rel`.
+fn mutated(rel: &str, from: &str, to: &str) -> Vec<Source> {
+    let mut all = sources();
+    let s = all.iter_mut().find(|s| s.rel == rel).unwrap();
+    assert!(s.code.contains(from) || s.text.contains(from), "the mutation target {from:?} is not in {rel}");   // a string is only in `text`
+    s.code = s.code.replacen(from, to, 1);
+    s.text = s.text.replacen(from, to, 1);
+    all
+}
+
+#[test]
+fn each_single_file_lint_fails_on_a_planted_violation() {
+    assert!(check_wait_step_check_uses_check(&mutated("src/metal.rs", "m.check()", "m.check_final()")).is_err());
+    assert!(check_wait_step_aborts_at_once(&mutated("src/engine.rs", "wait_step_check(cb, self.tier", "wait_step_tier(cb, self.tier")).is_err());
+    assert!(check_session_entry_points(&mutated("src/kv256k.rs", "pub fn step_one_checked(", "pub fn step_one_renamed(")).is_err(), "a renamed entry point passed the census");
+    let mut with_extra = sources();
+    let k = with_extra.iter_mut().find(|s| s.rel == "src/kv256k.rs").unwrap();
+    for v in [&mut k.code, &mut k.text] { v.push_str("\nimpl Kv256kPool { pub fn brand_new(&mut self, s: &mut Kv256kSession) {} }\n"); }
+    assert!(check_session_entry_points(&with_extra).unwrap_err().contains("brand_new"), "an unlisted entry point passed");
+    assert!(check_append_has_one_body(&mutated("src/kv256k.rs", "wait_mode(&cb, checked)?;\n            } else {", "wait_mode(&cb, checked)?; wait_mode(&cb, checked)?;\n            } else {")).is_err(), "a seventh wait passed");
+    assert!(check_append_claims_summary_pages_whole(&mutated("src/kv256k.rs", "claim_missing_summary_pages(&mut self.free_sum", "alloc_sum_page(&mut self.free_sum")).is_err());
+    assert!(check_load_refuses_radix_first(&mutated("src/kv256k.rs", "sess.refuse_if_radix_attached(\"load_session_from_engine\")?;", "")).is_err());
+    // every wait of every form in the append takes the flag: a plain aborting wait, an unflagged wait_mode and wait_for, a bare
+    // wait_check, planted where the APPEND_WAITS census does not look (the impl) and where it does (the steps)
+    for plant in ["cb.wait_ok();", "wait_mode(&cb, true)?;", "wait_for(sess, &cb, true)?;", "cb.wait_check()?;"] {
+        let e = check_append_has_one_body(&mutated("src/kv256k.rs", "for pid in hot_pids { self.lru.unpin(pid); }\n                sess.poison_on_err(Err(m))", &format!("{plant}\n                sess.poison_on_err(Err(m))"))).unwrap_err();
+        assert!(e.contains("append_fp16_impl has 1 wait(s) that are not `wait_mode(&cb, checked)`"), "{plant} in the impl: {e}");
+        let e = check_append_has_one_body(&mutated("src/kv256k.rs", "wait_mode(&cb, checked)?;\n            } else {", &format!("{plant}\n            }} else {{"))).unwrap_err();
+        assert!(e.contains("append_fp16_steps has 1 wait(s) that are not"), "{plant} in the steps (replacing a flagged wait): {e}");
     }
-
-    // -- cfg(test) --
-
-    fn live(s: &str) -> String { src("t.rs", s).code }
-
-    #[test]
-    fn every_cfg_test_item_is_cut_whatever_its_name_or_kind() {
-        for name in ["tests", "checked_tests", "real_tests", "anything_at_all"] {
-            let l = live(&format!("fn keep_a() {{}}\n#[cfg(test)]\nmod {name} {{\n    fn bad() {{ x.waitUntilCompleted(); let s = \"}}\"; }}\n}}\nfn keep_b() {{}}\n"));
-            assert!(l.contains("keep_a") && l.contains("keep_b") && !l.contains("bad") && !l.contains("waitUntilCompleted"), "mod {name}: {l}");
-        }
-        let l = live("#[cfg(test)]\n#[allow(dead_code)]\npub(crate) fn a() -> Result<(), String> { x }\n#[cfg(test)] use crate::m::{b, c};\n#[cfg(test)] const N: usize = { 3 };\n\
-                      #[cfg(test)] static L: Mutex<()> = Mutex::new(());\n#[cfg(test)] impl<T: Fn(u8) -> u8> S<T> where T: Copy { fn z() {} }\nfn keep() {}\n");
-        assert_eq!(l.split_whitespace().collect::<Vec<_>>(), ["fn", "keep()", "{}"], "{l}");
-        let l = live("struct S {\n    #[cfg(test)]\n    t: Vec<u8>,\n    live: u8,\n}\nfn f() {\n    #[cfg(test)]\n    check();\n    run();\n}\n");
-        assert!(!l.contains("Vec<u8>") && !l.contains("check") && l.contains("live: u8") && l.contains("run();"), "{l}");
-        assert!(live("#![cfg(test)]\nfn bad() {}\n").trim().is_empty());
-    }
-
-    #[test]
-    fn code_that_builds_without_cfg_test_is_live() {
-        let l = live("#[cfg(any(test, feature = \"test-inject\"))]\npub mod inject { fn kept() {} }\n#[cfg(not(test))]\nfn also_kept() {}\n#[cfg(all(test, unix))]\nfn cut() {}\n");
-        assert!(l.contains("kept()") && l.contains("also_kept") && !l.contains("cut()"), "{l}");
-    }
-
-    // -- fn bodies --
-
-    #[test]
-    fn fn_body_does_not_depend_on_indentation_or_neighbours() {
-        let s = src("t.rs", "mod m {\n  impl X {\n      pub fn one(&self) -> Result<(), String> { if a { b } else { c } }\n\
-                   fn two<F: Fn(u8) -> u8>(f: F) where F: Copy {\n        let s = \"}\"; let c = '}';\n        inner();\n    }\n  }\n}\npub fn one_more() { x }\nfn three() { y }\n");
-        assert_eq!(fn_body(&s, "one").unwrap().0.split_whitespace().collect::<String>(), "{ifa{b}else{c}}");
-        let two = fn_body(&s, "two").unwrap().1;
-        assert!(two.contains("inner();") && two.contains("\"}\"") && !two.contains("pub fn one_more") && !two.contains("three"), "{two}");
-        assert!(fn_body(&s, "one_more").unwrap().0.contains('x'), "a prefix of another name matched");
-        assert!(fn_body(&s, "missing").is_err());
-        let dup = src("t.rs", "fn a() { 1 }\nmod m { fn a() { 2 } }\n");
-        assert!(fn_body(&dup, "a").unwrap_err().contains("more than one"));
-        let decl = src("t.rs", "trait T { fn a(&self); }\n");
-        assert!(fn_body(&decl, "a").is_err(), "a body-less declaration passed");
-    }
-
-    #[test]
-    fn fns_reports_bare_pub_and_the_signature() {
-        let s = src("t.rs", "impl X {\n pub fn a(s: &mut Kv256kSession) -> u8 { 0 }\n pub(crate) fn b(s: &mut Kv256kSession) {}\n fn c(s: &Kv256kSession) {}\n}\npub fn d(s: &Kv256kSession,\n  n: usize) {}\n");
-        let got: Vec<(String, bool, bool)> = fns(&s).into_iter().map(|f| (f.name, f.public, f.sig.contains("Kv256kSession"))).collect();
-        assert_eq!(got, vec![("a".into(), true, true), ("b".into(), false, true), ("c".into(), false, true), ("d".into(), true, true)]);
-    }
-
-    // -- the lints, on the real tree --
-
-    #[test]
-    fn every_caller_of_upload_and_encode_decode_step_waits_through_wait_ok_or_a_checked_wait() {
-        let all = sources();
-        let calls = check_decode_step_callers(&all).unwrap();
-        eprintln!("{} files, {calls} callers of upload_and_encode_decode_step", all.len());
-        assert!(calls >= 3, "found only {calls} callers: the scan no longer sees them");
-    }
-
-    #[test]
-    fn the_decode_step_caller_scan_sees_a_bare_wait_and_a_missing_one() {
-        let one = |code: &str| check_decode_step_callers(&[src("t.rs", code)]);
-        assert_eq!(one("let (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0)?;\ncb.commit();\ncb.wait_ok();"), Ok(1));
-        assert_eq!(one("let (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0)?;\ncb.commit();\nwait_mode(&cb, true)?;"), Ok(1));
-        assert!(one("let (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0)?;\ncb.commit();\ncb.waitUntilCompleted();").is_err(), "a raw wait passed");
-        assert!(one("let (cb, p) = pool.upload_and_encode_decode_step(a, 0, 0, 1, 0)?;\ncb.commit();\nlet (cb2, p2) = pool.upload_and_encode_decode_step(b, 0, 0, 1, 0)?;\ncb2.wait_ok();").is_err(),
-                "a caller with no wait before the next call passed");
-        assert!(one("let (cb, p) = Kv256kPool::upload_and_encode_decode_step(&mut pool, s, 0, 0, 1, 0)?;\ncb.commit();").is_err(), "a path-style caller with no wait passed");
-        assert_eq!(one("    pub fn upload_and_encode_decode_step(&mut self) {}"), Ok(0), "the definition was counted as a caller");
-        assert!(one("// cb.wait_ok();\nlet (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0)?;\ncommit(\"cb.wait_ok()\");").is_err(), "a wait named in a comment or a string counted");
-        assert_eq!(one("#[cfg(test)]\nmod checked_tests { fn t() { pool.upload_and_encode_decode_step(s, 0, 0, 1, 0); } }"), Ok(0), "a test-only caller was scanned as live");
-    }
-
-    #[test]
-    fn wait_step_check_reads_intermediates_with_check_and_not_check_final() {
-        check_wait_step_check_uses_check(&sources()).unwrap();
-    }
-
-    #[test]
-    fn wait_step_aborts_at_once_and_does_not_reach_the_tier_quiesce() {
-        check_wait_step_aborts_at_once(&sources()).unwrap();
-    }
-
-    #[test]
-    fn every_session_entry_point_refuses_a_poisoned_session() {
-        let n = check_session_entry_points(&sources()).unwrap();
-        eprintln!("{n} session entry points guarded, {} exempt", SESSION_ENTRY_EXEMPT.len());
-    }
-
-    #[test]
-    fn the_append_has_one_body_and_every_wait_in_it_takes_the_flag() {
-        let n = check_append_has_one_body(&sources()).unwrap();
-        eprintln!("{n} waits in append_fp16_steps, each in APPEND_WAITS");
-    }
-
-    #[test]
-    fn a_load_that_fails_after_the_cs_broadcast_poisons_and_claims_its_summary_pages_whole() {
-        check_load_poisons_after_cs_broadcast(&sources()).unwrap();
-    }
-
-    #[test]
-    fn the_append_claims_its_summary_pages_whole() {
-        check_append_claims_summary_pages_whole(&sources()).unwrap();
-    }
-
-    #[test]
-    fn the_load_refuses_radix_pages_before_it_runs_anything() {
-        check_load_refuses_radix_first(&sources()).unwrap();
-    }
-
-    #[test]
-    fn only_metal_rs_may_allow_the_banned_raw_wait() {
-        let n = check_disallowed_methods_allowed_only_in_metal(&sources()).unwrap();
-        assert!(n >= 1, "metal.rs carries no allow: the raw wait inside CmdBufWait is not permitted, or the scan sees nothing");
-        eprintln!("{n} file(s) carry an allow of clippy::disallowed_methods");
-    }
-
-    /// The raw-wait ban is a clippy rule, so deleting its configuration would silence it without failing anything. Needs
-    /// `cargo clippy --all-targets --all-features` to enforce; this keeps the configuration in place under `cargo test`.
-    #[test]
-    fn the_raw_wait_ban_is_configured() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let clippy = std::fs::read_to_string(root.join("clippy.toml")).expect("clippy.toml");
-        assert!(clippy.contains("objc2_metal::MTLCommandBuffer::waitUntilCompleted"), "clippy.toml no longer bans the raw wait: {clippy}");
-        let cargo: String = std::fs::read_to_string(root.join("Cargo.toml")).unwrap().chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(cargo.contains("[lints.clippy]") && cargo.contains("disallowed_methods=\"deny\""), "Cargo.toml no longer denies clippy::disallowed_methods");
-    }
-
-    // -- a violation planted in src/openai/ fails each lint that scans every file --
-
-    #[test]
-    fn a_violation_planted_in_openai_fails_the_decode_step_scan() {
-        let real = sources();
-        let bad = with(&real, "openai/planted.rs", "fn f(pool: &mut Pool) {\n    let (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0).unwrap();\n    cb.commit();\n}\n");
-        let e = check_decode_step_callers(&bad).unwrap_err();
-        assert!(e.contains("src/openai/planted.rs:2"), "{e}");
-        let ok = with(&real, "openai/planted.rs", "fn f(pool: &mut Pool) {\n    let (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0).unwrap();\n    cb.commit();\n    cb.wait_ok();\n}\n");
-        check_decode_step_callers(&ok).unwrap();
-    }
-
-    #[test]
-    fn a_violation_planted_in_openai_fails_the_allow_scan() {
-        let real = sources();
-        let bad = with(&real, "openai/planted.rs", "#[allow(clippy::disallowed_methods)]\nfn f() {}\n");
-        assert!(check_disallowed_methods_allowed_only_in_metal(&bad).unwrap_err().contains("src/openai/planted.rs"));
-        let spaced = with(&real, "openai/planted.rs", "#![allow( clippy :: disallowed_methods )]\n");
-        assert!(check_disallowed_methods_allowed_only_in_metal(&spaced).is_err());
-    }
-
-    // -- a violation planted in the file a single-file lint reads fails it --
-
-    /// The real tree with `from` replaced by `to` in the live code and text of `rel`.
-    fn mutated(rel: &str, from: &str, to: &str) -> Vec<Source> {
-        let mut all = sources();
-        let s = all.iter_mut().find(|s| s.rel == rel).unwrap();
-        assert!(s.code.contains(from) || s.text.contains(from), "the mutation target {from:?} is not in src/{rel}");   // a string is only in `text`
-        s.code = s.code.replacen(from, to, 1);
-        s.text = s.text.replacen(from, to, 1);
-        all
-    }
-
-    #[test]
-    fn each_single_file_lint_fails_on_a_planted_violation() {
-        assert!(check_wait_step_check_uses_check(&mutated("metal.rs", "m.check()", "m.check_final()")).is_err());
-        assert!(check_wait_step_aborts_at_once(&mutated("engine.rs", "wait_step_check(cb, self.tier", "wait_step_tier(cb, self.tier")).is_err());
-        assert!(check_session_entry_points(&mutated("kv256k.rs", "pub fn step_one_checked(", "pub fn step_one_renamed(")).is_err(), "a renamed entry point passed the census");
-        let mut with_extra = sources();
-        let k = with_extra.iter_mut().find(|s| s.rel == "kv256k.rs").unwrap();
-        for v in [&mut k.code, &mut k.text] { v.push_str("\nimpl Kv256kPool { pub fn brand_new(&mut self, s: &mut Kv256kSession) {} }\n"); }
-        assert!(check_session_entry_points(&with_extra).unwrap_err().contains("brand_new"), "an unlisted entry point passed");
-        assert!(check_append_has_one_body(&mutated("kv256k.rs", "wait_mode(&cb, checked)?;\n            } else {", "wait_mode(&cb, checked)?; wait_mode(&cb, checked)?;\n            } else {")).is_err(), "a seventh wait passed");
-        assert!(check_append_claims_summary_pages_whole(&mutated("kv256k.rs", "claim_missing_summary_pages(&mut self.free_sum", "alloc_sum_page(&mut self.free_sum")).is_err());
-        assert!(check_load_refuses_radix_first(&mutated("kv256k.rs", "sess.refuse_if_radix_attached(\"load_session_from_engine\")?;", "")).is_err());
-        let call = "let r = self.load_session_after_cs(sess, n_toks, checked, hot_pids);";
-        assert!(check_load_poisons_after_cs_broadcast(&mutated("kv256k.rs", call, &format!("{call} if r.is_err() {{ return r; }}"))).is_err(), "an early return before the poison passed");
-    }
+    // the two forms hand the impl the wrong flag
+    assert!(check_append_has_one_body(&mutated("src/kv256k.rs", "swa_nkeys, load_cs, false)", "swa_nkeys, load_cs, true)")).is_err(), "the unchecked append passing `true` passed");
+    assert!(check_append_has_one_body(&mutated("src/kv256k.rs", "swa_nkeys, load_cs, true)", "swa_nkeys, load_cs, false)")).is_err(), "the checked append passing `false` passed");
+    let call = "let r = self.load_session_after_cs(sess, n_toks, checked, hot_pids);";
+    assert!(check_load_poisons_after_cs_broadcast(&mutated("src/kv256k.rs", call, &format!("{call} if r.is_err() {{ return r; }}"))).is_err(), "an early return before the poison passed");
 }

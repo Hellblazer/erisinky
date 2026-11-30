@@ -1,6 +1,8 @@
-# Enforced by `cargo clippy --all-targets --all-features` ([lints.clippy] in Cargo.toml makes it a deny). It sees calls, not
-# words, so a comment or a string naming the method is fine; the one place allowed to call it carries
-# `#[allow(clippy::disallowed_methods)]` (src/lints.rs fails an allow anywhere else).
+# Gate: `cargo +1.95.0 ban` (alias in .cargo/config.toml; run it next to `cargo test`). It exits 0 on a clean tree and 101 on a
+# violation. Plain `cargo clippy --all-targets --all-features` also fails on one, because Cargo.toml denies the lint.
+# clippy sees calls, not words, so a comment or a string naming the method is fine. The one place allowed to call it carries
+# `#[allow(clippy::disallowed_methods)]`; src/lints.rs fails that allow in any other file under src/, tests/ or examples/, and
+# an allow, expect or warn of the groups clippy::all or clippy::style anywhere.
 disallowed-methods = [
     { path = "objc2_metal::MTLCommandBuffer::waitUntilCompleted", reason = "a raw wait returns normally when the buffer failed; wait through CmdBufWait (wait_ok / wait_check / wait_mode), which check the status" },
 ]

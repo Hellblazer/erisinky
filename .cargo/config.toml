@@ -1,0 +1,3 @@
+[alias]
+# the gate for the clippy.toml bans (the raw command-buffer wait): exit 0 on a clean tree, 101 on a violation
+ban = "clippy --locked --all-targets --all-features -- -A clippy::all -D clippy::disallowed_methods"

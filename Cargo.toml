@@ -17,7 +17,7 @@ libc = "0.2"
 test-inject = []
 
 [lints.clippy]
-# a ban in clippy.toml (the raw command-buffer wait) is enforced only as a deny
+# makes a ban in clippy.toml (the raw command-buffer wait) an error; `cargo ban` is the gate
 disallowed_methods = "deny"
 
 [profile.release]
