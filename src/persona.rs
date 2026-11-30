@@ -17,6 +17,12 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::time::Instant;
 
+/// The `top_k` of a persona-server chat request: absent is 64, 0 is "off" (as on `serve-openai`), which here means the
+/// 512 candidates the server keeps at most; anything else is held to 1..=512.
+fn persona_top_k(v: Option<u64>) -> usize {
+    crate::sampler::top_k_from_flag(v.unwrap_or(64)).clamp(1, 512)
+}
+
 // ----------------------------------------------------------------------------- Metal arg structs (mirror persona.metal)
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -1481,7 +1487,7 @@ pub fn run_persona_serve(
                 let parts = PersonaParts::from_str(req.get("parts").and_then(|v| v.as_str()).unwrap_or("all"));
                 let temp = (req.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.8) as f32).clamp(0.0, 2.0);
                 let top_p = (req.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95) as f32).clamp(0.01, 1.0);
-                let top_k = req.get("top_k").and_then(|v| v.as_u64()).unwrap_or(64).clamp(1, 512) as usize;
+                let top_k = persona_top_k(req.get("top_k").and_then(|v| v.as_u64()));
                 let max_tok = req.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(250).clamp(1, 4096) as usize;
 
                 let t_blend = Instant::now();
@@ -1569,5 +1575,19 @@ pub fn run_persona_serve(
                 send_http(&mut stream, "404 Not Found", "text/plain", b"not found");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod top_k_tests {
+    use super::persona_top_k;
+
+    #[test]
+    fn a_persona_request_reads_top_k_zero_as_off_within_its_cap() {
+        assert_eq!(persona_top_k(None), 64);
+        assert_eq!(persona_top_k(Some(0)), 512, "off is every candidate the server keeps, not top-1");
+        assert_eq!(persona_top_k(Some(1)), 1);
+        assert_eq!(persona_top_k(Some(40)), 40);
+        assert_eq!(persona_top_k(Some(10_000)), 512);
     }
 }
