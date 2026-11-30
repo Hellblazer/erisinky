@@ -109,8 +109,9 @@ struct OutMixGatherArgs {
 pub struct SampleCfg {
     pub temp: f32,
     /// The cut the GPU sampler and the CPU sampler of a stream's first token both use, so the first token and the rest
-    /// draw from the same set: `from_flags` holds it to `GPU_TOP_K_MAX`.
-    pub top_k: usize,
+    /// draw from the same set. Private: `from_flags` holds it to `1..=GPU_TOP_K_MAX`, and a `K` of 0 must never reach the
+    /// kernels.
+    top_k: usize,
     pub top_p: f32,
     pub seed: u64,
 }
@@ -119,6 +120,8 @@ pub const GPU_TOP_K_MAX: usize = 64;
 
 impl SampleCfg {
     pub fn greedy(&self) -> bool { self.temp <= 0.0 }
+
+    pub fn top_k(&self) -> usize { self.top_k }
 
     /// From the command-line values. A `top_k` flag of 0 is "off" as everywhere else (`sampler::top_k_capped`); in
     /// the batch modes "off" is as many candidates as the GPU sampler keeps, `GPU_TOP_K_MAX`.
@@ -679,7 +682,7 @@ impl<'a> BatchEngine<'a> {
     }
 
     pub(crate) fn bind_batch(&self, e: &Enc, meta_idx: usize, tok_in_idx: usize) {
-        e.buf(&self.eng.w, 0, 0);
+        self.eng.wbase(&e);
         e.buf(&self.eng.pb, 0, 1);
         e.buf(&self.act, 0, 2);
         e.buf(&self.pool.swa, 0, 3);
@@ -759,7 +762,7 @@ impl<'a> BatchEngine<'a> {
         if self.skip.get() & (1 << C_GU) == 0 {
             for (c, &(name, tg)) in gu_cls.iter().enumerate() {
                 let g = MoeGemmHArgs {
-                    w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
+                    w_lo: l.gu.lo(), w_hi: l.gu.hi(), expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
                     wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
                     out_off: d.acth, ldo: FF as u32, situ: 1, aw_off: d.aw, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
                 };
@@ -772,7 +775,7 @@ impl<'a> BatchEngine<'a> {
         if self.skip.get() & (1 << C_DOWN) == 0 {
             for (c, &(name, tg)) in dn_cls.iter().enumerate() {
                 let dn = MoeGemmHArgs {
-                    w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
+                    w_lo: l.dn.lo(), w_hi: l.dn.hi(), expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
                     wtype: l.dn.ty, nrows: E as u32, k: FF as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
                     out_off: d.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                 };
@@ -817,7 +820,7 @@ impl<'a> BatchEngine<'a> {
         // 1. Embedding -> vec(0)
         eng.wsel(&e, eng.tok_embd.ch);
         let ea = EmbedArgs {
-            emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32, row_bytes: eng.tok_embd.row_bytes,
+            emb_lo: eng.tok_embd.lo(), emb_hi: eng.tok_embd.hi(), row_bytes: eng.tok_embd.row_bytes,
             norm_off: eng.tok_norm, out0: d.vec(0), out1: d.vec(0), tok_index: 0, eps: eng.eps,
         };
         self.go(&e, C_EMBED, "k_embed", &ea, (b_len, 1, 1), 256);
@@ -860,7 +863,7 @@ impl<'a> BatchEngine<'a> {
                 while vstart < eng.n_vocab {
                     let vcount = (eng.n_vocab - vstart).min(LM_VSLICE);
                     let la = LmHeadArgs {
-                        w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty,
+                        w_lo: w.lo(), w_hi: w.hi(), row_bytes: w.row_bytes, wtype: w.ty,
                         n_vocab: eng.n_vocab as u32, k: w.k, xh_off: d.fh, part_off: d.slice_buf,
                         b: b_len as u32, nvch: 0, vstart: vstart as u32, vcount: vcount as u32,
                     };
@@ -885,7 +888,7 @@ impl<'a> BatchEngine<'a> {
             _ => {
                 let nvch = eng.n_vocab.div_ceil(LM_VCHUNK);
                 let la = LmHeadArgs {
-                    w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty,
+                    w_lo: w.lo(), w_hi: w.hi(), row_bytes: w.row_bytes, wtype: w.ty,
                     n_vocab: eng.n_vocab as u32, k: w.k, xh_off: d.fh, part_off: d.am_part,
                     b: b_len as u32, nvch: nvch as u32, vstart: 0, vcount: 0,
                 };
@@ -1019,7 +1022,7 @@ impl<'a> BatchEngine<'a> {
         live.extend_from_slice(pinned);
         let mid = va.alloc(&live);
         let wo = WoPostArgs {
-            w_lo: l.wo.off as u32, w_hi: (l.wo.off >> 32) as u32, row_bytes: l.wo.row_bytes, wtype: l.wo.ty,
+            w_lo: l.wo.lo(), w_hi: l.wo.hi(), row_bytes: l.wo.row_bytes, wtype: l.wo.ty,
             nrows: l.wo.rows, k: l.wo.k, xh_off: d.agh, out_off: d.vec(mid),
             res_off: d.vec(cur), has_res: (!block_start) as u32,
             layer_slot: slot as u32, max_batch: self.max_batch as u32, convw_t_off: l.attn_post_conv_t,
@@ -1313,7 +1316,7 @@ impl<'a> BatchEngine<'a> {
         let out_tok_buf = eng.gpu.buffer(finished_slots.len().max(16) * 4);
         let cb = eng.gpu.cmd();
         let e = Enc::new(&cb);
-        e.buf(&eng.w, 0, 0);
+        eng.wbase(&e);
         e.buf(&eng.pb, 0, 1);
         e.buf(&self.act, 0, 2);
         e.buf(&self.pool.swa, 0, 3);
@@ -1324,7 +1327,7 @@ impl<'a> BatchEngine<'a> {
         let d = self.da;
         eng.wsel(&e, eng.tok_embd.ch);
         let ea = EmbedArgs {
-            emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32, row_bytes: eng.tok_embd.row_bytes,
+            emb_lo: eng.tok_embd.lo(), emb_hi: eng.tok_embd.hi(), row_bytes: eng.tok_embd.row_bytes,
             norm_off: eng.tok_norm, out0: d.vec(0), out1: d.vec(0), tok_index: 0, eps: eng.eps,
         };
         self.go(&e, C_EMBED, "k_embed", &ea, (t_tot, 1, 1), 256);
@@ -1375,7 +1378,7 @@ impl<'a> BatchEngine<'a> {
                     while vstart < eng.n_vocab {
                         let vcount = (eng.n_vocab - vstart).min(LM_VSLICE);
                         let la = LmHeadArgs {
-                            w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty,
+                            w_lo: w.lo(), w_hi: w.hi(), row_bytes: w.row_bytes, wtype: w.ty,
                             n_vocab: eng.n_vocab as u32, k: w.k, xh_off: d.fh, part_off: d.slice_buf,
                             b: n_fin as u32, nvch: 0, vstart: vstart as u32, vcount: vcount as u32,
                         };
@@ -1400,7 +1403,7 @@ impl<'a> BatchEngine<'a> {
                 _ => {
                     let nvch = eng.n_vocab.div_ceil(LM_VCHUNK);
                     let la = LmHeadArgs {
-                        w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty,
+                        w_lo: w.lo(), w_hi: w.hi(), row_bytes: w.row_bytes, wtype: w.ty,
                         n_vocab: eng.n_vocab as u32, k: w.k, xh_off: d.fh, part_off: d.am_part,
                         b: n_fin as u32, nvch: nvch as u32, vstart: 0, vcount: 0,
                     };
@@ -1899,7 +1902,7 @@ impl<'a> BatchEngine<'a> {
         self.bind_batch(&e, 0, 0);
         eng.wsel(&e, eng.tok_embd.ch);
         let ea = EmbedArgs {
-            emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32, row_bytes: eng.tok_embd.row_bytes,
+            emb_lo: eng.tok_embd.lo(), emb_hi: eng.tok_embd.hi(), row_bytes: eng.tok_embd.row_bytes,
             norm_off: eng.tok_norm, out0: d.vec(0), out1: d.vec(0), tok_index: 0, eps: eng.eps,
         };
         self.go(&e, C_EMBED, "k_embed", &ea, (b_len, 1, 1), 256);
@@ -1940,7 +1943,7 @@ impl<'a> BatchEngine<'a> {
             self.bind_batch(&e2, 0, 0);
             eng.wsel(&e2, eng.output.ch);
             let la = LmHeadArgs {
-                w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty,
+                w_lo: w.lo(), w_hi: w.hi(), row_bytes: w.row_bytes, wtype: w.ty,
                 n_vocab: eng.n_vocab as u32, k: w.k, xh_off: d.fh, part_off: d.slice_buf,
                 b: b_len as u32, nvch: 0, vstart: vstart as u32, vcount: vcount as u32,
             };

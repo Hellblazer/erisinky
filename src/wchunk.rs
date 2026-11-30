@@ -14,13 +14,15 @@ pub struct WChunk { pub start: usize, pub len: usize }
 #[inline] fn up(x: usize, page: usize) -> usize { x.div_ceil(page) * page }
 #[inline] fn down(x: usize, page: usize) -> usize { x / page * page }
 
-/// Cut `[0, map_len)` into chunks of at most `limit` bytes (`limit` and `page` in bytes, `limit` a multiple of `page`).
-/// `groups[i]` lists the `(file offset, byte length)` of every tensor group `i` reads from the weight buffer. Returns the
-/// chunks and, per group, the index of the chunk that holds all of it. When `map_len <= limit` there is one chunk,
-/// `[0, map_len)`: the same buffer the engine always had. Chunks start page-aligned a little before their first tensor and may
-/// overlap the previous chunk by up to a page; each reaches one page past its last tensor when the limit allows.
+/// Cut `[0, map_len)` into chunks of at most `limit` bytes (`limit` and `page` in bytes, `limit` a multiple of `page`, at
+/// least two pages). `groups[i]` lists the `(file offset, byte length)` of every tensor group `i` reads from the weight
+/// buffer. Returns the chunks and, per group, the index of the chunk that holds all of it. When `map_len <= limit` there is
+/// one chunk, `[0, map_len)`: the same buffer the engine always had. Chunks start page-aligned a little before their first
+/// tensor and may overlap the previous chunk by up to a page. Groups are packed into `limit - page`, so each chunk reaches
+/// one page past its last tensor (or to the end of the map): a kernel's read-ahead never leaves the buffer.
 pub fn plan(groups: &[Vec<(u64, u64)>], map_len: usize, limit: usize, page: usize) -> Result<(Vec<WChunk>, Vec<usize>), String> {
-    assert!(limit >= page && limit % page == 0 && map_len % page == 0);
+    assert!(limit >= 2 * page && limit % page == 0 && map_len % page == 0);
+    let usable = limit - page;
     if map_len <= limit { return Ok((vec![WChunk { start: 0, len: map_len }], vec![0; groups.len()])); }
     // span of each group; groups with no tensors need no chunk
     let mut spans: Vec<(usize, usize, usize)> = groups.iter().enumerate()
@@ -41,17 +43,17 @@ pub fn plan(groups: &[Vec<(u64, u64)>], map_len: usize, limit: usize, page: usiz
     let mut of_group = vec![0usize; groups.len()];
     let mut cur: Option<(usize, usize)> = None;   // (aligned start, aligned end) of the chunk being filled
     let flush = |chunks: &mut Vec<WChunk>, c: (usize, usize)| {
-        let end = (c.1 + page).min(map_len).min(c.0 + limit);
+        let end = (c.1 + page).min(map_len);
         chunks.push(WChunk { start: c.0, len: end - c.0 });
     };
     for (s, e, gs) in &atoms {
         let (as_, ae) = (down(*s, page), up(*e, page));
-        if ae - as_ > limit {
-            return Err(format!("a tensor group of {:.2} GiB (file bytes {s}..{e}) does not fit one Metal buffer of at most {:.2} GiB; \
-                                its tensors are read by one dispatch, so it cannot be split", gib(ae - as_), gib(limit)));
+        if ae - as_ > usable {
+            return Err(format!("a tensor group of {:.2} GiB (file bytes {s}..{e}) does not fit one Metal buffer of at most {:.2} GiB \
+                                (less one page); its tensors are read by one dispatch, so it cannot be split", gib(ae - as_), gib(limit)));
         }
         match cur {
-            Some(c) if ae - c.0 <= limit => cur = Some((c.0, ae.max(c.1))),
+            Some(c) if ae - c.0 <= usable => cur = Some((c.0, ae.max(c.1))),
             Some(c) => { flush(&mut chunks, c); cur = Some((as_, ae)); }
             None => cur = Some((as_, ae)),
         }
@@ -85,6 +87,27 @@ mod tests {
             let c = chunks[of[i]];
             for &(o, n) in g { assert!(o as usize >= c.start && (o + n) as usize <= c.start + c.len, "group {i}"); }
         }
+    }
+
+    #[test]
+    fn every_chunk_reaches_a_page_past_its_last_tensor_unless_the_map_ends() {
+        // groups of exactly usable size: packing them into `limit` itself would clip the page after the last one
+        let groups: Vec<Vec<(u64, u64)>> = (0..6).map(|i| vec![((i * 3 * P) as u64, (3 * P) as u64)]).collect();
+        let map_len = 18 * P;
+        let (chunks, of) = plan(&groups, map_len, 4 * P, P).unwrap();
+        assert_eq!(chunks.len(), 6);
+        for (i, g) in groups.iter().enumerate() {
+            let c = chunks[of[i]];
+            let last = (g[0].0 + g[0].1) as usize;
+            assert!(c.start + c.len >= (last + P).min(map_len), "group {i}: chunk {c:?} stops short of one page past byte {last}");
+            assert!(c.len <= 4 * P);
+        }
+    }
+
+    #[test]
+    fn a_group_of_the_whole_limit_does_not_fit() {
+        assert!(plan(&[vec![(0, 4 * P as u64)]], 10 * P, 4 * P, P).is_err());
+        assert!(plan(&[vec![(0, 3 * P as u64)]], 10 * P, 4 * P, P).is_ok());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! Every test that loads the model is `#[ignore]`d and reads its path from `INKLING_GGUF` (`gguf()`). One command runs
 //! them all, in the lib, the bins and every `tests/*.rs`:
 //!
-//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo +1.95.0 test --release --locked -- --ignored --test-threads=1 [--skip m5_]
+//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo +1.95.0 test --release --locked --no-fail-fast -- --ignored --test-threads=1 [--skip m5_]
 //!
 //! `--test-threads=1` because an engine is about 16 GiB and two must never be alive at once (`pgrep -fl 'inkling '` must
 //! show nothing else); a test also takes its own lock before it loads an engine when several in one binary share the

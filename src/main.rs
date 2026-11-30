@@ -89,11 +89,11 @@ struct Opts {
     run_only: Vec<String>,
 }
 
-/// the `serve-openai` defaults (bead gj36.2.14)
+/// the `serve-openai` defaults
 const SERVE_OPENAI_CTX: usize = 131072;
 const SERVE_OPENAI_EFFORT: &str = "0.9";
-/// the parked-context cap (bead gj36.3.1): 4 GiB, which holds one parked context up to about 110K tokens and two up to
-/// about 50K tokens each (32 KiB of K/V a token plus three 164 MiB snapshots; RDR-017 Decision 4)
+/// the parked-context cap: 4 GiB, which holds one parked context up to about 110K tokens and two up to
+/// about 50K tokens each (32 KiB of K/V a token plus three 164 MiB snapshots)
 const SERVE_OPENAI_PARK_BYTES: usize = 4 << 30;
 
 /// What the command line asked for.
@@ -193,7 +193,7 @@ fn parse_from(args: impl IntoIterator<Item = String>, home: &str) -> Result<Pars
 /// tier and the sparse pool have no snapshot or rollback behind them, so the options are refused, not ignored.
 fn serve_openai_opts(o: &mut Opts) -> Result<(), String> {
     // Sampling, the output length and the system prompt come with each request; a flag for them would be silently
-    // ignored, so it is refused (gj36.2.16 minor).
+    // ignored, so it is refused.
     if !o.run_only.is_empty() {
         return Err(format!(
             "serve-openai: {} not accepted: they belong to `run` and `chat`. serve-openai takes temperature, top_p, top_k, max_tokens and the system prompt from each request (--seed, --effort, --ctx stay)",
@@ -204,7 +204,7 @@ fn serve_openai_opts(o: &mut Opts) -> Result<(), String> {
     if o.kv_disk { return Err("serve-openai: --kv-disk is not supported (dense fp16 K/V only)".into()); }
     if !o.ctx_set { o.ctx = SERVE_OPENAI_CTX; }
     // The dense cache has 32-bit offsets: past this the engine aborts the process on the first long prompt, so a
-    // context that cannot be served is refused at the command line (gj36.2.16 S1).
+    // context that cannot be served is refused at the command line.
     if o.ctx == 0 || o.ctx > engine::max_dense_ctx() {
         return Err(format!("serve-openai: --ctx {} is outside 64..={} (the dense fp16 K/V cache has 32-bit offsets; the value is rounded up to a multiple of 64)", o.ctx_arg, engine::max_dense_ctx()));
     }
@@ -441,7 +441,7 @@ fn binv(o: &Opts) {
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
     let mut ok = true;
     let eng = Engine::load_opts(&o.model, o.ctx, kv8, true);
-    let tensor = eng.hgemm;
+    let tensor = eng.hgemm();
     ok &= binv_arm(&eng, &toks, &splits, if tensor { "fp16 tensor prefill" } else { "fallback prefill" });
     drop(eng);
     if tensor {
@@ -1128,7 +1128,7 @@ fn check_batch(o: &Opts) {
         let match_am = fused_am.iter().zip(&ref_am).filter(|(a, b)| a == b).count();
         println!("  fused k_lmhead_argmax exact match: {match_am}/{b_test} (stream 0: {} vs {})", fused_am[0], ref_am[0]);
 
-        let sc = SampleCfg { temp: 1.0, top_k: 64, top_p: 0.95, seed: 42 };
+        let sc = SampleCfg::from_flags(1.0, 64, 0.95, 42);
         let sampled = be2.step_tokens(&mut s_am, Some(sc));
         let in_range = sampled.iter().all(|&t| (t as usize) < nv);
         let mut uniq = sampled.clone(); uniq.sort(); uniq.dedup();
@@ -1281,7 +1281,7 @@ fn run_serve(o: &Opts) {
     webui::run_server(&eng, tk, path, o.port, o.max_kv, temp, o.seed);
 }
 
-/// `serve-openai`: the OpenAI-compatible server over the real engine (bead gj36.2.14). The HTTP side starts first so
+/// `serve-openai`: the OpenAI-compatible server over the real engine. The HTTP side starts first so
 /// `/health` answers 503 while the engine thread loads the model; the factory loads it there (Metal objects stay on the
 /// thread that made them), publishes the tokenizer, and only then marks the server loaded.
 fn run_serve_openai(o: &Opts) {
@@ -1451,10 +1451,10 @@ mod tests {
         assert_eq!(run_sampler(&zero, 0.0).top_k, usize::MAX);
         assert_eq!(run_sampler(&forty, 0.0).top_k, 40);
         // the batch modes: the GPU sampler's most (64), for the kernels and for the first token's CPU sampler alike
-        assert_eq!(sample_cfg(&zero).top_k, inkling::batch::GPU_TOP_K_MAX);
-        assert_eq!(sample_cfg(&forty).top_k, 40);
-        assert_eq!(sample_cfg(&off(&["--top-k", "1"])).top_k, 1);
-        assert_eq!(sample_cfg(&off(&["--top-k", "500"])).top_k, inkling::batch::GPU_TOP_K_MAX);
+        assert_eq!(sample_cfg(&zero).top_k(), inkling::batch::GPU_TOP_K_MAX);
+        assert_eq!(sample_cfg(&forty).top_k(), 40);
+        assert_eq!(sample_cfg(&off(&["--top-k", "1"])).top_k(), 1);
+        assert_eq!(sample_cfg(&off(&["--top-k", "500"])).top_k(), inkling::batch::GPU_TOP_K_MAX);
         // run-multistream: its sampler's most (128) over the whole vocabulary
         assert_eq!(ms_sampler(&zero, 1.0).cut(200_000), 128);
         assert_eq!(ms_sampler(&forty, 1.0).cut(200_000), 40);

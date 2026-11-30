@@ -2,7 +2,7 @@
 
 use crate::engine::Engine;
 use crate::metal::{CmdBuf, CmdBufWait};
-use crate::sampler::Sampler;
+use crate::sampler::{abort_on_nan, Sampler};
 use crate::tokenizer::Tokenizer;
 use objc2_metal::MTLCommandBuffer;
 use std::collections::VecDeque;
@@ -51,8 +51,7 @@ impl<'a> Session<'a> {
         self.prefill_until(toks, &|| false).next.expect("an uncancellable prefill feeds every token")
     }
 
-    /// `prefill` that asks `cancelled` before each chunk (`Engine::chunk` tokens) and stops when it says true (bead
-    /// ri8y). One chunk stays in flight while the next is encoded, and what is committed is always waited for, so what
+    /// `prefill` that asks `cancelled` before each chunk (`Engine::chunk` tokens) and stops when it says true. One chunk stays in flight while the next is encoded, and what is committed is always waited for, so what
     /// has been fed is exactly the chunks that completed: the context is left at that position (`n_past`), valid and with
     /// no logits (the logits are those of the last position of the last chunk, which was not fed). A pending sampled
     /// token travels in the first chunk, so that chunk is never cancelled in front of (it is a one-token prefix of a
@@ -94,7 +93,8 @@ impl<'a> Session<'a> {
         self.stats.prompt_tokens += p0 - start;
         self.stats.prompt_time += t0.elapsed();
         let fed = p0 - start - usize::from(pending.is_some());
-        Prefilled { fed, next: (p0 == end).then(|| self.eng.token_at(end)) }
+        let next = (p0 == end).then(|| { abort_on_nan(self.eng.logits()); self.eng.token_at(end) });
+        Prefilled { fed, next }
     }
 
     /// Generate up to `max` tokens after a prefill. `on_token` returns false to stop early.
@@ -130,6 +130,7 @@ impl<'a> Session<'a> {
                     }
                     let (pos, cb) = inflight.pop_front().unwrap();
                     eng.wait_step(&cb);
+                    abort_on_nan(eng.logits());     // the GPU argmax skips NaN, so a faulty row would still yield a token
                     self.n_past = pos + 1;
                     tok = eng.token_at(pos + 1);
                     n += 1;

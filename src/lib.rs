@@ -1,6 +1,7 @@
 pub mod batch;
 pub mod engine;
 pub mod gguf;
+pub mod json;
 pub mod kv256k;
 pub mod kv_probe;
 pub mod kv_share;
