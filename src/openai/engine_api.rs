@@ -74,6 +74,9 @@ pub struct EngineStats {
     pub pin_restores: usize,
     pub pin_tokens: usize,
     pub pin_bytes: usize,
+    /// Tool-call blocks the output parser could not parse and passed through as content, since the process started
+    /// (bead qa5c). The rate is this over `requests`.
+    pub malformed_tool_calls: usize,
 }
 
 /// What a running job sees of its client. Both methods are cheap and never block.
@@ -1011,6 +1014,8 @@ pub struct DecodeReport {
     pub decode_secs: f64,
     pub peak_ctx: usize,
     pub finish: FinishReason,
+    /// Tool-call blocks of this reply that did not parse (`OutputParser::malformed_calls`).
+    pub malformed_calls: usize,
 }
 
 /// Sits between `Session::generate`'s `on_token` and the sink: records the ids, feeds the output parser, checks for a
@@ -1062,7 +1067,13 @@ impl<'a> TurnTap<'a> {
     /// `generated` is what `Session::generate` returned: how many tokens it sampled. More than `on_token` saw means it
     /// stopped on the end-of-sampling token. Returns every sampled token in order and why the turn ended: `Stop` or
     /// `ToolCalls` after the end token, `Length` for the budget, the context room or a cancel.
-    pub fn finish(mut self, generated: usize) -> (Vec<u32>, FinishReason) {
+    pub fn finish(self, generated: usize) -> (Vec<u32>, FinishReason) {
+        let (tokens, reason, _) = self.finish_counted(generated);
+        (tokens, reason)
+    }
+
+    /// `finish`, and how many tool-call blocks of the reply were malformed (counted after the last block closed).
+    pub fn finish_counted(mut self, generated: usize) -> (Vec<u32>, FinishReason, usize) {
         if generated > self.calls {
             self.tokens.push(self.eos);
             for d in self.parser.push(self.eos, &[]) {
@@ -1073,7 +1084,7 @@ impl<'a> TurnTap<'a> {
         for d in rest {
             self.sink.delta(d);
         }
-        (self.tokens, reason)
+        (self.tokens, reason, self.parser.malformed_calls())
     }
 }
 
@@ -1290,6 +1301,8 @@ pub struct RealEngine {
     cache: PrefixCache<RealSnapshot>,
     opts: RealOptions,
     next_id: u64,
+    /// Malformed tool-call blocks over every request served (`EngineStats::malformed_tool_calls`).
+    malformed_total: usize,
     log: Box<dyn FnMut(&str)>,
 }
 
@@ -1314,6 +1327,7 @@ impl RealEngine {
             cache: PrefixCache::new(|_| {}).with_parking(opts.park_bytes, |l| eprintln!("[inkling] {l}")).with_pin(opts.pin_head),
             opts,
             next_id: 0,
+            malformed_total: 0,
             log: Box::new(|l| eprintln!("[inkling] {l}")),
         })
     }
@@ -1373,6 +1387,7 @@ impl EngineApi for RealEngine {
             pin_restores: s.pin_restores,
             pin_tokens: self.cache.pin_tokens(),
             pin_bytes: self.cache.pin_bytes(),
+            malformed_tool_calls: self.malformed_total,
         }
     }
 
@@ -1404,7 +1419,7 @@ impl EngineApi for RealEngine {
         // thing to keep.
         if sink.cancelled() {
             let _ = self.cache.finish(&[], self.ctx.n_past);
-            let d = DecodeReport { prompt_secs, decode_tokens: 0, decode_secs: 0.0, peak_ctx: self.ctx.n_past, finish: FinishReason::Length };
+            let d = DecodeReport { prompt_secs, decode_tokens: 0, decode_secs: 0.0, peak_ctx: self.ctx.n_past, finish: FinishReason::Length, malformed_calls: 0 };
             self.ok_line(&id, Outcome::Cancelled, &prefix, &d);
             return Ok(GenSummary { finish: FinishReason::Length, prompt_tokens: n_prompt, completion_tokens: 0, cached_tokens: n_prompt - prefix.prefilled_tokens });
         }
@@ -1431,7 +1446,8 @@ impl EngineApi for RealEngine {
         let (n_past, decode_secs) = (sess.n_past, sess.stats.gen_time.as_secs_f64());
         let cancelled = tap.was_cancelled();
         let stopped_on_eos = tap.stopped_on_eos(n);
-        let (tokens, finish) = tap.finish(n);
+        let (tokens, finish, malformed_calls) = tap.finish_counted(n);
+        self.malformed_total += malformed_calls;
         self.ctx.n_past = n_past;
         self.ctx.logits_at = Some(n_past);
         // Cannot fail for a count `generate` produced; if it does the cache invalidates itself and the next request
@@ -1443,7 +1459,7 @@ impl EngineApi for RealEngine {
                 eprintln!("[inkling] WARN token log {path}: {e}");
             }
         }
-        let d = DecodeReport { prompt_secs, decode_tokens: n, decode_secs, peak_ctx: n_past, finish };
+        let d = DecodeReport { prompt_secs, decode_tokens: n, decode_secs, peak_ctx: n_past, finish, malformed_calls };
         let outcome = if cancelled { Outcome::Cancelled } else { Outcome::Ok };
         self.ok_line(&id, outcome, &prefix, &d);
         Ok(GenSummary { finish, prompt_tokens: n_prompt, completion_tokens: n, cached_tokens: n_prompt - prefix.prefilled_tokens })
@@ -1699,6 +1715,32 @@ mod real_tests {
         let (rec, reason) = tap.finish(n);
         assert_eq!((rec, reason), (vec![S.eos], FinishReason::Stop));
         assert!(sink.deltas.is_empty());
+    }
+
+    #[test]
+    fn finish_counted_reports_the_malformed_tool_json_blocks_of_the_reply() {
+        let mut sink = VecSink::default();
+        let dec = decode;
+        let mut tap = TurnTap::new(S, &mut sink, &dec);
+        let mut toks = vec![S.message_model];
+        toks.extend(b"get_time".iter().map(|&b| b as u32));
+        toks.push(S.invoke_json);
+        toks.extend(br#"{"name":"get_time","args":{"tz":"#.iter().map(|&b| b as u32)); // cut inside the args
+        toks.extend([S.end_message, S.eos]);
+        let n = drive(&mut tap, &toks, S.eos);
+        let (_, reason, malformed) = tap.finish_counted(n);
+        assert_eq!((reason, malformed), (FinishReason::Stop, 1));
+        assert!(sink.deltas.iter().all(|d| !matches!(d, Delta::ToolCall(_))), "{:?}", sink.deltas);
+        // a clean call counts none
+        let mut sink = VecSink::default();
+        let mut tap = TurnTap::new(S, &mut sink, &dec);
+        let mut toks = vec![S.message_model];
+        toks.extend(b"get_time".iter().map(|&b| b as u32));
+        toks.push(S.invoke_json);
+        toks.extend(br#"{"name":"get_time","args":{}}"#.iter().map(|&b| b as u32));
+        toks.extend([S.end_message, S.eos]);
+        let n = drive(&mut tap, &toks, S.eos);
+        assert_eq!(tap.finish_counted(n).2, 0);
     }
 
     #[test]
