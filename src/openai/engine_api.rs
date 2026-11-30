@@ -52,7 +52,9 @@ pub struct GenSummary {
 pub struct EngineStats {
     /// Tokens the context holds now.
     pub committed_tokens: usize,
-    /// Requests that reached the engine, the ones whose client left during the prefill included (`cancelled_prefills`).
+    /// Every request that reached the engine: served, cancelled (in the prefill or in the decode) and failed alike. It is
+    /// the engine's own request number, so it is larger than the sum of the plan counters below, and a ratio over it
+    /// (`malformed_tool_calls` per request, say) uses that larger denominator.
     pub requests: usize,
     /// Checkpoint restores that left part of the prompt to prefill (`prefix::PrefixStats::rollbacks`).
     pub rollbacks: usize,
@@ -77,8 +79,11 @@ pub struct EngineStats {
     /// Tool-call blocks the output parser could not parse and passed through as content, since the process started
     /// (bead qa5c). The rate is this over `requests`.
     pub malformed_tool_calls: usize,
-    /// Requests whose client left during the prefill (bead ri8y). They are not counted in `requests`, `rollbacks`,
-    /// `full_reprefills` or the other counters above, which are what was served.
+    /// Requests whose client left during the prefill (bead ri8y). They are in `requests` (every request that reached the
+    /// engine) but in none of `rollbacks`, `exact_restores`, `full_reprefills`, `pins`, `pin_restores` or the cache's own
+    /// request and cold-start counts, which are what was served. A retry of the same prompt is then served as an append
+    /// from where the prefill stopped, so `full_reprefills` and the cold-start count do not count that conversation's
+    /// start a second time, or at all when the first attempt was the one cancelled.
     pub cancelled_prefills: usize,
 }
 

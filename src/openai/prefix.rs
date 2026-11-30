@@ -376,7 +376,8 @@ pub struct PrefixStats {
     /// Live contexts that were not parked: too short, too big for the cap, or without usable state.
     pub park_skips: usize,
     /// Requests whose client left during the prefill (bead ri8y): not counted in `requests` or any plan counter above,
-    /// which are what was served.
+    /// which are what was served. A retry is an append from where the prefill stopped, so `cold_starts`, `rollbacks` and
+    /// `full_reprefills` do not count that conversation's start (a cancelled cold start is never counted as one).
     pub cancelled_prefills: usize,
     /// Head snapshots taken (bead eza3), the first one and every replacement when a request's head differs.
     pub pins: usize,
@@ -2625,6 +2626,41 @@ mod parked_tests {
     fn main_turn_with(rig: &mut Rig, c: &mut Conv, user: usize) -> PrefixReport {
         let req = c.request(user);
         rig.turn_headed(c, req, GEN, MAIN_HEAD)
+    }
+
+    #[test]
+    fn a_cancelled_prefill_of_another_conversation_leaves_its_start_with_no_turns_served() {
+        // X is served twice. Y arrives (a full re-prefill, X is parked) and its client leaves after 3,000 tokens: nothing
+        // was served for Y. Its retry is Y's first turn. Set aside by Z, Y is parked with 1 turn (and weak), not with X's
+        // 2 (the count must not carry over) and not with 2 or 3 (the cancel must not count).
+        let mut rig = chunked_rig(1 << 22);
+        let (mut x, mut y, mut z) = (Conv::new(1), Conv::new(2), Conv::new(3));
+        rig.turn(&mut x, FIRST, GEN);
+        rig.turn(&mut x, USER, GEN);
+        let req = y.request(5500);
+        let rep = cancelled(prepare_cancelling(&mut rig, &req, 0, 3));
+        assert!(rep.full_reprefill && rep.prefilled_tokens == 3000, "{rep:?}");
+        assert_eq!(rig.cache.parked_turns(), vec![2], "X was parked with its two turns");
+        let r = rig.turn_with(&mut y, req, GEN);
+        assert_eq!((r.prefilled_tokens, r.committed), (2500, 3000), "the retry appends: {r:?}");
+        rig.turn(&mut z, FIRST, GEN); // Y is set aside
+        assert_eq!(rig.cache.parked_turns(), vec![2, 1], "Y was served once");
+        assert_eq!(rig.cache.parked_weak(), vec![true, true]);
+    }
+
+    #[test]
+    fn a_cancelled_append_does_not_count_as_a_turn_of_the_conversation() {
+        let mut rig = chunked_rig(1 << 22);
+        let (mut x, mut z) = (Conv::new(1), Conv::new(3));
+        rig.turn(&mut x, FIRST, GEN);
+        rig.turn(&mut x, USER, GEN);
+        rig.turn(&mut x, USER, GEN); // three turns served
+        let req = x.request(4500);
+        cancelled(prepare_cancelling(&mut rig, &req, 0, 2));
+        let r = rig.turn_with(&mut x, req, GEN); // the retry is the fourth
+        assert!(!r.full_reprefill && r.rollback.is_none(), "{r:?}");
+        rig.turn(&mut z, FIRST, GEN); // X is set aside
+        assert_eq!(rig.cache.parked_turns(), vec![4], "three served turns and the retry; the cancel is not one");
     }
 
     #[test]
