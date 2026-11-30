@@ -9,7 +9,7 @@
 //! The JSON section at the bottom wraps `render.rs`'s serializer for tool-call arguments, so what this
 //! parser hands to the client is, byte for byte, what the renderer writes back on the next request.
 
-use crate::multistream::{parse_json, JVal};
+use crate::json::{parse_json, JVal};
 use crate::tokenizer::Tokenizer;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;

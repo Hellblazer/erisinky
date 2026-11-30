@@ -43,7 +43,7 @@
 mod common;
 
 use inkling::gguf::Gguf;
-use inkling::multistream::{parse_json, JVal};
+use inkling::json::{parse_json, JVal};
 use inkling::openai::render::render_segments;
 use inkling::openai::convert::render_input;
 use inkling::openai::render::{segments_text, tokenize_segments, Segment};

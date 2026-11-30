@@ -13,7 +13,7 @@
 //! the top level; a malformed one is a 400.
 
 use super::render::{Content, Message, Part, Role, ToolCall, ToolSpec};
-use crate::multistream::{parse_json, JVal};
+use crate::json::{parse_json, JVal};
 
 /// Largest request body accepted: 8 MiB, headroom for 131,072 tokens of text. A larger body is refused with 413.
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;

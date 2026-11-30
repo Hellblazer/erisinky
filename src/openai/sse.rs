@@ -171,7 +171,7 @@ pub fn completion_json(meta: &ChunkMeta, acc: &Accum, reason: FinishReason, usag
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::multistream::{parse_json, JVal};
+    use crate::json::{parse_json, JVal};
 
     fn meta() -> ChunkMeta {
         ChunkMeta { id: "chatcmpl-abc".into(), created: 1700000000, model: "inkling-test".into() }

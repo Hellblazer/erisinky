@@ -6,7 +6,7 @@
 mod common;
 
 use common::{body_of, g1a_direct_fixtures, g1a_fixtures, reference_input, CAPTURES};
-use inkling::multistream::{parse_json, JVal};
+use inkling::json::{parse_json, JVal};
 use inkling::openai::convert::{effort, render_input};
 use inkling::openai::render::{render_chat, segments_text};
 use inkling::openai::request::parse_chat_request;

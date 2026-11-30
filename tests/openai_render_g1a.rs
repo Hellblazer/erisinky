@@ -12,7 +12,7 @@
 mod common;
 
 use common::{g1a_direct_fixtures, g1a_fixtures, reference_effort as effort, reference_message as message, reference_tool as tool};
-use inkling::multistream::JVal;
+use inkling::json::JVal;
 use inkling::openai::render::{render_chat, render_segments, segments_text, Content, Message, Role, Segment, ToolSpec};
 use std::fs;
 use std::path::PathBuf;

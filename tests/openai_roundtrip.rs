@@ -12,7 +12,7 @@
 mod common;
 
 use common::{body_of, CAPTURES};
-use inkling::multistream::parse_json;
+use inkling::json::parse_json;
 use inkling::openai::parse::{json_string, Delta, FinishReason, OutputParser, Specials, ToolCall as ParsedCall};
 use inkling::openai::render::{render_chat, Content, Message, Part, Role, ToolCall};
 use inkling::openai::request::parse_chat_request;

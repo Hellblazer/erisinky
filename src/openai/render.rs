@@ -19,7 +19,7 @@
 //! Jinja environment, so `tojson` is `json.dumps(..., ensure_ascii=False)`:
 //! non-ASCII stays as UTF-8 and `<`, `>`, `&`, `'` are not escaped.
 
-use crate::multistream::{is_int_lexeme, normalize_int_lexeme, JVal};
+use crate::json::{is_int_lexeme, normalize_int_lexeme, JVal};
 use std::collections::HashMap;
 use std::fmt;
 use crate::tokenizer::Tokenizer;
@@ -613,7 +613,7 @@ pub fn render_chat(messages: &[Message], tools: &[ToolSpec], effort: Option<&Eff
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::multistream::parse_json;
+    use crate::json::parse_json;
 
     const EFF: &str = "<|message_system|><|content_text|>Thinking effort level: ";
     const END: &str = "<|end_message|>";

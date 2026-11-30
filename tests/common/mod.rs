@@ -19,7 +19,7 @@
 
 pub mod logit_compare;
 
-use inkling::multistream::{parse_json, JVal};
+use inkling::json::{parse_json, JVal};
 use inkling::openai::render::{Content, Effort, Message, Part, Role, ToolCall, ToolSpec};
 use std::fs;
 use std::path::PathBuf;

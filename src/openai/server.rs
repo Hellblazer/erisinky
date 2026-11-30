@@ -1137,7 +1137,7 @@ fn plain_reply(stream: &mut TcpStream, ctx: &Ctx, rx: &Receiver<Event>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::multistream::{parse_json, JVal};
+    use crate::json::{parse_json, JVal};
     use crate::openai::engine_api::{EngineApi, EngineStats, GenSummary, JobSink};
     use crate::openai::testing::{ByteTokens, FakeEngine, FakeScript};
     use crate::openai::parse::{Delta, FinishReason, ToolCall};
@@ -2584,13 +2584,13 @@ mod tests {
 
     // ---- /health gauges, cached_tokens, ignored fields ----
 
-    fn health_of(addr: SocketAddr) -> (u16, crate::multistream::JVal) {
+    fn health_of(addr: SocketAddr) -> (u16, crate::json::JVal) {
         let r = get(addr, "/health");
         let v = parse_json(&r.body).unwrap_or_else(|e| panic!("{e}: {}", r.body));
         (r.status, v)
     }
 
-    fn num_of(v: &crate::multistream::JVal, k: &str) -> u64 {
+    fn num_of(v: &crate::json::JVal, k: &str) -> u64 {
         v.get(k).unwrap_or_else(|| panic!("no {k}")).as_f64().unwrap_or_else(|| panic!("{k} is not a number")) as u64
     }
 
@@ -2615,7 +2615,7 @@ mod tests {
         assert_eq!((num_of(&h, "parked_bytes"), num_of(&h, "parked_entries")), (1_234_567_890_123, 2), "{h:?}");
         assert_eq!((num_of(&h, "pins"), num_of(&h, "pin_restores"), num_of(&h, "pin_tokens"), num_of(&h, "pin_bytes")), (6, 7, 41_937, 172_573_748), "{h:?}");
         assert_eq!((num_of(&h, "malformed_tool_calls"), num_of(&h, "cancelled_prefills")), (3, 4), "{h:?}");
-        assert!(matches!(h.get("engine_busy"), Some(crate::multistream::JVal::Bool(false))), "{h:?}");
+        assert!(matches!(h.get("engine_busy"), Some(crate::json::JVal::Bool(false))), "{h:?}");
         assert!(num_of(&h, "engine_heartbeat_age_ms") < 250, "an idle engine ticks every 50 ms: {h:?}");
 
         // a job in a prefill that never checks the sink (60 s, no ticks) with two more behind it: the answer comes at once
@@ -2631,7 +2631,7 @@ mod tests {
         assert_eq!(st, 200);
         assert!(t.elapsed() < ms(500), "/health waited for the engine");
         assert_eq!(num_of(&h, "queue_depth"), 2, "{h:?}");
-        assert!(matches!(h.get("engine_busy"), Some(crate::multistream::JVal::Bool(true))), "{h:?}");
+        assert!(matches!(h.get("engine_busy"), Some(crate::json::JVal::Bool(true))), "{h:?}");
         assert!(num_of(&h, "engine_heartbeat_age_ms") >= 300, "a prefill that never checks the sink gives no sign of life, and the age says so: {h:?}");
         engine.release();
         srv.shutdown();
@@ -2647,7 +2647,7 @@ mod tests {
         wait_for("A to run", || engine.entered() == 1);
         thread::sleep(ms(400));
         let (_, h) = health_of(addr);
-        assert!(matches!(h.get("engine_busy"), Some(crate::multistream::JVal::Bool(true))), "{h:?}");
+        assert!(matches!(h.get("engine_busy"), Some(crate::json::JVal::Bool(true))), "{h:?}");
         assert!(num_of(&h, "engine_heartbeat_age_ms") < 250, "a long prefill must not look like a hang: {h:?}");
         engine.release();
         srv.shutdown();
@@ -2695,7 +2695,7 @@ mod tests {
             drop(c);
         }
         wait_for("the queue to drain", || srv.queued() == 0);
-        wait_for("the engine to go idle", || !matches!(health_of(addr).1.get("engine_busy"), Some(crate::multistream::JVal::Bool(true))));
+        wait_for("the engine to go idle", || !matches!(health_of(addr).1.get("engine_busy"), Some(crate::json::JVal::Bool(true))));
         assert_eq!(num_of(&health_of(addr).1, "queue_depth"), 0, "a count that wrapped would show as a huge number");
         srv.shutdown();
     }

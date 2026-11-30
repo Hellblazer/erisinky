@@ -19,7 +19,7 @@
 mod common;
 
 use inkling::gguf::Gguf;
-use inkling::multistream::{parse_json, JVal};
+use inkling::json::{parse_json, JVal};
 use inkling::openai::convert::prompt_tokens;
 use inkling::openai::parse::to_json_compact;
 use inkling::openai::request::parse_chat_request;
