@@ -1,0 +1,24 @@
+Multi-prompt G1b, 2026-11-30 (bead qwen-coprocessor-stack-rdm2)
+Build: erisinky 208b0d5 (PR 3 port + f32 tests + this tooling), laptop M4 Max (Apple9, pair accumulator layout),
+GGUF Inkling-2-Mini-Q4_K_M (inkling-2-mini-gguf@23c938b0), reference llama.cpp b12649 (ref_logits, batch=1, 24 tokens).
+Command: GGUF=... REF_LOGITS=... tools/g1b_multi.sh OUTDIR
+Rule (fixed before the run): PASS iff default argmax >= fallback argmax on every prompt and default summed KL over
+all prompts <= fallback's. Default = fp16 tensor prefill (pair layout here); fallback = INK_NO_HGEMM=1.
+
+prompt        pf | pair_arg pair_worst pair_sum  | fb_arg   fb_worst  fb_sum    | logit bits hash pair / fallback
+g1b-long    2379 | 25/25    0.011567  0.021921  | 25/25    0.005547  0.013906  | e51dc72cd8dfc410 / 18f1640e6c243e1a
+readme      2497 | 24/25    0.006104  0.042388  | 24/25    0.006695  0.046883  | 9eead972f4945a1c / a734a95e4aeb6b1d
+agentic     2450 | 25/25    0.011098  0.038245  | 25/25    0.019613  0.057378  | e8b5dcc05ef9c1f1 / f04d7ecdccd7cce9
+source      2477 | 25/25    0.056372  0.130918  | 25/25    0.043029  0.117032  | 5b8f72598bbc4fce / 5b6031dce7c449dc
+prose       2457 | 24/25    0.026762  0.153430  | 24/25    0.072630  0.252532  | ef930d915f299e75 / 0bbd5bac6d16fe35
+summed KL over all prompts: default 0.386902 fallback 0.487731
+G1B-MULTI PASS
+
+The single-prompt G1b bound (g1b-long worst KL <= 0.0069) is not met by the pair path (0.011567); the stage
+bisection and the precision probes behind the multi-prompt rule are recorded on bead rdm2.
+
+Prefill, `inkling bench -f FILE -n 8`, quiet laptop (1-min load < 3, no other engine), adjacent runs:
+  2.4K (ref/long_prompt.txt, 2394 tok):     pair 1325.7, 1326.3 tok/s   fallback 1074.3, 1073.5 tok/s   (+23%)
+  28.5K (long_prompt.txt x12, 28563 tok):   pair 1116.8, 1159.7 tok/s   fallback 800.4 tok/s           (+40-45%)
+  (a second fallback 28.5K run, 766.0 tok/s, overlapped a load spike to 21 and is left out)
+Decode is unchanged by this path (decode kernels are shared).
