@@ -5,8 +5,9 @@
 //! queue or any lock the engine holds: `GET /health`, `GET /v1/models`, `GET /props`. The supervisor's health probe
 //! (2 s timeout) and the keepalive's (`curl --max-time 5`, reap after repeated failures) therefore keep answering
 //! while the engine thread is deep in a prefill. `/health` also reports the queue depth, whether the engine is busy,
-//! the age of its last sign of life, the committed length and the prefix counters; all of it is read from atomics that
-//! the engine thread writes (`Gauges`), so the answer never waits for the engine. `POST /v1/chat/completions` is the one route that reaches the
+//! the age of its last sign of life, the committed length and the prefix counters; all of it is read from numbers the
+//! engine thread writes (`Gauges`: atomics, and the counters as one snapshot behind a mutex held for a copy), so the
+//! answer never waits for the engine. The queue depth leaves out a job whose client has gone. `POST /v1/chat/completions` is the one route that reaches the
 //! engine, through a FIFO queue:
 //! - after a request parses, its connection thread renders and tokenizes the prompt (`PromptTokens`, one read-only
 //!   `Arc<Tokenizer>` shared by every connection) and checks that prompt plus `max_tokens` fits the context
@@ -227,33 +228,15 @@ impl StaticState {
     }
 }
 
-/// Numbers `/health` reports, all atomics: the engine thread writes them, the connection threads read them, and
-/// nothing on that path takes a lock the engine holds.
+/// Numbers `/health` reports. The engine thread writes them, the connection threads read them, and nothing on that
+/// path waits on the engine: the counters are one `EngineStats` snapshot behind a mutex that is held for a copy and
+/// never across engine work, so a reader sees one publish and never a mix of two (bead v1fg).
 #[derive(Default)]
 struct Gauges {
     /// Milliseconds since `StaticState::born` at the engine thread's last sign of life.
     heartbeat_ms: AtomicU64,
     busy: AtomicBool,
-    engine: EngineGauges,
-}
-
-#[derive(Default)]
-struct EngineGauges {
-    committed: AtomicUsize,
-    requests: AtomicUsize,
-    rollbacks: AtomicUsize,
-    exact_restores: AtomicUsize,
-    full_reprefills: AtomicUsize,
-    parks: AtomicUsize,
-    swaps: AtomicUsize,
-    evictions: AtomicUsize,
-    park_skips: AtomicUsize,
-    parked_bytes: AtomicUsize,
-    parked_entries: AtomicUsize,
-    pins: AtomicUsize,
-    pin_restores: AtomicUsize,
-    pin_tokens: AtomicUsize,
-    pin_bytes: AtomicUsize,
+    engine: Mutex<EngineStats>,
 }
 
 impl StaticState {
@@ -270,23 +253,14 @@ impl StaticState {
         self.gauges.busy.store(busy, Ordering::Relaxed);
     }
 
+    /// Replace the counters with the engine's, all at once.
     fn publish(&self, s: EngineStats) {
-        let g = &self.gauges.engine;
-        g.committed.store(s.committed_tokens, Ordering::Relaxed);
-        g.requests.store(s.requests, Ordering::Relaxed);
-        g.rollbacks.store(s.rollbacks, Ordering::Relaxed);
-        g.exact_restores.store(s.exact_restores, Ordering::Relaxed);
-        g.full_reprefills.store(s.full_reprefills, Ordering::Relaxed);
-        g.parks.store(s.parks, Ordering::Relaxed);
-        g.swaps.store(s.swaps, Ordering::Relaxed);
-        g.evictions.store(s.evictions, Ordering::Relaxed);
-        g.park_skips.store(s.park_skips, Ordering::Relaxed);
-        g.parked_bytes.store(s.parked_bytes, Ordering::Relaxed);
-        g.parked_entries.store(s.parked_entries, Ordering::Relaxed);
-        g.pins.store(s.pins, Ordering::Relaxed);
-        g.pin_restores.store(s.pin_restores, Ordering::Relaxed);
-        g.pin_tokens.store(s.pin_tokens, Ordering::Relaxed);
-        g.pin_bytes.store(s.pin_bytes, Ordering::Relaxed);
+        *self.gauges.engine.lock().unwrap_or_else(|e| e.into_inner()) = s;
+    }
+
+    /// The counters as of the last `publish`: one snapshot.
+    fn engine_stats(&self) -> EngineStats {
+        *self.gauges.engine.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The body of `GET /health` once the model is loaded. `queue_depth` is the jobs waiting behind the running one.
@@ -296,26 +270,26 @@ impl StaticState {
     /// bytes (bead eza3; its bytes are outside `parked_bytes`).
     fn health_json(&self, queue_depth: usize) -> String {
         let g = &self.gauges;
-        let e = &g.engine;
+        let e = self.engine_stats();
         let age = self.now_ms().saturating_sub(g.heartbeat_ms.load(Ordering::Relaxed));
         format!(
             r#"{{"status":"ok","queue_depth":{queue_depth},"engine_busy":{},"engine_heartbeat_age_ms":{age},"committed_tokens":{},"requests":{},"rollbacks":{},"exact_restores":{},"full_reprefills":{},"parks":{},"swaps":{},"evictions":{},"park_skips":{},"parked_bytes":{},"parked_entries":{},"pins":{},"pin_restores":{},"pin_tokens":{},"pin_bytes":{}}}"#,
             g.busy.load(Ordering::Relaxed),
-            e.committed.load(Ordering::Relaxed),
-            e.requests.load(Ordering::Relaxed),
-            e.rollbacks.load(Ordering::Relaxed),
-            e.exact_restores.load(Ordering::Relaxed),
-            e.full_reprefills.load(Ordering::Relaxed),
-            e.parks.load(Ordering::Relaxed),
-            e.swaps.load(Ordering::Relaxed),
-            e.evictions.load(Ordering::Relaxed),
-            e.park_skips.load(Ordering::Relaxed),
-            e.parked_bytes.load(Ordering::Relaxed),
-            e.parked_entries.load(Ordering::Relaxed),
-            e.pins.load(Ordering::Relaxed),
-            e.pin_restores.load(Ordering::Relaxed),
-            e.pin_tokens.load(Ordering::Relaxed),
-            e.pin_bytes.load(Ordering::Relaxed),
+            e.committed_tokens,
+            e.requests,
+            e.rollbacks,
+            e.exact_restores,
+            e.full_reprefills,
+            e.parks,
+            e.swaps,
+            e.evictions,
+            e.park_skips,
+            e.parked_bytes,
+            e.parked_entries,
+            e.pins,
+            e.pin_restores,
+            e.pin_tokens,
+            e.pin_bytes,
         )
     }
 }
@@ -389,6 +363,9 @@ struct Job {
     prompt: Prompt,
     /// Set by the connection thread when the client is gone; read by the engine through `JobSink::cancelled`.
     cancel: Arc<AtomicBool>,
+    /// True while the job counts in `JobQueue::waiting_n` (`/health` `queue_depth`): set by `admit`, cleared by
+    /// whichever comes first of the engine taking the job and its client leaving (`JobQueue::uncount`).
+    counted: Arc<AtomicBool>,
     tx: Sender<Event>,
 }
 
@@ -411,7 +388,9 @@ struct JobQueue {
     state: Mutex<QueueState>,
     wake: Condvar,
     cap: usize,
-    /// `state.waiting.len()`, mirrored for `/health`, which must not take the queue lock.
+    /// The waiting jobs whose client is still there, for `/health`, which must not take the queue lock. A job whose
+    /// client left while it waited drops out at once (`uncount`) though it stays in `state.waiting` until the engine
+    /// thread dequeues and skips it (bead v1fg).
     waiting_n: AtomicUsize,
 }
 
@@ -429,8 +408,9 @@ impl JobQueue {
             return Err(Refused::Full);
         }
         st.active += 1;
+        job.counted.store(true, Ordering::SeqCst);
         st.waiting.push_back(job);
-        self.waiting_n.store(st.waiting.len(), Ordering::Relaxed);
+        self.waiting_n.fetch_add(1, Ordering::Relaxed);
         drop(st);
         self.wake.notify_one();
         Ok(())
@@ -445,7 +425,7 @@ impl JobQueue {
                 return None;
             }
             if let Some(job) = st.waiting.pop_front() {
-                self.waiting_n.store(st.waiting.len(), Ordering::Relaxed);
+                self.uncount(&job.counted);
                 return Some(job);
             }
             let (guard, res) = self.wake.wait_timeout(st, interval).unwrap();
@@ -469,18 +449,28 @@ impl JobQueue {
             let mut st = self.state.lock().unwrap();
             st.closed = true;
             st.active = st.active.saturating_sub(st.waiting.len());
-            self.waiting_n.store(0, Ordering::Relaxed);
             std::mem::take(&mut st.waiting)
         };
+        for job in &dropped {
+            self.uncount(&job.counted);
+        }
         self.wake.notify_all();
         drop(dropped);
     }
 
+    /// Take a job out of `waiting_n`, once however many callers race for it.
+    fn uncount(&self, counted: &AtomicBool) {
+        if counted.swap(false, Ordering::SeqCst) {
+            self.waiting_n.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Every job in the deque, a departed client's included.
     fn waiting(&self) -> usize {
         self.state.lock().unwrap().waiting.len()
     }
 
-    /// The waiting jobs, from the atomic: no lock.
+    /// The waiting jobs whose client is still there, from the atomic: no lock.
     fn waiting_hint(&self) -> usize {
         self.waiting_n.load(Ordering::Relaxed)
     }
@@ -514,7 +504,7 @@ fn engine_main(queue: Arc<JobQueue>, state: Arc<StaticState>, interval: Duration
     state.tick();
     state.publish(engine.stats());
     while let Some(job) = queue.next(interval, &|| state.tick()) {
-        let Job { req, prompt, cancel, tx } = job;
+        let Job { req, prompt, cancel, tx, counted: _ } = job;
         if cancel.load(Ordering::SeqCst) {
             state.note_unserved(Outcome::Skipped, None, Some(prompt.ids.len()));
         } else {
@@ -976,8 +966,9 @@ fn chat(stream: &mut TcpStream, head: &mut Head, ctx: &Ctx) {
     let streaming = req.stream;
     let include_usage = req.stream_options.include_usage;
     let cancel = Arc::new(AtomicBool::new(false));
+    let counted = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
-    match ctx.queue.admit(Job { req, prompt, cancel: cancel.clone(), tx }) {
+    match ctx.queue.admit(Job { req, prompt, cancel: cancel.clone(), counted: counted.clone(), tx }) {
         Ok(()) => {}
         Err(Refused::Full) => {
             ctx.state.note_unserved(Outcome::Refused, Some(503), Some(n_prompt));
@@ -989,7 +980,7 @@ fn chat(stream: &mut TcpStream, head: &mut Head, ctx: &Ctx) {
         }
     }
     // However this thread leaves, the job is told: a finished job ignores the flag, an unfinished one stops.
-    let _cancel = CancelOnDrop(cancel);
+    let _cancel = CancelOnDrop { cancel, counted, queue: ctx.queue.clone() };
     if streaming {
         stream_reply(stream, ctx, &rx, include_usage)
     } else {
@@ -997,11 +988,17 @@ fn chat(stream: &mut TcpStream, head: &mut Head, ctx: &Ctx) {
     }
 }
 
-struct CancelOnDrop(Arc<AtomicBool>);
+struct CancelOnDrop {
+    cancel: Arc<AtomicBool>,
+    counted: Arc<AtomicBool>,
+    queue: Arc<JobQueue>,
+}
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.cancel.store(true, Ordering::SeqCst);
+        // a job still waiting stops counting in /health's queue_depth the moment its client leaves
+        self.queue.uncount(&self.counted);
     }
 }
 
@@ -2622,6 +2619,86 @@ mod tests {
         assert!(num_of(&h, "engine_heartbeat_age_ms") >= 300, "a prefill gives no sign of life, and the age says so: {h:?}");
         engine.release();
         srv.shutdown();
+    }
+
+    #[test]
+    fn queue_depth_drops_a_queued_job_the_moment_its_client_leaves() {
+        // A holds the engine in a 60 s prefill; B and C queue behind it; B's client closes while A still runs. The
+        // engine has not dequeued B, so it is still in the deque, but /health must not count it (bead v1fg).
+        let mut cfg = test_cfg();
+        cfg.disconnect_poll = ms(50);
+        let engine = Arc::new(FakeEngine::new(secs(60)));
+        let srv = start(cfg, true, engine.clone());
+        let addr = srv.local_addr();
+        let _a = open_stream(addr, &stream_body("A", false), secs(2));
+        wait_for("A to run", || engine.entered() == 1);
+        let b = open_stream(addr, &stream_body("B", false), secs(2));
+        let _c = open_stream(addr, &stream_body("C", false), secs(2));
+        wait_for("B and C to queue", || srv.queued() == 2);
+        assert_eq!(num_of(&health_of(addr).1, "queue_depth"), 2);
+        drop(b);
+        wait_for("B to stop counting", || num_of(&health_of(addr).1, "queue_depth") == 1);
+        assert_eq!(srv.queued(), 2, "B is still in the deque until the engine reaches it");
+        assert_eq!(engine.entered(), 1, "the engine is still on A");
+        // when the engine does reach B it skips it, and the count stays right: C runs, nothing double-counted
+        engine.release();
+        wait_for("everything to drain", || srv.queued() == 0 && num_of(&health_of(addr).1, "queue_depth") == 0);
+        srv.shutdown();
+    }
+
+    #[test]
+    fn queue_depth_never_goes_below_zero_when_a_queued_client_leaves_as_the_engine_takes_it() {
+        // the engine's dequeue and the connection thread's departure race for one decrement; many rounds of both
+        let mut cfg = test_cfg();
+        cfg.disconnect_poll = ms(5);
+        let engine = Arc::new(FakeEngine::new(Duration::ZERO));
+        let srv = start(cfg, true, engine.clone());
+        let addr = srv.local_addr();
+        for i in 0..40 {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(&post_chat_raw(&plain_body(&format!("R{i}")))).unwrap();
+            if i % 2 == 0 {
+                thread::sleep(ms(1));
+            }
+            drop(c);
+        }
+        wait_for("the queue to drain", || srv.queued() == 0);
+        wait_for("the engine to go idle", || !matches!(health_of(addr).1.get("engine_busy"), Some(crate::multistream::JVal::Bool(true))));
+        assert_eq!(num_of(&health_of(addr).1, "queue_depth"), 0, "a count that wrapped would show as a huge number");
+        srv.shutdown();
+    }
+
+    #[test]
+    fn health_counters_are_one_publish_never_a_mix_of_two() {
+        // Two snapshots whose fields are all A and all B, published alternately while /health is rendered: every
+        // rendered body has all its counters equal.
+        let state = Arc::new(StaticState::new("m", 1000, "0.9"));
+        let snap = |n: usize| EngineStats { committed_tokens: n, requests: n, rollbacks: n, exact_restores: n, full_reprefills: n, parks: n, swaps: n, evictions: n, park_skips: n, parked_bytes: n, parked_entries: n, pins: n, pin_restores: n, pin_tokens: n, pin_bytes: n };
+        state.publish(snap(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (state, stop) = (state.clone(), stop.clone());
+            thread::spawn(move || {
+                let mut n = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    n += 1;
+                    state.publish(snap(1 + n % 2 * 1_000_000));
+                }
+            })
+        };
+        let keys = ["committed_tokens", "requests", "rollbacks", "exact_restores", "full_reprefills", "parks", "swaps", "evictions", "park_skips", "parked_bytes", "parked_entries", "pins", "pin_restores", "pin_tokens", "pin_bytes"];
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..20_000 {
+            let h = parse_json(&state.health_json(0)).unwrap();
+            let first = num_of(&h, keys[0]);
+            seen.insert(first);
+            for k in keys {
+                assert_eq!(num_of(&h, k), first, "{k} came from another publish: {h:?}");
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        assert_eq!(seen.len(), 2, "both snapshots were observed, so the test did race the writer: {seen:?}");
     }
 
     #[test]

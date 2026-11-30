@@ -920,7 +920,7 @@ impl Sampling {
             temp: req.temperature.map_or(DEFAULT_TEMPERATURE, |t| t as f32),
             top_p: req.top_p.map_or(DEFAULT_TOP_P, |p| p as f32),
             // 0 is "off", as in llama.cpp: every token stays a candidate (`Sampler::sample`).
-            top_k: req.top_k.map_or(DEFAULT_TOP_K, |k| if k == 0 { usize::MAX } else { usize::try_from(k).unwrap_or(usize::MAX) }),
+            top_k: req.top_k.map_or(DEFAULT_TOP_K, crate::sampler::top_k_from_flag),
             seed: request_seed(req.seed, base_seed, id),
         }
     }

@@ -7,6 +7,13 @@ pub const GREEDY_BELOW: f32 = 1e-6;
 /// Logits and scaled logits are kept inside this, so differences and `exp` stay finite.
 const FINITE: f32 = 1e30;
 
+/// A top-k as a client or a flag gives it: 0 turns the cut off (every token stays a candidate), as in llama.cpp.
+/// `serve-openai` (`Sampling::for_request`) and `run` / `chat` (`--top-k`) both read it through here, so one value
+/// means one thing on both. `Sampler::new` itself takes the cut already resolved (it clamps 0 to 1).
+pub fn top_k_from_flag(k: u64) -> usize {
+    if k == 0 { usize::MAX } else { usize::try_from(k).unwrap_or(usize::MAX) }
+}
+
 pub struct Sampler {
     pub temp: f32,
     pub top_k: usize,
@@ -150,6 +157,21 @@ mod tests {
         let mut all = Sampler::new(1.0, usize::MAX, 1.0, 0.0, 5);
         let seen: std::collections::BTreeSet<u32> = draws(&mut all, &logits, 400).into_iter().collect();
         assert_eq!(seen.len(), 5, "equal logits, no top-k: every token comes up, not only the first: {seen:?}");
+    }
+
+    #[test]
+    fn a_top_k_flag_of_zero_is_off_and_anything_else_is_the_cut() {
+        assert_eq!(top_k_from_flag(0), usize::MAX);
+        assert_eq!(top_k_from_flag(1), 1);
+        assert_eq!(top_k_from_flag(64), 64);
+        assert_eq!(top_k_from_flag(u64::MAX), usize::MAX);
+        // through a sampler: 0 reaches every token, 1 is the argmax
+        let logits = [0.0f32; 5];
+        let mut off = Sampler::new(1.0, top_k_from_flag(0), 1.0, 0.0, 5);
+        let seen: std::collections::BTreeSet<u32> = draws(&mut off, &logits, 400).into_iter().collect();
+        assert_eq!(seen.len(), 5, "{seen:?}");
+        let mut one = Sampler::new(1.0, top_k_from_flag(1), 1.0, 0.0, 5);
+        assert_eq!(draws(&mut one, &[1.0, 3.0, 2.0], 50), vec![1; 50]);
     }
 
     #[test]

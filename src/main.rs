@@ -3,7 +3,7 @@ use inkling::engine::{self, Engine};
 use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
 use inkling::openai::{convert, engine_api as openai_engine, launch as openai_launch, render, server as openai_server};
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
-use inkling::sampler::Sampler;
+use inkling::sampler::{top_k_from_flag, Sampler};
 use inkling::session::{Renderer, Session};
 use inkling::tokenizer::Tokenizer;
 use inkling::metal::CmdBufWait;
@@ -62,7 +62,7 @@ options:
                     used only for requests that name no reasoning_effort)
   --system TEXT     system prompt
   --temp T          temperature (default 1.0; 0 = greedy, fully GPU-pipelined)
-  --top-p P, --top-k K, --seed S
+  --top-p P, --top-k K, --seed S   (--top-k 0 turns the top-k cut off, as a request's top_k 0 does)
   --greedy          same as --temp 0
   --hide-thinking   do not print the reasoning stream
   --kv-disk         (not for serve-openai) keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
@@ -162,7 +162,7 @@ fn parse_from(args: impl IntoIterator<Item = String>, home: &str) -> Result<Pars
             "--independent" => o.independent = true,
             "--max-mem" => o.max_mem = Some(num(&a, v()?)?),
             "-n" => { o.run_only.push(a.clone()); o.n = num(&a, v()?)?; o.n_set = true; }
-            "-c" | "--ctx" => { o.ctx = num::<usize>(&a, v()?)?.div_ceil(64) * 64; o.ctx_set = true; }
+            "-c" | "--ctx" => { o.ctx = num::<usize>(&a, v()?)?.div_ceil(64).saturating_mul(64); o.ctx_set = true; }
             "--raw" => { o.run_only.push(a.clone()); o.raw = true; }
             "--kv8" => o.kv8 = true,
             "--kv-disk" => o.kv_disk = true,
@@ -230,12 +230,17 @@ fn first_turn(o: &Opts, user: &str) -> String {
 
 fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x } }
 
+/// The sampler of `run` and `chat`. `--top-k 0` turns the cut off, as a `top_k` of 0 does on `serve-openai`.
+fn run_sampler(o: &Opts, softcap: f32) -> Sampler {
+    Sampler::new(o.temp, top_k_from_flag(o.top_k as u64), o.top_p, softcap, o.seed)
+}
+
 fn run(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     let tk = Tokenizer::load(&eng.g);
     if std::env::var("INK_KV_PREALLOC").is_ok() { eng.reserve(o.ctx, false); }     // dev: no cache growth (to compare against)
     let mut sess = Session::new(&eng, &tk);
-    let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
+    let mut sampler = run_sampler(o, eng.softcap);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let toks = tk.encode(&text, true);
     eng.prepare(toks.len(), toks.len());       // working memory for this prompt, mapped before the prefill starts
@@ -258,7 +263,7 @@ fn chat(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     let tk = Tokenizer::load(&eng.g);
     let mut sess = Session::new(&eng, &tk);
-    let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
+    let mut sampler = run_sampler(o, eng.softcap);
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     eprintln!("[inkling] chat ready (effort {}, {}). empty line or Ctrl-D to quit, /reset to clear the context.",
@@ -1343,6 +1348,29 @@ mod tests {
         // and the other commands still take them
         let (_, o) = parse_args(&["run", "--temp", "0.5", "--top-p", "0.9", "--top-k", "40", "-n", "100", "--system", "s", "-p", "hi"]).unwrap();
         assert_eq!((o.temp, o.top_p, o.top_k, o.n, o.system.as_str()), (0.5, 0.9, 40, 100, "s"));
+    }
+
+    #[test]
+    fn run_and_serve_openai_read_top_k_zero_the_same_way() {
+        use inkling::openai::engine_api::Sampling;
+        let (_, o) = parse_args(&["run", "--top-k", "0"]).unwrap();
+        let (_, one) = parse_args(&["run", "--top-k", "1"]).unwrap();
+        let (_, dflt) = parse_args(&["run"]).unwrap();
+        assert_eq!(run_sampler(&o, 0.0).top_k, usize::MAX, "run --top-k 0 is off, not top-1");
+        assert_eq!(run_sampler(&one, 0.0).top_k, 1);
+        assert_eq!(run_sampler(&dflt, 0.0).top_k, 64);
+        // and it is the value serve-openai gives a request's top_k of 0
+        let req = |extra: &str| inkling::openai::request::parse_chat_request(format!(r#"{{"model":"m","messages":[{{"role":"user","content":"x"}}]{extra}}}"#).as_bytes()).unwrap();
+        assert_eq!(Sampling::for_request(&req(r#","top_k":0"#), 1, 1).top_k, run_sampler(&o, 0.0).top_k);
+        assert_eq!(Sampling::for_request(&req(r#","top_k":1"#), 1, 1).top_k, run_sampler(&one, 0.0).top_k);
+    }
+
+    #[test]
+    fn a_context_near_usize_max_is_refused_by_its_own_value_and_not_as_zero() {
+        let e = serve(&["-c", "18446744073709551615"]).unwrap_err();
+        assert!(e.contains("--ctx 18446744073709551615 is outside"), "{e}");
+        let e = serve(&["-c", "18446744073709551600"]).unwrap_err();
+        assert!(!e.contains("--ctx 0 "), "wrapped to zero: {e}");
     }
 
     #[test]
