@@ -64,7 +64,7 @@ impl Gpu {
         let used = self.dev.currentAllocatedSize() as usize;
         let Some(msg) = working_set_report(used, self.working_set_bytes(), self.ws.override_bytes.is_some()) else { return };
         if self.ws.strict { fatal(&format!("{msg}; refusing to continue (INK_STRICT_WORKING_SET=1)")); }
-        if !self.ws_warned.replace(true) { eprintln!("[inkling] WARNING: {msg}. This is a warning, not a failure: the working set is a hint and many runs complete above it. \
+        if !self.ws_warned.replace(true) { eprintln!("[phlegethon] WARNING: {msg}. This is a warning, not a failure: the working set is a hint and many runs complete above it. \
             If output is wrong or the run aborts with a command-buffer error, raise iogpu.wired_limit_mb or reduce context (-c)"); }
     }
 
@@ -168,7 +168,7 @@ fn status_name(s: MTLCommandBufferStatus) -> String {
 /// Report a fatal GPU/config condition and abort. Explicit rather than a panic: with panic=unwind (debug builds) a panic on
 /// a worker thread could be swallowed, and a wrong result must never be mistaken for a right one.
 pub fn fatal(msg: &str) -> ! {
-    eprintln!("[inkling] {msg}");
+    eprintln!("[phlegethon] {msg}");
     std::process::abort()
 }
 
@@ -513,7 +513,7 @@ mod checked_tests {
             let (g, out) = gpu();
             let bad = failed_cb(&g, &out);
             let _ = wait_mode(&bad, false);
-        }, "[inkling] Metal command buffer failed");
+        }, "[phlegethon] Metal command buffer failed");
     }
 
     /// `wait_ok` on a failed command buffer aborts with the failure text. Making `wait_ok` ignore the error fails this.
@@ -522,7 +522,7 @@ mod checked_tests {
         assert_aborts("metal::checked_tests::wait_ok_aborts_on_a_failed_buffer", || {
             let (g, out) = gpu();
             failed_cb(&g, &out).wait_ok();
-        }, "[inkling] Metal command buffer failed");
+        }, "[phlegethon] Metal command buffer failed");
     }
 
     /// `CmdLog::check_ok` on a log holding a failed buffer aborts. Making `check_ok` ignore the failure fails this.
@@ -533,7 +533,7 @@ mod checked_tests {
             let log = CmdLog::default();
             log.push(&failed_cb(&g, &out));
             log.check_ok();
-        }, "[inkling] Metal command buffer failed");
+        }, "[phlegethon] Metal command buffer failed");
     }
 
     /// The clean counterpart, so the two abort tests above cannot pass on an abort that always happens.

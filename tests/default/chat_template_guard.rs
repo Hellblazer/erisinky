@@ -60,7 +60,7 @@ fn serve_openai_refuses_a_gguf_with_another_template_before_binding_or_loading()
         let _ = std::fs::remove_file(&p);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "stderr: {err}");
-        assert!(err.contains("[inkling] error:") && err.contains("template T") && err.contains("G1a validated"), "{err}");
+        assert!(err.contains("[phlegethon] error:") && err.contains("template T") && err.contains("G1a validated"), "{err}");
         assert!(err.contains(VALIDATED_TEMPLATE_SHA256), "the pinned hash is named: {err}");
         if let Some(t) = template {
             assert!(err.contains(&sha256_hex(t.as_bytes())), "the GGUF's own hash is named: {err}");
