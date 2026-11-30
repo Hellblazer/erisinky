@@ -1015,6 +1015,12 @@ impl MsSamplerCfg {
         }
     }
 
+    /// How many candidates the top-k keeps over `n` logits: the cut (`usize::MAX` is "off", see
+    /// `sampler::top_k_from_flag`), held to this sampler's most, 128.
+    pub fn cut(&self, n: usize) -> usize {
+        self.top_k.min(n).min(128)
+    }
+
     fn next_f32(&mut self) -> f32 {
         self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.rng_state;
@@ -1059,7 +1065,7 @@ impl MsSamplerCfg {
         }
 
         // Top-k over capped logits (with silence_penalty applied to silence_id)
-        let k = self.top_k.min(logits.len()).min(128);
+        let k = self.cut(logits.len());
         let mut cand: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
         let mut floor = f32::NEG_INFINITY;
         let mut sil_val = f32::NEG_INFINITY;

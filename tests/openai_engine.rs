@@ -19,6 +19,7 @@ use std::sync::{Arc, OnceLock};
 struct Collect {
     reasoning: String,
     content: String,
+    calls: usize,
 }
 
 impl JobSink for Collect {
@@ -29,7 +30,7 @@ impl JobSink for Collect {
         match d {
             Delta::Reasoning(s) => self.reasoning += &s,
             Delta::Content(s) => self.content += &s,
-            Delta::ToolCall(_) => {}
+            Delta::ToolCall(_) => self.calls += 1,
         }
     }
 }
@@ -163,6 +164,34 @@ fn the_real_engine_generates_reuses_prefixes_and_matches_a_cold_prefill() {
     assert!(st.exact_restores >= 2 && st.rollbacks >= 1, "{st:?}: the run has retries and a rollback");
     let outcomes: Vec<String> = all.iter().map(|l| field(l, "outcome")).collect();
     assert_eq!(outcomes, ["ok", "ok", "ok", "ok", "ok", "ok", "cancelled", "ok", "ok"], "the request the client left is the one marked cancelled");
+    assert!(all.iter().all(|l| field(l, "malformed_calls") == "0"), "no malformed tool call so far: {all:?}");
+    assert_eq!(st.malformed_tool_calls, 0);
+
+    // 9. malformed tool-call blocks are counted (bead qa5c): on the request line and in the engine's stats (/health). A
+    // greedy tool call is cut by `max_tokens` inside its JSON: the block never closes, so the parser passes it through
+    // as content with a WARN, and that is one malformed call. The uncut call, same prompt, is counted as none.
+    let tools = r#","tools":[{"type":"function","function":{"name":"get_weather","description":"Weather of a city.","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]"#;
+    let tp = r#"[{"role":"system","content":"Answer only by calling a tool."},{"role":"user","content":"What is the weather in Paris?"}]"#;
+    let call = |e: &mut RealEngine, max: usize| {
+        let body = format!(r#"{{"model":"m","messages":{tp},"temperature":0,"max_tokens":{max}{tools}}}"#);
+        let req = parse_chat_request(body.as_bytes()).unwrap();
+        let prompt = Prompt::for_request(&req, prompts.tokens(&req).unwrap(), 16384, max_ctx).unwrap();
+        let mut c = Collect::default();
+        let sum = e.generate(&req, &prompt, &mut c).unwrap();
+        (c, sum, lines.borrow().last().cloned().unwrap())
+    };
+    let (full, sum, line) = call(&mut e, 400);
+    eprintln!("{line}\n  -> calls {} finish {:?} content {:?}", full.calls, sum.finish, full.content.chars().take(80).collect::<String>());
+    assert_eq!((full.calls, sum.finish), (1, FinishReason::ToolCalls), "the model calls the tool: {line}");
+    assert_eq!(field(&line, "malformed_calls"), "0");
+    let cut = call(&mut e, sum.completion_tokens - 6);
+    eprintln!("{}\n  -> calls {} finish {:?} content {:?}", cut.2, cut.0.calls, cut.1.finish, cut.0.content);
+    assert_eq!((cut.0.calls, cut.1.finish), (0, FinishReason::Length), "{}", cut.2);
+    assert_eq!(field(&cut.2, "malformed_calls"), "1", "{}", cut.2);
+    assert_eq!(e.stats().malformed_tool_calls, 1, "the engine's total is what /health reports");
+    let again = call(&mut e, 400);
+    assert_eq!(field(&again.2, "malformed_calls"), "0");
+    assert_eq!(e.stats().malformed_tool_calls, 1, "a clean call adds nothing");
 }
 
 /// Cancels once it has been asked `after` times: the prefill asks before each chunk.

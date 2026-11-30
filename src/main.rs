@@ -3,7 +3,7 @@ use inkling::engine::{self, Engine};
 use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
 use inkling::openai::{convert, engine_api as openai_engine, launch as openai_launch, render, server as openai_server};
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
-use inkling::sampler::Sampler;
+use inkling::sampler::{top_k_from_flag, Sampler};
 use inkling::session::{Renderer, Session};
 use inkling::tokenizer::Tokenizer;
 use inkling::metal::CmdBufWait;
@@ -64,7 +64,8 @@ options:
                     used only for requests that name no reasoning_effort)
   --system TEXT     system prompt
   --temp T          temperature (default 1.0; 0 = greedy, fully GPU-pipelined)
-  --top-p P, --top-k K, --seed S
+  --top-p P, --top-k K, --seed S   (--top-k 0 is off, as a request's top_k 0: every token in run and chat, the most the
+                    sampler keeps in the batch modes (64) and run-multistream (128))
   --greedy          same as --temp 0
   --hide-thinking   do not print the reasoning stream
   --kv-disk         (not for serve-openai) keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
@@ -82,7 +83,7 @@ struct Opts {
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
-    host: String, model_name: String, token_log: Option<String>, park_bytes: usize, pin_head: bool, kv8: bool, kv_disk: bool, ctx_set: bool, effort_set: bool,
+    host: String, model_name: String, token_log: Option<String>, park_bytes: usize, pin_head: bool, kv8: bool, kv_disk: bool, ctx_set: bool, ctx_arg: usize, effort_set: bool,
     /// flags only `run`, `chat` and the like act on, in the order given; `serve-openai` refuses them
     run_only: Vec<String>,
 }
@@ -129,7 +130,7 @@ fn parse_from(args: impl IntoIterator<Item = String>, home: &str) -> Result<Pars
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
                        policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64,
                        host: "127.0.0.1".into(), model_name: "inkling-2-mini".into(), token_log: None, park_bytes: SERVE_OPENAI_PARK_BYTES, pin_head: true, kv8: false, kv_disk: false,
-                       ctx_set: false, effort_set: false, run_only: Vec::new() };
+                       ctx_set: false, ctx_arg: 0, effort_set: false, run_only: Vec::new() };
     while let Some(a) = args.next() {
         let mut v = || args.next().ok_or_else(|| format!("missing value for {a}"));
         fn num<T: std::str::FromStr>(a: &str, s: String) -> Result<T, String> { s.parse().map_err(|_| format!("{a}: cannot read {s:?} as a number")) }
@@ -164,7 +165,7 @@ fn parse_from(args: impl IntoIterator<Item = String>, home: &str) -> Result<Pars
             "--independent" => o.independent = true,
             "--max-mem" => o.max_mem = Some(num(&a, v()?)?),
             "-n" => { o.run_only.push(a.clone()); o.n = num(&a, v()?)?; o.n_set = true; }
-            "-c" | "--ctx" => { o.ctx = num::<usize>(&a, v()?)?.div_ceil(64) * 64; o.ctx_set = true; }
+            "-c" | "--ctx" => { o.ctx_arg = num::<usize>(&a, v()?)?; o.ctx = o.ctx_arg.div_ceil(64).saturating_mul(64); o.ctx_set = true; }
             "--raw" => { o.run_only.push(a.clone()); o.raw = true; }
             "--kv8" => o.kv8 = true,
             "--kv-disk" => o.kv_disk = true,
@@ -204,7 +205,7 @@ fn serve_openai_opts(o: &mut Opts) -> Result<(), String> {
     // The dense cache has 32-bit offsets: past this the engine aborts the process on the first long prompt, so a
     // context that cannot be served is refused at the command line (gj36.2.16 S1).
     if o.ctx == 0 || o.ctx > engine::max_dense_ctx() {
-        return Err(format!("serve-openai: --ctx {} is outside 64..={} (the dense fp16 K/V cache has 32-bit offsets; the value is rounded up to a multiple of 64)", o.ctx, engine::max_dense_ctx()));
+        return Err(format!("serve-openai: --ctx {} is outside 64..={} (the dense fp16 K/V cache has 32-bit offsets; the value is rounded up to a multiple of 64)", o.ctx_arg, engine::max_dense_ctx()));
     }
     if !o.effort_set { o.effort = SERVE_OPENAI_EFFORT.into(); }
     convert::parse_effort_flag(&o.effort)?;
@@ -232,12 +233,28 @@ fn first_turn(o: &Opts, user: &str) -> String {
 
 fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x } }
 
+/// The sampler of `run` and `chat`. `--top-k 0` turns the cut off, as a `top_k` of 0 does on `serve-openai`.
+fn run_sampler(o: &Opts, softcap: f32) -> Sampler {
+    Sampler::new(o.temp, top_k_from_flag(o.top_k as u64), o.top_p, softcap, o.seed)
+}
+
+/// The GPU sampler's settings for the batch modes (`run-batch`, `bench-batch`, `prof-batch`). `--top-k 0` is off, which
+/// there means the 64 candidates the GPU sampler keeps (`batch::GPU_TOP_K_MAX`).
+fn sample_cfg(o: &Opts) -> SampleCfg {
+    SampleCfg::from_flags(o.temp, o.top_k as u64, o.top_p, o.seed)
+}
+
+/// The sampler of `run-multistream`. `--top-k 0` is off, which there means the 128 candidates its sampler keeps.
+fn ms_sampler(o: &Opts, temp: f32) -> MsSamplerCfg {
+    MsSamplerCfg::new(temp, top_k_from_flag(o.top_k as u64), o.top_p, o.silence_penalty, o.seed)
+}
+
 fn run(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     let tk = Tokenizer::load(&eng.g);
     if std::env::var("INK_KV_PREALLOC").is_ok() { eng.reserve(o.ctx, false); }     // dev: no cache growth (to compare against)
     let mut sess = Session::new(&eng, &tk);
-    let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
+    let mut sampler = run_sampler(o, eng.softcap);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let toks = tk.encode(&text, true);
     eng.prepare(toks.len(), toks.len());       // working memory for this prompt, mapped before the prefill starts
@@ -260,7 +277,7 @@ fn chat(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     let tk = Tokenizer::load(&eng.g);
     let mut sess = Session::new(&eng, &tk);
-    let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
+    let mut sampler = run_sampler(o, eng.softcap);
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     eprintln!("[inkling] chat ready (effort {}, {}). empty line or Ctrl-D to quit, /reset to clear the context.",
@@ -873,7 +890,7 @@ fn run_batch(o: &Opts) {
     let b: usize = o.batch.split(',').next().unwrap().parse().expect("batch size");
     let n = if o.n_set { o.n } else { 256 };
     let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
-    let sample = if o.temp <= 0.0 { None } else { Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, seed: o.seed }) };
+    let sample = if o.temp <= 0.0 { None } else { Some(sample_cfg(o)) };
     let need_slice = sample.is_some();
     let (results, stats) = if !o.prompts_file.is_empty() {
         let lines: Vec<String> = std::fs::read_to_string(&o.prompts_file).expect("read prompts file")
@@ -928,7 +945,7 @@ fn bench_batch(o: &Opts) {
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let base_toks = tk.encode(&text, true);
     let sizes: Vec<usize> = o.batch.split(',').map(|s| s.trim().parse().expect("batch size")).collect();
-    let sample = if o.temp <= 0.0 || !std::env::args().any(|a| a == "--temp") { None } else { Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, seed: o.seed }) };
+    let sample = if o.temp <= 0.0 || !std::env::args().any(|a| a == "--temp") { None } else { Some(sample_cfg(o)) };
     let need_slice = sample.is_some();
     let shared_mode = !o.independent;
     println!("bench-batch: prompt {} tok, gen {} tok/stream, mode={}, kv={}, sampling={}, mem_cap={:.2} GiB",
@@ -1108,7 +1125,7 @@ fn prof_batch(o: &Opts) {
     let shared = o.shared || !o.independent;
     let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
     let sample = if std::env::args().any(|a| a == "--temp") && o.temp > 0.0 {
-        Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, seed: o.seed })
+        Some(sample_cfg(o))
     } else { None };
     let suf_pos = if shared { 16usize } else { ctx_pos.max(16) };
     let pages_full = b * (suf_pos + 1).div_ceil(batch::KV_BLK) + 16;
@@ -1134,7 +1151,7 @@ fn run_multistream(o: &Opts) {
         ms.warm_preamble(&tk.encode(&pre, true));
     }
     let temp = if o.temp_set { o.temp } else { 0.0 };
-    let mut sampler = MsSamplerCfg::new(temp, o.top_k, o.top_p, o.silence_penalty, o.seed);
+    let mut sampler = ms_sampler(o, temp);
 
     let enc_u = |s: &str| -> Vec<u32> {
         let mut v = if nf {
@@ -1390,6 +1407,50 @@ mod tests {
         // and the other commands still take them
         let (_, o) = parse_args(&["run", "--temp", "0.5", "--top-p", "0.9", "--top-k", "40", "-n", "100", "--system", "s", "-p", "hi"]).unwrap();
         assert_eq!((o.temp, o.top_p, o.top_k, o.n, o.system.as_str()), (0.5, 0.9, 40, 100, "s"));
+    }
+
+    #[test]
+    fn run_and_serve_openai_read_top_k_zero_the_same_way() {
+        use inkling::openai::engine_api::Sampling;
+        let (_, o) = parse_args(&["run", "--top-k", "0"]).unwrap();
+        let (_, one) = parse_args(&["run", "--top-k", "1"]).unwrap();
+        let (_, dflt) = parse_args(&["run"]).unwrap();
+        assert_eq!(run_sampler(&o, 0.0).top_k, usize::MAX, "run --top-k 0 is off, not top-1");
+        assert_eq!(run_sampler(&one, 0.0).top_k, 1);
+        assert_eq!(run_sampler(&dflt, 0.0).top_k, 64);
+        // and it is the value serve-openai gives a request's top_k of 0
+        let req = |extra: &str| inkling::openai::request::parse_chat_request(format!(r#"{{"model":"m","messages":[{{"role":"user","content":"x"}}]{extra}}}"#).as_bytes()).unwrap();
+        assert_eq!(Sampling::for_request(&req(r#","top_k":0"#), 1, 1).top_k, run_sampler(&o, 0.0).top_k);
+        assert_eq!(Sampling::for_request(&req(r#","top_k":1"#), 1, 1).top_k, run_sampler(&one, 0.0).top_k);
+    }
+
+    #[test]
+    fn every_command_line_sampler_reads_top_k_zero_as_off() {
+        let off = |extra: &[&str]| { let mut a = vec!["run"]; a.extend_from_slice(extra); parse_args(&a).unwrap().1 };
+        let (zero, forty) = (off(&["--top-k", "0"]), off(&["--top-k", "40"]));
+        // run / chat: every token
+        assert_eq!(run_sampler(&zero, 0.0).top_k, usize::MAX);
+        assert_eq!(run_sampler(&forty, 0.0).top_k, 40);
+        // the batch modes: the GPU sampler's most (64), for the kernels and for the first token's CPU sampler alike
+        assert_eq!(sample_cfg(&zero).gpu_top_k(), inkling::batch::GPU_TOP_K_MAX);
+        assert_eq!(sample_cfg(&forty).gpu_top_k(), 40);
+        assert_eq!(sample_cfg(&off(&["--top-k", "1"])).gpu_top_k(), 1);
+        assert_eq!(sample_cfg(&off(&["--top-k", "500"])).gpu_top_k(), inkling::batch::GPU_TOP_K_MAX);
+        // run-multistream: its sampler's most (128) over the whole vocabulary
+        assert_eq!(ms_sampler(&zero, 1.0).cut(200_000), 128);
+        assert_eq!(ms_sampler(&forty, 1.0).cut(200_000), 40);
+        assert_eq!(ms_sampler(&off(&["--top-k", "1"]), 1.0).cut(200_000), 1);
+    }
+
+    #[test]
+    fn a_context_near_usize_max_is_refused_by_its_own_value_and_not_as_zero() {
+        let e = serve(&["-c", "18446744073709551615"]).unwrap_err();
+        assert!(e.contains("--ctx 18446744073709551615 is outside"), "{e}");
+        // the typed value is reported, not the saturated one
+        let e = serve(&["-c", "18446744073709551600"]).unwrap_err();
+        assert!(e.contains("--ctx 18446744073709551600 is outside"), "{e}");
+        let e = serve(&["-c", "262081"]).unwrap_err();
+        assert!(e.contains("--ctx 262081 is outside"), "rounded up to 262144, but 262081 is what was typed: {e}");
     }
 
     #[test]

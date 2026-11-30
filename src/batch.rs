@@ -112,8 +112,21 @@ pub struct SampleCfg {
     pub top_p: f32,
     pub seed: u64,
 }
+/// Most candidates the GPU sampler's top-k keeps (`batch.metal`: `K = min(top_k, 64)`).
+pub const GPU_TOP_K_MAX: usize = 64;
+
 impl SampleCfg {
     pub fn greedy(&self) -> bool { self.temp <= 0.0 }
+
+    /// From the command-line values. A `top_k` flag of 0 is "off" as everywhere else (`sampler::top_k_from_flag`); in
+    /// the batch modes "off" is as many candidates as the GPU sampler keeps, `GPU_TOP_K_MAX`.
+    pub fn from_flags(temp: f32, top_k: u64, top_p: f32, seed: u64) -> SampleCfg {
+        SampleCfg { temp, top_k: crate::sampler::top_k_from_flag(top_k), top_p, seed }
+    }
+
+    /// The `top_k` the GPU sampler and the CPU sampler of a stream's first token both use: the cut, held to what the GPU
+    /// keeps, so the first token and the rest draw from the same set.
+    pub fn gpu_top_k(&self) -> usize { self.top_k.clamp(1, GPU_TOP_K_MAX) }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -852,7 +865,7 @@ impl<'a> BatchEngine<'a> {
                     else { self.go(&e, C_LMHEAD, "k_lmhead_slice_sg4", &la, (1, tiles, 1), 128); }
                     let tm = TopkMergeArgs {
                         slice_off: d.slice_buf, vstart: vstart as u32, vcount: vcount as u32, topk_off: d.topk_buf,
-                        top_k: sc.top_k.clamp(1, 64) as u32, first_slice: first as u32, pad0: 0, pad1: 0,
+                        top_k: sc.gpu_top_k() as u32, first_slice: first as u32, pad0: 0, pad1: 0,
                     };
                     self.go(&e, C_ARGMAX, "k_topk_merge", &tm, (b_len, 1, 1), 256);
                     vstart += vcount;
@@ -860,7 +873,7 @@ impl<'a> BatchEngine<'a> {
                 }
                 e.buf(&self.rng_buf, 0, 7);
                 let sa = SampleBatchArgs {
-                    topk_off: d.topk_buf, top_k: sc.top_k.clamp(1, 64) as u32, out_base: 0, rng_off: 0,
+                    topk_off: d.topk_buf, top_k: sc.gpu_top_k() as u32, out_base: 0, rng_off: 0,
                     temp: sc.temp, top_p: sc.top_p, softcap: eng.softcap, pad: 0.0,
                 };
                 self.go(&e, C_ARGMAX, "k_sample_topk", &sa, (b_len, 1, 1), 64);
@@ -1139,7 +1152,7 @@ impl<'a> BatchEngine<'a> {
         for cb in &chain { cb.wait_ok(); }   // in order: a failed chunk is not hidden behind a clean last one
         let next_tok = match sample {
             Some(sc) if !sc.greedy() => {
-                let mut smp = crate::sampler::Sampler::new(sc.temp, sc.top_k, sc.top_p, self.eng.softcap, sc.seed.wrapping_add(slot.id as u64 * 0x9E37_79B9_7F4A_7C15));
+                let mut smp = crate::sampler::Sampler::new(sc.temp, sc.gpu_top_k(), sc.top_p, self.eng.softcap, sc.seed.wrapping_add(slot.id as u64 * 0x9E37_79B9_7F4A_7C15));
                 smp.sample(self.eng.logits())
             }
             _ => self.eng.token_at(p_len),
@@ -1367,7 +1380,7 @@ impl<'a> BatchEngine<'a> {
                         else { self.go(&e, C_LMHEAD, "k_lmhead_slice_sg4", &la, (1, tiles, 1), 128); }
                         let tm = TopkMergeArgs {
                             slice_off: d.slice_buf, vstart: vstart as u32, vcount: vcount as u32, topk_off: d.topk_buf,
-                            top_k: sc.top_k.clamp(1, 64) as u32, first_slice: first as u32, pad0: 0, pad1: 0,
+                            top_k: sc.gpu_top_k() as u32, first_slice: first as u32, pad0: 0, pad1: 0,
                         };
                         self.go(&e, C_ARGMAX, "k_topk_merge", &tm, (n_fin, 1, 1), 256);
                         vstart += vcount;
@@ -1375,7 +1388,7 @@ impl<'a> BatchEngine<'a> {
                     }
                     e.buf(&self.rng_buf, 0, 7);
                     let sa = SampleBatchArgs {
-                        topk_off: d.topk_buf, top_k: sc.top_k.clamp(1, 64) as u32, out_base: 0, rng_off: 0,
+                        topk_off: d.topk_buf, top_k: sc.gpu_top_k() as u32, out_base: 0, rng_off: 0,
                         temp: sc.temp, top_p: sc.top_p, softcap: eng.softcap, pad: 0.0,
                     };
                     self.go(&e, C_ARGMAX, "k_sample_topk", &sa, (n_fin, 1, 1), 64);
@@ -1581,7 +1594,7 @@ impl<'a> BatchEngine<'a> {
         for b in 0..batch_size {
             let tok0 = match sample {
                 Some(sc) if !sc.greedy() => {
-                    let mut smp = crate::sampler::Sampler::new(sc.temp, sc.top_k, sc.top_p, self.eng.softcap, sc.seed.wrapping_add(b as u64 * 0x9E37_79B9_7F4A_7C15));
+                    let mut smp = crate::sampler::Sampler::new(sc.temp, sc.gpu_top_k(), sc.top_p, self.eng.softcap, sc.seed.wrapping_add(b as u64 * 0x9E37_79B9_7F4A_7C15));
                     smp.sample(&first_logits)
                 }
                 _ => first_tok,

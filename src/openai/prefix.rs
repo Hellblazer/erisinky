@@ -59,8 +59,8 @@
 //! chunk boundary and the call ends as `PrepareError::Cancelled(report)`, `report.prefilled_tokens` being what was fed.
 //! The context is left at the last completed chunk: its K/V and recurrent state are those of `req[..start + fed]`,
 //! `committed` is exactly that list, there are no logits, and no snapshot is taken (a checkpoint is the end of a
-//! prompt, never the middle of one). The checkpoints that stood at or below that position stay; any past it are
-//! dropped. Nothing is outstanding (`prompt_len` stays unset), so there is no `finish`, and the next request that
+//! prompt, never the middle of one). The checkpoints that stood stay: none is past that position (the plan
+//! restores the latest at or before the lcp). Nothing is outstanding (`prompt_len` stays unset), so there is no `finish`, and the next request that
 //! starts with those tokens is an append from there: a client that retries pays only the rest. A prefill cancelled
 //! before the head's end takes no pin (the pin snapshot is made only when its tokens were all fed).
 //!
@@ -116,7 +116,11 @@
 //!   the main's tool declaration is indistinguishable from a main by rule 4 until it alternates, and a multi-turn one
 //!   that does can be parked strong; (d) a new main conversation set aside after its first request only is weak, so it
 //!   cannot evict an established one, and if it comes back that is one full prefill; (e) without a pin
-//!   (`--no-pin-head`) rule 4 never holds, and an unproven main is weak until it has alternated once.
+//!   (`--no-pin-head`) rule 4 never holds, and an unproven main is weak until it has alternated once; (f) a main A
+//!   that a side request parked strong, and that later returns with a rewritten history, leaves its pre-rewrite
+//!   context parked strong: the rewrite is served by a swap or by a request that matched nothing newer, so nothing
+//!   marked the old copy stale. It is normally the oldest strong entry, so the LRU among strong ones evicts it first,
+//!   but until then it holds bytes a live main could have used.
 //!
 //! The cap is on what the store holds, K/V and snapshots, and is never exceeded: room is made (oldest out first)
 //! before the copy is, and an insert past the cap is refused. A swap takes the parked entry out before the live one
@@ -628,10 +632,9 @@ impl<S: SnapshotInfo> PrefixCache<S> {
                 if !done {
                     // The client left between chunks. The context holds `req[..start + fed]`: its K/V and recurrent state
                     // are those of that position, there are no logits (they belong to the last chunk's last token) and
-                    // no snapshot is taken there (a checkpoint is the end of a prompt). A checkpoint past it describes
-                    // tokens the context no longer holds: dropped. Nothing is outstanding, so no `finish` follows.
-                    let held = self.committed.len();
-                    self.cks.retain(|c| c.pos <= held);
+                    // no snapshot is taken there (a checkpoint is the end of a prompt). No checkpoint stands past it:
+                    // `apply` already dropped those past the lcp, and the plan restores the latest one at or before the
+                    // lcp, so the rest are at or below where the prefill started. Nothing is outstanding, so no `finish`.
                     (self.log)(&report.line(req_id));
                     return Err(PrepareError::Cancelled(report));
                 }
@@ -2584,6 +2587,26 @@ mod parked_tests {
     fn main_turn_with(rig: &mut Rig, c: &mut Conv, user: usize) -> PrefixReport {
         let req = c.request(user);
         rig.turn_headed(c, req, GEN, MAIN_HEAD)
+    }
+
+    #[test]
+    fn a_prefill_cancelled_in_the_tail_after_the_pin_snapshot_reports_the_tokens_fed_across_both_calls() {
+        // the head (2,500 tokens) is fed in three 1,000-token chunks and a snapshot is taken at its end; the client
+        // leaves after the pin and one chunk of the tail
+        let mut rig = chunked_rig(1 << 20);
+        rig.cache = PrefixCache::new(|_| {}).with_parking(1 << 20, |_| {}).with_pin(true);
+        let mut c = Conv::new(1);
+        let mut req = main_head();
+        req.extend(c.fresh(5000));
+        // asks: before each chunk. head = 1000 + 1000 + 500 (3 asks), then the tail's first chunk (1 ask), then cancel.
+        let rep = cancelled(prepare_cancelling(&mut rig, &req, MAIN_HEAD, 4));
+        assert_eq!(rep.prefilled_tokens, MAIN_HEAD + 1000, "the head and one chunk of the tail: {rep:?}");
+        assert_eq!(rig.cache.stats().pins, 1, "the pin was taken when the head was fed");
+        assert_eq!(rig.cache.committed(), &req[..MAIN_HEAD + 1000]);
+        assert_eq!(rig.ctx.kv(), &req[..MAIN_HEAD + 1000]);
+        assert!(rig.ctx.coherent());
+        let r = rig.turn_headed(&mut c, req.clone(), GEN, MAIN_HEAD);
+        assert_eq!((r.committed, r.lcp, r.prefilled_tokens), (MAIN_HEAD + 1000, MAIN_HEAD + 1000, 5000 - 1000), "{r:?}");
     }
 
     #[test]

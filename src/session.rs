@@ -43,8 +43,8 @@ impl<'a> Session<'a> {
     }
 
     /// `prefill` that asks `cancelled` before each chunk (`Engine::chunk` tokens) and stops when it says true (bead
-    /// ri8y). Each chunk is waited for before the next is encoded, so what has been fed is exactly the chunks that
-    /// completed: the context is left at that position (`n_past`), valid and with no logits (the logits are those
+    /// ri8y). One chunk stays in flight while the next is encoded, and what is committed is always waited for, so what
+    /// has been fed is exactly the chunks that completed: the context is left at that position (`n_past`), valid and with no logits (the logits are those
     /// of the last position of the last chunk, which was not fed). Returns the greedy next token and how many of
     /// `toks` were fed; the token is meaningful only when all of them were. A pending sampled token is fed first and
     /// never cancelled in front of (it is a one-token prefix of a generation, not a prompt).
@@ -61,7 +61,11 @@ impl<'a> Session<'a> {
         self.eng.reserve(end + 1, true);
         self.eng.ensure_batch(all.len().min(self.eng.chunk));
         self.stats.peak_scratch = self.stats.peak_scratch.max(self.eng.mem().1);
+        // One chunk stays in flight while the next is encoded (the CPU encode overlaps the GPU), and the one before it is
+        // waited for first, in order, so a failed chunk is not hidden behind a clean last one. `cancelled` is asked before
+        // each chunk is encoded; whatever is already committed is waited for, so the position is exactly the chunks fed.
         let mut p0 = start;
+        let mut inflight: VecDeque<CmdBuf> = VecDeque::new();
         while p0 < end {
             if pending.is_none() && cancelled() {
                 break;
@@ -70,9 +74,13 @@ impl<'a> Session<'a> {
             let cb = self.eng.gpu.cmd();
             self.eng.encode_prefill(&cb, p0, t, p0 + t == end, true);
             cb.commit();
-            cb.wait_ok();
+            inflight.push_back(cb);
             p0 += t;
+            if inflight.len() > 1 {
+                inflight.pop_front().unwrap().wait_ok();
+            }
         }
+        for cb in inflight { cb.wait_ok(); }
         self.n_past = p0;
         self.stats.prompt_tokens += p0 - start;
         self.stats.prompt_time += t0.elapsed();

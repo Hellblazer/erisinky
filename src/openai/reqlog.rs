@@ -9,11 +9,11 @@
 //! ts=<epoch ms at completion> req=<id|-> outcome=<ok|cancelled|error|refused|skipped> status=<http status|->
 //! prompt_tokens=N prefilled_tokens=N committed=N lcp=N rollback=<depth|none> restore=<exact|none>
 //! full_reprefill=<yes|no> prompt_s=F decode_tokens=N decode_s=F decode_tok_s=F peak_ctx=N finish_reason=<...>
-//! swapped=<yes|no> pinned=<yes|no>
+//! swapped=<yes|no> pinned=<yes|no> malformed_calls=N
 //! ```
 //!
-//! The first 17 keys are what P3 read from the start (gj36.2.17); `swapped` was appended after them (gj36.3.1) and
-//! `pinned` after that (bead eza3).
+//! The first 17 keys are what P3 read from the start (gj36.2.17); `swapped` was appended after them (gj36.3.1),
+//! `pinned` after that (bead eza3) and `malformed_calls` last (bead qa5c).
 //!
 //! - `ts`: wall clock, milliseconds since the Unix epoch, taken when the request ended. P3 attributes a line to the
 //!   dispatch whose `[started_at, ended_at]` window holds it.
@@ -42,6 +42,9 @@
 //! - `pinned=yes`: the context was brought back to the end of the pinned head, the tool declaration another
 //!   conversation left in it, and only the tokens after that were prefilled (`prefix.rs`, "The pinned head"). It is
 //!   not a rollback (`rollback=none`) and not a full re-prefill. `no` otherwise, `-` where there is no prefix step.
+//! - `malformed_calls=N`: how many tool-call blocks (`<|content_invoke_tool_json|>`) of this reply did not parse and
+//!   were passed through as content (the parser logs a `WARN openai output: malformed tool call` for each). Zero on
+//!   a healthy reply (a block cut inside its JSON by `max_tokens` counts too); `/health` `malformed_tool_calls` is the running total. `-` where there was no generation.
 //!
 //! A field a line cannot know is `-` (a refused request has no `lcp`; an error before generation has no
 //! `decode_s`). The keys are never left out, so a parser reads one shape.
@@ -51,9 +54,9 @@ use super::prefix::PrefixReport;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The keys of every line, in order.
-pub const KEYS: [&str; 19] = [
+pub const KEYS: [&str; 20] = [
     "ts", "req", "outcome", "status", "prompt_tokens", "prefilled_tokens", "committed", "lcp", "rollback", "restore", "full_reprefill", "prompt_s",
-    "decode_tokens", "decode_s", "decode_tok_s", "peak_ctx", "finish_reason", "swapped", "pinned",
+    "decode_tokens", "decode_s", "decode_tok_s", "peak_ctx", "finish_reason", "swapped", "pinned", "malformed_calls",
 ];
 
 /// Milliseconds since the Unix epoch.
@@ -118,7 +121,7 @@ impl RequestLine<'_> {
             }
         };
         let prompt_tokens = or_dash(self.prefix.map(|p| p.prompt_tokens).or(self.prompt_tokens));
-        let (prompt_s, decode_tokens, decode_s, tok_s, peak, finish) = match self.gen {
+        let (prompt_s, decode_tokens, decode_s, tok_s, peak, finish, malformed) = match self.gen {
             Some(d) => (
                 format!("{:.3}", d.prompt_secs),
                 d.decode_tokens.to_string(),
@@ -126,6 +129,7 @@ impl RequestLine<'_> {
                 format!("{:.2}", if d.decode_secs > 0.0 { d.decode_tokens as f64 / d.decode_secs } else { 0.0 }),
                 d.peak_ctx.to_string(),
                 d.finish.as_str().to_string(),
+                d.malformed_calls.to_string(),
             ),
             None => {
                 let finish = match self.outcome {
@@ -133,13 +137,13 @@ impl RequestLine<'_> {
                     Outcome::Refused => "refused",
                     _ => "error",
                 };
-                ("-".into(), "-".into(), "-".into(), "-".into(), "-".into(), finish.to_string())
+                ("-".into(), "-".into(), "-".into(), "-".into(), "-".into(), finish.to_string(), "-".into())
             }
         };
         format!(
             "ts={} req={} outcome={} status={} prompt_tokens={prompt_tokens} prefilled_tokens={prefilled} committed={committed} lcp={lcp} \
              rollback={rollback} restore={restore} full_reprefill={full} prompt_s={prompt_s} decode_tokens={decode_tokens} decode_s={decode_s} \
-             decode_tok_s={tok_s} peak_ctx={peak} finish_reason={finish} swapped={swapped} pinned={pinned}",
+             decode_tok_s={tok_s} peak_ctx={peak} finish_reason={finish} swapped={swapped} pinned={pinned} malformed_calls={malformed}",
             self.ts_ms,
             self.id.unwrap_or("-"),
             self.outcome.as_str(),
@@ -164,7 +168,7 @@ mod tests {
     }
 
     fn dr(p: f64, n: usize, d: f64, peak: usize, f: FinishReason) -> DecodeReport {
-        DecodeReport { prompt_secs: p, decode_tokens: n, decode_secs: d, peak_ctx: peak, finish: f }
+        DecodeReport { prompt_secs: p, decode_tokens: n, decode_secs: d, peak_ctx: peak, finish: f, malformed_calls: 0 }
     }
 
     fn keys(line: &str) -> Vec<String> {
@@ -178,7 +182,7 @@ mod tests {
         assert_eq!(
             l,
             "ts=1764400000123 req=7 outcome=ok status=200 prompt_tokens=900 prefilled_tokens=40 committed=1500 lcp=860 rollback=640 restore=none \
-             full_reprefill=no prompt_s=1.500 decode_tokens=120 decode_s=3.000 decode_tok_s=40.00 peak_ctx=4321 finish_reason=tool_calls swapped=no pinned=no"
+             full_reprefill=no prompt_s=1.500 decode_tokens=120 decode_s=3.000 decode_tok_s=40.00 peak_ctx=4321 finish_reason=tool_calls swapped=no pinned=no malformed_calls=0"
         );
         assert_eq!(keys(&l), KEYS);
     }
@@ -190,12 +194,13 @@ mod tests {
         let no = line(&p);
         p.swapped = true;
         let yes = line(&p);
-        assert!(yes.ends_with(" swapped=yes pinned=no") && no.ends_with(" swapped=no pinned=no"), "{yes}\n{no}");
-        assert_eq!(yes.strip_suffix("swapped=yes pinned=no"), no.strip_suffix("swapped=no pinned=no"), "nothing else differs");
-        assert_eq!(KEYS.len(), 19);
+        assert!(yes.ends_with(" swapped=yes pinned=no malformed_calls=0") && no.ends_with(" swapped=no pinned=no malformed_calls=0"), "{yes}\n{no}");
+        assert_eq!(yes.strip_suffix("swapped=yes pinned=no malformed_calls=0"), no.strip_suffix("swapped=no pinned=no malformed_calls=0"), "nothing else differs");
+        assert_eq!(KEYS.len(), 20);
         assert_eq!(&KEYS[..17], ["ts", "req", "outcome", "status", "prompt_tokens", "prefilled_tokens", "committed", "lcp", "rollback", "restore", "full_reprefill", "prompt_s", "decode_tokens", "decode_s", "decode_tok_s", "peak_ctx", "finish_reason"]);
         assert_eq!(KEYS[17], "swapped");
         assert_eq!(KEYS[18], "pinned");
+        assert_eq!(KEYS[19], "malformed_calls");
     }
 
     #[test]
@@ -205,8 +210,20 @@ mod tests {
         let no = line(&p);
         p.pin_restored = true;
         let yes = line(&p);
-        assert!(yes.ends_with(" pinned=yes") && no.ends_with(" pinned=no"), "{yes}\n{no}");
-        assert_eq!(yes.strip_suffix("yes"), no.strip_suffix("no"), "nothing else differs");
+        assert!(yes.ends_with(" pinned=yes malformed_calls=0") && no.ends_with(" pinned=no malformed_calls=0"), "{yes}\n{no}");
+        assert_eq!(yes.replace("pinned=yes", "pinned=no"), no, "nothing else differs");
+    }
+
+    #[test]
+    fn a_reply_with_malformed_tool_calls_says_how_many_in_the_last_field_and_nothing_else_differs() {
+        let (p, mut d) = (pr(900, 40, 1500, 860, None, false, false), dr(1.5, 120, 3.0, 4321, FinishReason::Stop));
+        let line = |d: &DecodeReport| RequestLine { ts_ms: 1, id: Some("7"), outcome: Outcome::Ok, status: Some(200), prompt_tokens: None, prefix: Some(&p), gen: Some(d) }.render();
+        let none = line(&d);
+        d.malformed_calls = 2;
+        let two = line(&d);
+        assert!(none.ends_with(" malformed_calls=0") && two.ends_with(" malformed_calls=2"), "{none}\n{two}");
+        assert_eq!(two.replace("malformed_calls=2", "malformed_calls=0"), none, "nothing else differs");
+        assert_eq!(keys(&two), KEYS);
     }
 
     #[test]
@@ -237,13 +254,13 @@ mod tests {
         assert_eq!(
             l,
             "ts=42 req=- outcome=refused status=400 prompt_tokens=500 prefilled_tokens=- committed=- lcp=- rollback=- restore=- full_reprefill=- \
-             prompt_s=- decode_tokens=- decode_s=- decode_tok_s=- peak_ctx=- finish_reason=refused swapped=- pinned=-"
+             prompt_s=- decode_tokens=- decode_s=- decode_tok_s=- peak_ctx=- finish_reason=refused swapped=- pinned=- malformed_calls=-"
         );
         assert_eq!(keys(&l), KEYS);
         let l = RequestLine { ts_ms: 43, id: None, outcome: Outcome::Skipped, status: None, prompt_tokens: Some(7), prefix: None, gen: None }.render();
-        assert!(l.contains("outcome=skipped status=- prompt_tokens=7") && l.ends_with("finish_reason=skipped swapped=- pinned=-"), "{l}");
+        assert!(l.contains("outcome=skipped status=- prompt_tokens=7") && l.ends_with("finish_reason=skipped swapped=- pinned=- malformed_calls=-"), "{l}");
         let l = RequestLine { ts_ms: 44, id: Some("3"), outcome: Outcome::Error, status: Some(500), prompt_tokens: Some(9), prefix: None, gen: None }.render();
-        assert!(l.contains("req=3 outcome=error status=500 prompt_tokens=9") && l.ends_with("finish_reason=error swapped=- pinned=-"), "{l}");
+        assert!(l.contains("req=3 outcome=error status=500 prompt_tokens=9") && l.ends_with("finish_reason=error swapped=- pinned=- malformed_calls=-"), "{l}");
         assert_eq!(keys(&l), KEYS);
         let l = RequestLine { ts_ms: 1, id: None, outcome: Outcome::Refused, status: Some(503), prompt_tokens: None, prefix: None, gen: None }.render();
         assert!(l.contains("prompt_tokens=- "), "{l}");
