@@ -33,7 +33,8 @@ commands:
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   binv --ref P      batch invariance: prefill P.tokens split at each INK_SPLITS point (default 0,1,5,16,23,100,1001; points at or past the
-                    prompt length are skipped with a note) and require identical final logits
+                    prompt length are skipped with a note) and require identical final logits, on the fp16 tensor prefill when
+                    the GPU has it and then on the fallback prefill (one engine at a time)
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
 
 options:
@@ -435,13 +436,31 @@ fn binv(o: &Opts) {
     let spec = std::env::var("INK_SPLITS").unwrap_or(DEFAULT_SPLITS.into());
     let (splits, notes) = plan_splits(&spec, toks.len()).unwrap_or_else(|e| { eprintln!("[inkling] error: {e}"); std::process::exit(2) });
     for n in &notes { eprintln!("[inkling] note: {n}"); }
-    let eng = Engine::load(&o.model, o.ctx);
+    // both prefill paths: the fp16 tensor path when this GPU has it, then the fallback (INK_NO_HGEMM's path) in a fresh
+    // engine, so neither loses batch-invariance coverage on a machine that runs the other by default. One engine at a time.
+    let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
+    let mut ok = true;
+    let eng = Engine::load_opts(&o.model, o.ctx, kv8, true);
+    let tensor = eng.hgemm;
+    ok &= binv_arm(&eng, &toks, &splits, if tensor { "fp16 tensor prefill" } else { "fallback prefill" });
+    drop(eng);
+    if tensor {
+        let eng = Engine::load_opts(&o.model, o.ctx, kv8, false);
+        ok &= binv_arm(&eng, &toks, &splits, "fallback prefill (INK_NO_HGEMM)");
+    }
+    println!("{}", if ok { "batch invariant: every split gives identical logits on every prefill path" } else { "NOT batch invariant" });
+    if !ok { std::process::exit(1); }
+}
+
+/// One prefill path's binv: the logits after prefilling `toks` split at each `k` must be bit-identical.
+fn binv_arm(eng: &Engine, toks: &[u32], splits: &[usize], path: &str) -> bool {
+    println!("{path}:");
     let tk = Tokenizer::load(&eng.g);
     let mut first = None;
     let mut base: Vec<f32> = Vec::new();
     let mut ok = true;
-    for k in splits {
-        let mut sess = Session::new(&eng, &tk);
+    for &k in splits {
+        let mut sess = Session::new(eng, &tk);
         if k > 0 { sess.prefill(&toks[..k]); }
         sess.prefill(&toks[k..]);
         let mut h = 0xcbf29ce484222325u64;
@@ -459,8 +478,7 @@ fn binv(o: &Opts) {
         let kl: f32 = pa.iter().zip(&pb).map(|(x, y)| { let p = (x - l1).exp(); p * ((x - l1) - (y - l2)) }).sum();
         println!("split at {k:5}: logit bits hash {h:016x} {} (max logit diff {maxdiff:.6}, KL {kl:.6}, argmax {})", if same { "same" } else { "DIFFERENT" }, am(eng.logits()));
     }
-    println!("{}", if ok { "batch invariant: every split gives identical logits" } else { "NOT batch invariant" });
-    if !ok { std::process::exit(1); }
+    ok
 }
 
 fn stats(name: &str, v: &[f32]) {

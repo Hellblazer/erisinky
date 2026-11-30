@@ -550,7 +550,10 @@ pub(crate) fn slot_of(pass: usize, ip: usize) -> usize {
 impl Engine {
     pub fn load(path: &str, max_ctx: usize) -> Engine { Engine::load_with(path, max_ctx, KV8.load(std::sync::atomic::Ordering::Relaxed)) }
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
-    pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
+    pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine { Engine::load_opts(path, max_ctx, kv8, true) }
+    /// `load_with`, and `allow_hgemm = false` keeps the fp16 tensor prefill off as INK_NO_HGEMM does (in-process, so a
+    /// tool or test can check both prefill paths). With `true` the environment and the GPU decide, as before.
+    pub fn load_opts(path: &str, max_ctx: usize, kv8: bool, allow_hgemm: bool) -> Engine {
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path).expect("open gguf");
         let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
@@ -719,7 +722,7 @@ impl Engine {
             g, gpu, w, wx, wchunks, wcur: Cell::new(0), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
-            hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
+            hgemm: allow_hgemm && std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             accum_layout: AccumLayout::Unsupported,
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
@@ -1927,12 +1930,22 @@ impl Engine {
         }
     }
 
-    /// Attach a persona hook. Refused on the Apple7-9 pair layout: its MoE-LoRA prefill kernel (`k_moe_sg_lora`) has only
-    /// the M5 quad register epilogue, and whether a blend reaches the MoE LoRA is decided later by `set_persona_blend`.
-    pub fn attach_persona(&self, hook: crate::persona::PersonaHook) -> Result<(), String> {
-        if self.hgemm && !self.quad_hgemm() {
-            return Err("persona adapters need the M5 fp16 tensor path or the fallback prefill: on Apple7-9 (M1-M4) set INK_NO_HGEMM=1".into());
+    /// Whether a persona's LoRA can run in this engine's prefill. Only the M5 fp16 tensor prefill (quad accumulator layout)
+    /// applies it: the pair layout lacks a `k_moe_sg_lora` epilogue, and the fallback prefill (`hgemm` off: INK_NO_HGEMM,
+    /// INK_NO_TENSOR, or a GPU without the fp16 path) applies none of the LoRA (attention q/k/v and output projection, MoE
+    /// gate-up and down), while decode applies all of it, so a persona would silently differ between prefill and decode.
+    pub fn persona_prefill_support(hgemm: bool, layout: AccumLayout) -> Result<(), String> {
+        match (hgemm, layout) {
+            (true, AccumLayout::Quad) => Ok(()),
+            (true, _) => Err("persona adapters need the M5 fp16 tensor prefill: this GPU's tensor layout (Apple7-9, M1-M4) has no \
+                              persona MoE-LoRA prefill kernel".into()),
+            (false, _) => Err("persona adapters need the M5 fp16 tensor prefill: the fallback prefill (INK_NO_HGEMM, INK_NO_TENSOR \
+                               or a GPU without it) does not apply their LoRA, while decode would".into()),
         }
+    }
+    /// Attach a persona hook; refused unless `persona_prefill_support` allows it, so a persona never runs half-applied.
+    pub fn attach_persona(&self, hook: crate::persona::PersonaHook) -> Result<(), String> {
+        Engine::persona_prefill_support(self.hgemm, self.accum_layout)?;
         *self.persona.borrow_mut() = Some(hook);
         Ok(())
     }
@@ -2667,7 +2680,8 @@ impl Engine {
             self.tohalf_x(e, C_GATHER, sh(b.fh, E / 2), E, b.xgh, E, E, n * TOPK, Some(b.perm), true);
             e.barrier();
             let moe_lora = self.persona.borrow().as_ref().is_some_and(|p| p.has_moe_lora());
-            assert!(!(moe_lora && self.is_pair()), "persona MoE LoRA prefill (k_moe_sg_lora) has only the M5 quad epilogue; set INK_NO_HGEMM=1 on Apple7-9");
+            // unreachable through attach_persona (persona_prefill_support): kept as the invariant at the one kernel that needs it
+            assert!(!(moe_lora && self.is_pair()), "persona MoE LoRA prefill (k_moe_sg_lora) has only the M5 quad epilogue: a persona needs the M5 fp16 tensor prefill, and attach_persona refuses it on any other");
             // tiles in four widths, sized on the GPU by the routing kernel (indirect dispatch); classes run concurrently
             if self.skip.get() & (1 << C_GU) == 0 {
                 if moe_lora {
@@ -2977,6 +2991,18 @@ mod accum_layout_tests {
             }
         }
         o
+    }
+
+    #[test]
+    fn persona_needs_the_quad_fp16_prefill() {
+        assert_eq!(Engine::persona_prefill_support(true, AccumLayout::Quad), Ok(()));
+        let pair = Engine::persona_prefill_support(true, AccumLayout::Pair).unwrap_err();
+        assert!(pair.contains("M1-M4"), "{pair}");
+        for lay in [AccumLayout::Quad, AccumLayout::Pair, AccumLayout::Unsupported] {
+            let off = Engine::persona_prefill_support(false, lay).unwrap_err();
+            assert!(off.contains("fallback prefill"), "{off}");
+            assert!(!off.contains("set INK_NO_HGEMM"), "the fallback is the path that drops the LoRA: {off}");
+        }
     }
 
     #[test]
