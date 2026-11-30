@@ -125,6 +125,8 @@ pub struct OutputParser {
     n_calls: usize,
     eos_seen: bool,
     warnings: Vec<String>,
+    /// `<|content_invoke_tool_json|>` blocks that did not parse and were passed through as content (bead qa5c).
+    malformed_calls: usize,
 }
 
 impl OutputParser {
@@ -139,12 +141,20 @@ impl OutputParser {
             n_calls: 0,
             eos_seen: false,
             warnings: Vec::new(),
+            malformed_calls: 0,
         }
     }
 
     /// True once EOS has been pushed; later tokens are ignored.
     pub fn is_done(&self) -> bool {
         self.eos_seen
+    }
+
+    /// How many tool-call blocks (`<|content_invoke_tool_json|>`) were malformed: not JSON, not an object, or no
+    /// object `args`. Each was passed through as content with a WARN. The server counts them (`/health`
+    /// `malformed_tool_calls`) and each request line carries its own count (`malformed_calls`).
+    pub fn malformed_calls(&self) -> usize {
+        self.malformed_calls
     }
 
     /// Every WARN line this parser has logged, in order.
@@ -307,6 +317,7 @@ impl OutputParser {
             }
             Err(why) => {
                 let who = if hint.is_empty() { String::new() } else { format!(" (tool {hint})") };
+                self.malformed_calls += 1;
                 self.warn(format!("malformed tool call{who}: {why}; passed through as content"));
                 if !body.is_empty() {
                     out.push(Delta::Content(body));
@@ -455,11 +466,12 @@ mod tests {
         order: Vec<char>, // R, C, T per delta
         reason: FinishReason,
         warnings: usize,
+        malformed: usize,
     }
 
     fn run_stream(toks: &[(u32, Vec<u8>)]) -> Turn {
         let mut p = OutputParser::new(S);
-        let mut t = Turn { reasoning: String::new(), content: String::new(), calls: vec![], order: vec![], reason: FinishReason::Stop, warnings: 0 };
+        let mut t = Turn { reasoning: String::new(), content: String::new(), calls: vec![], order: vec![], reason: FinishReason::Stop, warnings: 0, malformed: 0 };
         let mut all = Vec::new();
         for (id, b) in toks {
             all.extend(p.push(*id, b));
@@ -484,6 +496,7 @@ mod tests {
         }
         t.reason = reason;
         t.warnings = p.warnings().len();
+        t.malformed = p.malformed_calls();
         t
     }
 
@@ -583,6 +596,29 @@ mod tests {
             assert_eq!(t.content, body);
             assert_eq!((t.warnings, t.reason), (1, FinishReason::Stop), "{body}");
         }
+    }
+
+    #[test]
+    fn only_malformed_tool_json_blocks_are_counted_not_good_calls_or_other_warnings() {
+        // (bead qa5c) two bad blocks among good ones, a good call alone, a plain text turn, and the text-form block,
+        // which warns but is not a JSON block
+        let mut parts = call("f", "{}");
+        parts.extend([Sp(S.message_model), T("g"), Sp(S.invoke_json), T("{not json"), Sp(S.end_message)]);
+        parts.extend(call("h", r#"{"a":1}"#));
+        parts.extend([Sp(S.message_model), T("k"), Sp(S.invoke_json), T(r#"{"name":"k","args":[1]}"#), Sp(S.end_message), Sp(S.eos)]);
+        let t = run(&parts);
+        assert_eq!((t.calls.len(), t.malformed, t.warnings), (2, 2, 2), "{:?}", t.content);
+        let mut one = call("f", "{}");
+        one.push(Sp(S.eos));
+        let t = run(&one);
+        assert_eq!((t.calls.len(), t.malformed, t.warnings), (1, 0, 0));
+        let t = run(&[Sp(S.message_model), Sp(S.content_text), T("plain"), Sp(S.end_message), Sp(S.eos)]);
+        assert_eq!((t.malformed, t.warnings), (0, 0));
+        let t = run(&[Sp(S.message_model), T("f"), Sp(S.invoke_text), T("f(1)"), Sp(S.end_message), Sp(S.eos)]);
+        assert_eq!((t.malformed, t.warnings), (0, 1), "the text-form block warns but is not a JSON block");
+        // a block cut off by the budget is malformed too, and is counted when the turn is flushed
+        let t = run(&[Sp(S.message_model), T("f"), Sp(S.invoke_json), T(r#"{"name":"f","args":{"a":"#)]);
+        assert_eq!((t.malformed, t.reason), (1, FinishReason::Length));
     }
 
     #[test]
