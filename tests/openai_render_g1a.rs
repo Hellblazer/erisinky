@@ -138,9 +138,9 @@ fn check_set(set: &str, all: Vec<(String, String, JVal)>) -> Census {
 fn every_g1a_fixture_renders_with_the_shape_of_t() {
     let all = g1a_fixtures();
     // A vacuous pass over an empty or short directory must fail: the committed set is exactly this many.
-    assert_eq!(all.len(), 126, "request set");
+    assert_eq!(all.len(), 129, "request set");
     let c = check_set("g1a", all);
-    assert_eq!(c, Census { rendered: 123, refused: 3, with_tools: 102, tools_by_json: 102 });
+    assert_eq!(c, Census { rendered: 126, refused: 3, with_tools: 105, tools_by_json: 105 });
 }
 
 #[test]
@@ -200,4 +200,21 @@ fn unmatched_missing_and_named_tool_results_have_the_header_t_gives_them() {
     assert_eq!(tool_headers("syn-69-tool-call-id-missing"), [""]);
     assert_eq!(tool_headers("syn-70-tool-call-id-null-array-content"), ["", ""]);
     assert_eq!(tool_headers("syn-64-name-tool-wins-over-call-id"), ["explicit", "list_dir"]);
+}
+
+/// Bead h75z (review M1): T tests a name and an id for truthiness, so an empty string is the same as none.
+/// Mutants that read `Some("")` as present (`own-name-mismatch-empty-name`, `own-toolcallid-empty-matches`) fail here.
+#[test]
+fn empty_string_names_and_ids_are_absent_as_in_t() {
+    // an empty tool-result name falls through to the call id's tool name (T:52)
+    assert_eq!(tool_headers("syn-80-name-tool-empty-falls-to-call-id"), ["read_file"]);
+    // a call id "" and a tool_call_id "" do not match: no name (T:54)
+    assert_eq!(tool_headers("syn-81-tool-call-id-empty-matches-empty-call-id"), [""]);
+    // an empty assistant name beside a tool call is no mismatch (T:103) and adds nothing to the header (T:65)
+    let all = g1a_fixtures();
+    let d = &all.iter().find(|(n, _, _)| n == "syn-79-name-assistant-empty-with-call").unwrap().2;
+    let text = render_chat(&msgs_of(d), &tools_of(d), None).unwrap();
+    let headers: Vec<&str> = text.split("<|message_model|>").skip(1).map(|p| p.split("<|content_").next().unwrap()).collect();
+    // the call turn's header is the call's own name, the text turn's is empty
+    assert_eq!(headers, ["read_file", ""], "an empty assistant name adds nothing to the header");
 }

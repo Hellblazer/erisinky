@@ -4,7 +4,7 @@ Conversation data for gate G1a of RDR-017: for each file, the token ids from the
 
 Regenerate with `python3 tools/make_g1a_fixtures.py` (standard library only, deterministic). The script rewrites every file here, computes the category table below from the file contents, and exits non-zero if a category has fewer than two fixtures, a file is not valid JSON, or a forbidden string (host, user and credential markers, listed in the script) appears.
 
-## Files (126: 48 real, 78 synthetic)
+## Files (129: 48 real, 81 synthetic)
 
 `p0-*` files are the request bodies of `tests/fixtures/qwen-code-0.15.6/` (`run-1`, `run-2`, `run-3`, `thinking/run-1`), one file per request, with `messages`, `tools` and the reasoning fields kept verbatim and everything else (`model`, `stream`, `stream_options`, `max_tokens`) dropped. They carry the capture's 63-entry `tools` array. The captures hold no top-level `reasoning_effort`, so every real file counts as the default effort.
 
@@ -138,6 +138,9 @@ Regenerate with `python3 tools/make_g1a_fixtures.py` (standard library only, det
 | `syn-76-numbers-tool-schema-large-and-overflow.json` | synthetic | hand-written | an int above 2^53, -0.0, 1e16, a 21-digit int, and floats that overflow (Infinity, -Infinity as json.dumps writes them) | effort_default, number_schema, string_user |
 | `syn-77-args-empty-string.json` | synthetic | hand-written | a call whose arguments string is empty: T reads it as {} (a falsy value is replaced) | calls2, effort_default, empty_args, empty_text_turn, string_user |
 | `syn-78-effort-trimmed-separator-controls.json` | synthetic | hand-written | reasoning_effort with U+001F and U+001C around the name: Python's strip() removes them, Rust's trim() does not | effort_low, effort_trimmed, no_tools, string_user |
+| `syn-79-name-assistant-empty-with-call.json` | synthetic | hand-written | an assistant name that is an empty string, on a turn with a tool call (not a mismatch: T:103 sees a falsy name) and on a text turn (no name in the header) | effort_default, empty_text_turn, string_user |
+| `syn-80-name-tool-empty-falls-to-call-id.json` | synthetic | hand-written | a tool result with an empty-string name: T:52 is falsy, so the header is named by its call id | effort_default, empty_text_turn, string_user |
+| `syn-81-tool-call-id-empty-matches-empty-call-id.json` | synthetic | hand-written | a call id of "" and a tool result whose tool_call_id is "": T:54 is falsy for the id, so the result header carries no name | effort_default, empty_text_turn, string_user, tool_id_unmatched |
 
 ## Category counts
 
@@ -159,14 +162,14 @@ Computed from the files by the generator. `synthetic` counts the `syn-*` files a
 | `effort_medium` | reasoning_effort = medium | 4 | 4 |
 | `effort_high` | reasoning_effort = high | 3 | 3 |
 | `effort_xhigh` | reasoning_effort = xhigh | 2 | 2 |
-| `effort_default` | reasoning_effort absent | 103 | 55 |
+| `effort_default` | reasoning_effort absent | 106 | 58 |
 | `array_content` | a message whose content is an array of parts | 81 | 33 |
 | `array_system` | system message content in array form | 2 | 2 |
 | `array_assistant` | assistant message content in array form | 3 | 3 |
 | `no_tools` | tools absent or empty | 23 | 23 |
 | `control_literals` | a control-token literal such as <|end_message|> inside message text, tool arguments or a tool declaration | 2 | 2 |
-| `string_user` | a user message whose content is a plain string | 45 | 45 |
-| `empty_text_turn` | an assistant, tool or user message with empty or null content (T:75 branches) | 91 | 47 |
+| `string_user` | a user message whose content is a plain string | 48 | 48 |
+| `empty_text_turn` | an assistant, tool or user message with empty or null content (T:75 branches) | 94 | 50 |
 | `empty_text_part` | a text part with empty text, or an empty parts array | 2 | 2 |
 | `empty_args` | a tool call whose arguments are {} | 3 | 3 |
 | `nested_args` | arguments with nested objects or arrays, booleans, null, empty containers | 4 | 4 |
@@ -184,7 +187,7 @@ Computed from the files by the generator. `synthetic` counts the `syn-*` files a
 | `name_tool` | a name on a tool message | 2 | 2 |
 | `name_ignored` | a name on a user or system message (T ignores it) | 2 | 2 |
 | `repeated_id_same_name` | one tool_call_id on two calls with the same tool name | 2 | 2 |
-| `tool_id_unmatched` | a tool result whose id matches no call, or is empty | 2 | 2 |
+| `tool_id_unmatched` | a tool result whose id matches no call, or is empty | 3 | 3 |
 | `tool_id_missing` | a tool message with no or null tool_call_id | 2 | 2 |
 | `reasoning_alias` | the `reasoning` field used for an assistant turn's reasoning | 2 | 2 |
 | `number_args` | float, exponent, large-int or negative-zero lexemes in tool-call arguments | 3 | 3 |

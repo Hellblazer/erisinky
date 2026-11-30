@@ -684,6 +684,17 @@ def hand_written(add):
         src, "a call whose arguments string is empty: T reads it as {} (a falsy value is replaced)")
     add("effort-trimmed-separator-controls", {"messages": conv_plain(" (separators)"), "reasoning_effort": "\u001flow\u001c"}, src,
         "reasoning_effort with U+001F and U+001C around the name: Python's strip() removes them, Rust's trim() does not")
+    # empty-string names and ids: T tests `message.name` and `message.tool_call_id` for truthiness (T:52, 54, 65, 103)
+    add("name-assistant-empty-with-call", {"messages": [
+        U("go"), AS(None, [CALL("c1", "read_file", '{"path":"a"}')], name=""), TR("c1", "ok"),
+        AS("done", name=""), U("next")], "tools": [READ]},
+        src, "an assistant name that is an empty string, on a turn with a tool call (not a mismatch: T:103 sees a falsy name) and on a text turn (no name in the header)")
+    add("name-tool-empty-falls-to-call-id", {"messages": [
+        U("go"), AS(None, [CALL("c1", "read_file", '{"path":"a"}')]), TR("c1", "ok", name=""), U("next")], "tools": [READ]},
+        src, "a tool result with an empty-string name: T:52 is falsy, so the header is named by its call id")
+    add("tool-call-id-empty-matches-empty-call-id", {"messages": [
+        U("go"), AS(None, [CALL("", "read_file", '{"path":"a"}')]), TR("", "ok"), U("next")], "tools": [READ]},
+        src, "a call id of \"\" and a tool result whose tool_call_id is \"\": T:54 is falsy for the id, so the result header carries no name")
 
 
 # ------------------------------------------------------ renderer-direct fixtures
