@@ -933,6 +933,7 @@ pub struct ServerPrompts {
 impl ServerPrompts {
     /// The text of the prompt the server would tokenize for `req`, with the server's default effort applied. Needs no
     /// tokenizer, so what the flags put into a prompt can be tested without the model.
+    #[cfg(test)]
     pub fn prompt_text(&self, req: &ChatRequest) -> Result<String, ApiError> {
         super::convert::render_prompt_segments_with(req, self.default_effort).map(|s| super::render::segments_text(&s))
     }
@@ -1549,7 +1550,6 @@ impl EngineApi for RealEngine {
 mod real_tests {
     use super::*;
     use crate::openai::parse::{Delta, FinishReason};
-    use crate::openai::prefix::PrefixReport;
     use crate::openai::request::parse_chat_request;
 
     const S: Specials = Specials::INKLING;

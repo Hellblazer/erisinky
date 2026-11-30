@@ -469,16 +469,19 @@ impl<S: SnapshotInfo> PrefixCache<S> {
     }
 
     /// Token counts of the parked contexts, least recently parked first.
+    #[cfg(test)]
     pub fn parked_tokens(&self) -> Vec<usize> {
         self.parked.iter().map(|p| p.tokens.len()).collect()
     }
 
     /// Whether each parked context is weak (bead 2k83, `parked::Parked::weak`), least recently parked first.
+    #[cfg(test)]
     pub fn parked_weak(&self) -> Vec<bool> {
         self.parked.iter().map(|p| p.weak).collect()
     }
 
     /// How many requests each parked context's conversation had been served, least recently parked first.
+    #[cfg(test)]
     pub fn parked_turns(&self) -> Vec<usize> {
         self.parked.iter().map(|p| p.turns).collect()
     }
@@ -486,11 +489,6 @@ impl<S: SnapshotInfo> PrefixCache<S> {
     /// Drop every parked context.
     pub fn clear_parked(&mut self) {
         self.parked.clear();
-    }
-
-    /// A cache that writes its lines to stderr as `[inkling] <line>`.
-    pub fn with_stderr() -> Self {
-        Self::new(|l| eprintln!("[inkling] {l}"))
     }
 
     pub fn stats(&self) -> PrefixStats {
@@ -2103,7 +2101,7 @@ mod parked_tests {
         let (mut p, mut q, mut live) = (Conv::new(1), Conv::new(2), Conv::new(3));
         // P and Q start from the same 2,500-token head and then go their own ways
         let head: Vec<u32> = (0..2500).map(|i| 9_000_000 + i).collect();
-        let mut with_head = |c: &mut Conv, rig: &mut Rig, tail: usize| {
+        let with_head = |c: &mut Conv, rig: &mut Rig, tail: usize| {
             let mut req = head.clone();
             req.extend(c.fresh(tail));
             rig.turn_with(c, req, GEN)
@@ -2139,7 +2137,7 @@ mod parked_tests {
         // checkpoint inside it, so both would prefill the same: no swap, and nothing is lost
         let head: Vec<u32> = (0..2500).map(|i| 8_000_000 + i).collect();
         let (mut x, mut y, mut z) = (Conv::new(5), Conv::new(6), Conv::new(7));
-        let mut with_head = |c: &mut Conv, rig: &mut Rig, tail: usize| {
+        let with_head = |c: &mut Conv, rig: &mut Rig, tail: usize| {
             let mut req = head.clone();
             req.extend(c.fresh(tail));
             rig.turn_with(c, req, GEN)
@@ -2160,7 +2158,7 @@ mod parked_tests {
         let mut rig = Rig::new(1 << 20);
         let head: Vec<u32> = (0..2500).map(|i| 7_000_000 + i).collect();
         let (mut a, mut b) = (Conv::new(1), Conv::new(2));
-        let mut with_head = |c: &mut Conv, rig: &mut Rig, tail: usize| {
+        let with_head = |c: &mut Conv, rig: &mut Rig, tail: usize| {
             let mut req = head.clone();
             req.extend(c.fresh(tail));
             rig.turn_with(c, req, GEN)

@@ -562,7 +562,7 @@ fn pin_replay<C: EngineContext<Snapshot = RealSnapshot>>(ctx: &mut C, a: (&[u32]
     let events = Rc::new(RefCell::new(Vec::<String>::new()));
     let sink = events.clone();
     let mut cache = PrefixCache::<RealSnapshot>::new(|_| {}).with_parking(PARK_CAP, move |l| sink.borrow_mut().push(l.to_string())).with_pin(true);
-    let mut step = |cache: &mut PrefixCache<RealSnapshot>, ctx: &mut C, id: &str, ids: &[u32], head: usize| -> Result<PrefixReport, String> {
+    let step = |cache: &mut PrefixCache<RealSnapshot>, ctx: &mut C, id: &str, ids: &[u32], head: usize| -> Result<PrefixReport, String> {
         let r = cache.prepare_headed(ctx, id, ids, head).map_err(|e| format!("{id}: prepare: {e}"))?;
         ctx.first_token().map_err(|e| format!("{id}: first_token: {e}"))?;
         cache.finish(&[], ids.len()).map_err(|e| format!("{id}: finish: {e}"))?;

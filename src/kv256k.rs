@@ -2821,6 +2821,7 @@ impl<'a> Kv256kPool<'a> {
     ///
     /// State after `Err`: the pool is untouched and reusable. Summary page `spid` holds undefined contents and stays owned by
     /// the caller, who must free it (`free_sum_page`) and not record it against a session; `hot_pid`'s page is only read.
+    #[cfg(test)]
     pub fn summarize_completed_page_checked(&mut self, hot_pid: u32, spid: u32, count: u32) -> Result<(), String> {
         self.summarize_completed_page_impl(hot_pid, spid, count, true)
     }

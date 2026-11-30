@@ -130,6 +130,7 @@ impl<S: SnapshotInfo> ParkedLru<S> {
     }
 
     /// Remove and return the least recently parked entry with its size.
+    #[cfg(test)]
     pub fn evict_oldest(&mut self) -> Option<(usize, Parked<S>)> {
         self.take(0)
     }

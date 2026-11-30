@@ -188,7 +188,7 @@ impl StaticState {
     /// Say once per process, for each field, that a request carried one the server reads and does not apply. The
     /// request is served as if the field were absent; the line is for the person reading the log.
     fn warn_ignored(&self, ig: &IgnoredFields) {
-        let mut first = |bit: u64, line: String| {
+        let first = |bit: u64, line: String| {
             if self.warned.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
                 (self.log)(&line);
             }
