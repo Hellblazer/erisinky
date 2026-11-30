@@ -13,6 +13,8 @@
 //! One engine is about 16 GiB: `pgrep -fl 'inkling '` must show nothing else, and the two tests run one at a time
 //! (`--test-threads=1`).
 
+mod common;
+
 use inkling::engine::Engine;
 use inkling::openai::engine_api::{EngineContext, EngineCtx, RealSnapshot, SharedTokenizer};
 use inkling::openai::prefix::{LogitsSource, PrefixCache};
@@ -39,7 +41,7 @@ fn a_one_token_suffix_on_the_fallback_prefill_gives_a_cold_prefills_logits() {
 }
 
 fn one_token_suffix(allow_hgemm: bool) {
-    let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
+    let path = common::gguf();
     let eng = Engine::load_opts(&path, 4096, false, allow_hgemm);
     if !allow_hgemm { assert!(!eng.hgemm, "load_opts(.., false) must leave the fp16 tensor prefill off"); }
     eprintln!("prefill path: {}", if eng.hgemm { "fp16 tensor" } else { "fallback" });

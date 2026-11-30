@@ -2,7 +2,7 @@
 //! Does the next request re-tokenize to the ids the model generated? (gj36.2.17 S5, RDR-017 Decision item 1.) Needs the
 //! GGUF for its vocab, so it is ignored:
 //!
-//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_token_log -- --ignored --nocapture
+//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_token_log -- --ignored --test-threads=1 --nocapture
 //!
 //! `tests/fixtures/token-log/turn_*.json` are real turns captured from `inkling serve-openai --token-log` on the
 //! laptop (greedy, Inkling-2-Mini Q4_K_M, build aa25460): the request, the reply message exactly as the server sent
@@ -17,6 +17,8 @@
 //! log line is never below the previous prompt's end plus the generation. A sampled token that is not the canonical
 //! encoding of its text would show as a mismatch here; none did in 4,022 sampled ids, which is evidence and not proof.
 
+mod common;
+
 use inkling::gguf::Gguf;
 use inkling::multistream::{parse_json, JVal};
 use inkling::openai::convert::prompt_tokens;
@@ -25,7 +27,7 @@ use inkling::openai::request::parse_chat_request;
 use inkling::tokenizer::Tokenizer;
 
 fn tokenizer() -> Tokenizer {
-    let p = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
+    let p = common::gguf();
     let g = Gguf::open(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
     Tokenizer::load(&g)
 }

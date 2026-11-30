@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `EngineCtx` against the real engine (gj36.2.16 minor 3). Needs the GGUF and Metal, so it is ignored:
 //!
-//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_ctx -- --ignored
+//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_ctx -- --ignored --test-threads=1
 //!
 //! `check_restore` is tested alone in `engine_api.rs`; this checks that `EngineCtx::restore` really calls it, and that
 //! a snapshot carries logits only when the live ones are those of its position. One engine is about 16 GiB.
+
+mod common;
 
 use inkling::engine::Engine;
 use inkling::openai::engine_api::{EngineContext, EngineCtx, SharedTokenizer, SnapshotInfo};
@@ -12,7 +14,7 @@ use inkling::tokenizer::Tokenizer;
 use std::sync::{Arc, OnceLock};
 
 fn ctx() -> EngineCtx {
-    let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
+    let path = common::gguf();
     let eng = Engine::load_with(&path, 4096, false);
     let tk: SharedTokenizer = Arc::new(OnceLock::new());
     assert!(tk.set(Tokenizer::load(&eng.g)).is_ok());
@@ -57,7 +59,7 @@ fn prefill_until_feeds_a_pending_token_uncancelled_and_counts_only_the_tokens_it
     use inkling::session::Session;
     use std::cell::Cell;
 
-    let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
+    let path = common::gguf();
     let mut eng = Engine::load_with(&path, 4096, false);
     eng.chunk = 4;
     let tk = Tokenizer::load(&eng.g);

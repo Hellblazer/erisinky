@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Prompt tokenization with the real vocab (run with `INKLING_GGUF=<gguf> cargo test --release --test
-//! openai_tokenize -- --ignored`): template text parses control tokens, message text never does.
+//! Prompt tokenization with the real vocab (ignored; the command is in `tests/common/mod.rs`): template text parses control tokens, message text never does.
 //!
 //! The segment structure itself (what is `Template`, what is `Body`) is tested without a vocab in
 //! `src/openai/render.rs`; this file shows what the tokenizer does with it.
@@ -15,7 +14,7 @@ use inkling::openai::request::parse_chat_request;
 use inkling::tokenizer::Tokenizer;
 
 fn tokenizer() -> Tokenizer {
-    let p = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
+    let p = common::gguf();
     let g = Gguf::open(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
     Tokenizer::load(&g)
 }

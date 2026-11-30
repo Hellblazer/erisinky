@@ -7,6 +7,8 @@
 //!
 //! One engine is about 16 GiB: nothing else may hold one, and the two tests run one at a time.
 
+mod common;
+
 use inkling::engine::Engine;
 use inkling::persona::{PersonaAdapter, PersonaHook};
 
@@ -17,7 +19,7 @@ fn hook(eng: &Engine) -> PersonaHook {
 #[test]
 #[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf> and Metal"]
 fn attach_follows_the_default_prefill_path() {
-    let eng = Engine::load_with(&std::env::var("INKLING_GGUF").expect("set INKLING_GGUF"), 4096, false);
+    let eng = Engine::load_with(&common::gguf(), 4096, false);
     let r = eng.attach_persona(hook(&eng));
     if eng.quad_hgemm() {
         assert_eq!(r, Ok(()));
@@ -32,7 +34,7 @@ fn attach_follows_the_default_prefill_path() {
 #[test]
 #[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf> and Metal"]
 fn attach_is_refused_on_the_fallback_prefill() {
-    let eng = Engine::load_opts(&std::env::var("INKLING_GGUF").expect("set INKLING_GGUF"), 4096, false, false);
+    let eng = Engine::load_opts(&common::gguf(), 4096, false, false);
     assert!(!eng.hgemm);
     let e = eng.attach_persona(hook(&eng)).expect_err("the fallback prefill drops a persona's LoRA, so attach must refuse");
     assert!(e.contains("fallback prefill"), "{e}");

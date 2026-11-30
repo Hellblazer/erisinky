@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `RealEngine` against the real model (bead gj36.2.14). Needs the GGUF and Metal, so every test is ignored:
 //!
-//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_engine -- --ignored
+//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_engine -- --ignored --test-threads=1
 //!
-//! One engine is about 16 GiB: `pgrep -fl 'inkling '` must show nothing else, and the tests share one engine
-//! through a single test function so only one is ever loaded.
+//! One engine is about 16 GiB: `pgrep -fl 'inkling '` must show nothing else. There are two test functions (a 4096 and a
+//! 32768 context), each loading its own engine, so the run is `--test-threads=1`: two threads would hold two engines.
+
+mod common;
 
 use inkling::engine::Engine;
 use inkling::openai::engine_api::{EngineApi, JobSink, RealEngine, RealOptions, ServerPrompts, SharedTokenizer};
@@ -57,7 +59,7 @@ fn num(line: &str, key: &str) -> usize {
 #[test]
 #[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf> and Metal"]
 fn the_real_engine_generates_reuses_prefixes_and_matches_a_cold_prefill() {
-    let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
+    let path = common::gguf();
     let eng = Engine::load_with(&path, 4096, false);
     let tk: SharedTokenizer = Arc::new(OnceLock::new());
     let prompts = ServerPrompts { tk: tk.clone(), default_effort: Some(0.2) };
@@ -210,11 +212,11 @@ impl JobSink for CancelAfterPolls {
 
 /// Bead ri8y: a client that leaves during a long prefill stops it at the next chunk (4,096 tokens), the context holds
 /// exactly what was fed, and the same prompt sent again appends the rest and gives the greedy reply a cold prefill
-/// gives. Run with `--test-threads=1` beside the other test: each loads an engine.
+/// gives. Loads its own engine, so `--test-threads=1` (see the module doc).
 #[test]
 #[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf> and Metal"]
 fn a_client_that_leaves_during_a_long_prefill_stops_at_the_next_chunk_and_a_retry_resumes_from_there() {
-    let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
+    let path = common::gguf();
     let max_ctx = 32768;
     let eng = Engine::load_with(&path, max_ctx, false);
     let tk: SharedTokenizer = Arc::new(OnceLock::new());

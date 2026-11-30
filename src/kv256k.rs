@@ -7349,7 +7349,7 @@ mod checked_tests {
     }
 
     /// The load has one body for both forms; what a failure after the CS broadcast does to the session is a property of the
-    /// source's shape (the behavioural check needs a model, see the ignored `failed_allocations_...` test): everything after the
+    /// source's shape (the behavioural check needs a model, see the ignored `m5_failed_allocations_...` test): everything after the
     /// broadcast runs inside one call whose `Err` is passed through `poison_if_checked`, and the summary pages are claimed all
     /// or nothing, never one `alloc_sum_page` at a time.
     #[test]
@@ -7660,15 +7660,15 @@ mod checked_tests {
 
     /// `Engine::wait_step_check` against a real engine step and a failed buffer. Needs the GGUF but not the M5 tensor path.
     #[test]
-    #[ignore = "needs the Inkling-2-Mini GGUF (INK_TEST_MODEL=<path>); run with --ignored"]
+    #[ignore = "needs the Inkling-2-Mini GGUF (INKLING_GGUF=<path>); run with --ignored"]
     fn engine_wait_step_check_passes_a_real_step_and_returns_a_failed_buffer() {
-        let path = std::env::var("INK_TEST_MODEL").expect("set INK_TEST_MODEL to the Inkling-2-Mini GGUF");
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF to the Inkling-2-Mini Q4_K_M GGUF (see tests/common/mod.rs)");
         let eng = Engine::load(&path, 1024);
         eng.reserve(64, false);
         eng.set_tokens(0, &[1]);
         let cb = eng.step(0, false, false);
         eng.wait_step_check(&cb).expect("a clean engine step failed");
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let g = Gpu::new(SRC, &["k_fill"]);      // the engine's own pipelines do not include the fixture kernel
         let scratch = g.buffer(32 * 4);
         let bad = failed_cb(&g, &scratch);
@@ -7680,10 +7680,10 @@ mod checked_tests {
     /// pinned and allocated, leave `pos` where its contract says, poison the session, and leave the pool reusable after
     /// `reset_session`. The aborting wrappers must give the same results on the success path and refuse a poisoned session.
     #[test]
-    #[ignore = "needs the Inkling-2-Mini GGUF (INK_TEST_MODEL=<path>) and the M5 fp16 tensor path; run with --ignored"]
-    fn checked_variants_return_the_failure_and_leave_the_pool_consistent() {
+    #[ignore = "needs the Inkling-2-Mini GGUF (INKLING_GGUF=<path>) and the M5 fp16 tensor path; run with --ignored"]
+    fn m5_checked_variants_return_the_failure_and_leave_the_pool_consistent() {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());     // `inject` is process-global
-        let path = std::env::var("INK_TEST_MODEL").expect("set INK_TEST_MODEL to the Inkling-2-Mini GGUF");
+        let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF to the Inkling-2-Mini Q4_K_M GGUF (see tests/common/mod.rs)");
         let eng = Engine::load(&path, 1024);
         assert!(eng.quad_hgemm(), "the Kv256kPool needs the M5 fp16 tensor path, which this device lacks");
         eng.reserve(256, false);
@@ -7916,10 +7916,10 @@ mod checked_tests {
     /// and leave an unchecked one alone, never touch the other session's pages, and give the pool back its baseline after
     /// `reset_session`. One session at a time: the test pool has a single CS slot.
     #[test]
-    #[ignore = "needs the Inkling-2-Mini GGUF (INK_TEST_MODEL=<path>) and the M5 fp16 tensor path; run with --ignored"]
-    fn failed_allocations_leave_the_pool_consistent() {
+    #[ignore = "needs the Inkling-2-Mini GGUF (INKLING_GGUF=<path>) and the M5 fp16 tensor path; run with --ignored"]
+    fn m5_failed_allocations_leave_the_pool_consistent() {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let path = std::env::var("INK_TEST_MODEL").expect("set INK_TEST_MODEL to the Inkling-2-Mini GGUF");
+        let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF to the Inkling-2-Mini Q4_K_M GGUF (see tests/common/mod.rs)");
         let eng = Engine::load(&path, 1024);
         assert!(eng.quad_hgemm(), "the Kv256kPool needs the M5 fp16 tensor path, which this device lacks");
         eng.reserve(1024, false);

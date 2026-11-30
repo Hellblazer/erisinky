@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The `serve-openai` wiring against the real model (gj36.2.17 S2). Needs the GGUF and Metal, so it is ignored:
 //!
-//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_launch -- --ignored
+//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_launch -- --ignored --test-threads=1
 //!
 //! `--effort 0.1` must reach the tokenized prompt, a request's own effort must win, and `--token-log` must get one
 //! line per request. One engine is about 16 GiB: nothing else may be running.
+
+mod common;
 
 use inkling::engine::Engine;
 use inkling::openai::engine_api::{EngineApi, JobSink, RealEngine};
@@ -25,7 +27,7 @@ impl JobSink for Quiet {
 #[test]
 #[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf> and Metal"]
 fn the_effort_flag_reaches_the_tokenized_prompt_and_the_token_log_gets_a_line_per_request() {
-    let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
+    let path = common::gguf();
     let log = std::env::temp_dir().join(format!("inkling-launch-tokenlog-{}.txt", std::process::id()));
     let _ = std::fs::remove_file(&log);
     let w = wire(&LaunchOptions {

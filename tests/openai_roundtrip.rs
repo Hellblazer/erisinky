@@ -348,7 +348,7 @@ fn an_argument_the_client_wrote_unsorted_comes_back_sorted() {
 fn a_rendered_turn_parses_back_with_the_real_tokenizer() {
     use inkling::gguf::Gguf;
     use inkling::tokenizer::Tokenizer;
-    let p = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
+    let p = common::gguf();
     let g = Gguf::open(&p).unwrap();
     let tk = Tokenizer::load(&g);
     assert_eq!(Specials::from_tokenizer(&tk).unwrap(), S);

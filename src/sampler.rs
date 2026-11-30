@@ -318,21 +318,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "timing: cargo test --release sampler::tests::timing -- --ignored --nocapture"]
-    fn timing_of_a_top_k_off_draw_over_a_200k_vocabulary() {
-        // distinct, unordered values, as a model's logits are
-        let logits: Vec<f32> = (0..200_000u32).map(|i| (i.wrapping_mul(2_654_435_761) ^ (i >> 3).wrapping_mul(40_503)) as f32 / u32::MAX as f32 * 40.0 - 20.0).collect();
-        let mut s = Sampler::new(1.0, usize::MAX, 0.95, 30.0, 3);
-        let t = std::time::Instant::now();
-        for _ in 0..50 { s.sample(&logits); }
-        let radix = t.elapsed() / 50;
-        let t = std::time::Instant::now();
-        for _ in 0..50 { reference_sample(&mut s, &logits); }
-        let cmp = t.elapsed() / 50;
-        println!("per draw over 200k: counting sort {radix:?}, sort_by {cmp:?}");
-    }
-
-    #[test]
     fn a_full_vocabulary_without_top_k_is_fast() {
         // 200k logits: the selection loop is quadratic in k, so "off" must not go through it
         let logits: Vec<f32> = (0..200_000).map(|i| ((i * 7919) % 1000) as f32 / 100.0).collect();
