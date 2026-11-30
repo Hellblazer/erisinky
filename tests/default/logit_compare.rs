@@ -1,9 +1,6 @@
 //! Unit tests of the G1c logit comparison (`tests/common/logit_compare.rs`, the one the G1c driver uses).
 
-#[path = "common/logit_compare.rs"]
-mod logit_compare;
-
-use logit_compare::*;
+use crate::common::logit_compare::*;
 
 fn run(rows: &[&[f32]]) -> Vec<Vec<f32>> {
     rows.iter().map(|r| r.to_vec()).collect()

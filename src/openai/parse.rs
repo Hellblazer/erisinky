@@ -846,7 +846,7 @@ mod tests {
 
     // ------------------------------------------------------------------- round trip with T
     //
-    // The round trip against the real renderer (render_chat) lives in tests/openai_roundtrip.rs; this module
+    // The round trip against the real renderer (render_chat) lives in tests/default/roundtrip.rs; this module
     // keeps only the token-stream helper the capture test below needs.
 
     /// Token stream for rendered text: specials by literal, the rest one byte per token.
@@ -929,7 +929,7 @@ mod tests {
     // ------------------------------------------------------------------- the real vocab (run with INKLING_GGUF set)
 
     #[test]
-    #[ignore = "needs INKLING_GGUF=<path to an Inkling-2-Mini gguf>"]
+    #[ignore = "needs INKLING_GGUF"]
     fn real_vocab_matches_inkling_ids() {
         let p = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
         let g = Gguf::open(&p).unwrap();

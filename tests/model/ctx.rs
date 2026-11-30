@@ -1,29 +1,15 @@
-//! `EngineCtx` against the real engine (gj36.2.16 minor 3). Needs the GGUF and Metal, so it is ignored:
-//!
-//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_ctx -- --ignored --test-threads=1
-//!
-//! `check_restore` is tested alone in `engine_api.rs`; this checks that `EngineCtx::restore` really calls it, and that
-//! a snapshot carries logits only when the live ones are those of its position. One engine is about 16 GiB.
+//! `EngineCtx` against the real engine. `check_restore` is tested alone in `engine_api.rs`; this checks that
+//! `EngineCtx::restore` really calls it, and that a snapshot carries logits only when the live ones are those of its
+//! position.
 
-mod common;
-
-use inkling::engine::Engine;
-use inkling::openai::engine_api::{EngineContext, EngineCtx, SharedTokenizer, SnapshotInfo};
+use crate::rig::{engine_ctx, load_engine};
+use inkling::openai::engine_api::{EngineContext, SnapshotInfo};
 use inkling::tokenizer::Tokenizer;
-use std::sync::{Arc, OnceLock};
-
-fn ctx() -> EngineCtx {
-    let path = common::gguf();
-    let eng = Engine::load_with(&path, 4096, false);
-    let tk: SharedTokenizer = Arc::new(OnceLock::new());
-    assert!(tk.set(Tokenizer::load(&eng.g)).is_ok());
-    EngineCtx::new(eng, tk)
-}
 
 #[test]
-#[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf> and Metal"]
+#[ignore = "needs INKLING_GGUF and Metal"]
 fn restore_refuses_a_snapshot_whose_buffers_changed_size_and_snapshots_carry_logits_only_at_their_position() {
-    let mut c = ctx();
+    let mut c = engine_ctx(load_engine(4096, true));
     let toks: Vec<u32> = (0..20).map(|i| 1000 + i).collect();
     c.prefill(&toks, 0).unwrap();
     assert_eq!(c.logits_at(), Some(20));
@@ -52,14 +38,13 @@ fn restore_refuses_a_snapshot_whose_buffers_changed_size_and_snapshots_carry_log
 }
 
 #[test]
-#[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf> and Metal"]
+#[ignore = "needs INKLING_GGUF and Metal"]
 fn prefill_until_feeds_a_pending_token_uncancelled_and_counts_only_the_tokens_it_was_given() {
     use inkling::sampler::Sampler;
     use inkling::session::Session;
     use std::cell::Cell;
 
-    let path = common::gguf();
-    let mut eng = Engine::load_with(&path, 4096, false);
+    let mut eng = load_engine(4096, true);
     eng.chunk = 4;
     let tk = Tokenizer::load(&eng.g);
     let head: Vec<u32> = (0..8).map(|i| 1000 + i).collect();

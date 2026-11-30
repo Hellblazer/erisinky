@@ -1,36 +1,52 @@
-//! Shared by the OpenAI-layer integration tests.
+//! Helpers shared by the two test binaries (`tests/default`, `tests/model`) and by the G1a examples that include this file.
 //!
-//! # The ignored tests
-//! Every test that loads the model is `#[ignore]`d and reads its path from `INKLING_GGUF` (`gguf()`). One command runs
-//! them all, in the lib, the bins and every `tests/*.rs`:
-//!
-//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo +1.95.0 test --release --locked --no-fail-fast -- --ignored --test-threads=1 [--skip m5_]
-//!
-//! `--test-threads=1` because an engine is about 16 GiB and two must never be alive at once (`pgrep -fl 'inkling '` must
-//! show nothing else); a test also takes its own lock before it loads an engine when several in one binary share the
-//! process-global fault injection. The `m5_` tests need the M5 fp16 tensor path (the quad accumulator layout) and fail by
-//! design on an M1-M4: `--skip m5_` leaves them out there. The tests that read only the GGUF header and vocabulary load
-//! no engine and take about a second together.
-//!
-//! # The gates
-//! Next to `cargo +1.95.0 test --release --locked`, run `cargo +1.95.0 ban` (an alias, `.cargo/config.toml`): it fails on a call to a
-//! method `clippy.toml` bans (the raw command-buffer wait). `cargo test` only checks that the ban is still configured.
-//!
-//! `reference_*` is the G1a reference mapper (also compiled into `examples/g1a_tokens.rs` for its `direct` mode): fixture JSON straight to `render::Message`, `ToolSpec` and
-//! `Effort`, with no request parser in between. It is the oracle the request path
-//! (`parse_chat_request` -> `convert::render_input`) is compared against.
+//! `reference_*` is the G1a reference mapper (also compiled into `examples/g1a_tokens.rs` for its `direct` mode): fixture
+//! JSON straight to `render::Message`, `ToolSpec` and `Effort`, with no request parser in between. It is the oracle the
+//! request path (`parse_chat_request` -> `convert::render_input`) is compared against.
 #![allow(dead_code)]
 
 pub mod logit_compare;
 
+use inkling::gguf::Gguf;
 use inkling::json::{parse_json, JVal};
 use inkling::openai::render::{Content, Effort, Message, Part, Role, ToolCall, ToolSpec};
+use inkling::tokenizer::Tokenizer;
 use std::fs;
 use std::path::PathBuf;
 
 /// The Inkling-2-Mini GGUF an ignored test loads: `INKLING_GGUF`.
 pub fn gguf() -> String {
-    std::env::var("INKLING_GGUF").expect("set INKLING_GGUF to the Inkling-2-Mini Q4_K_M GGUF (see tests/common/mod.rs)")
+    std::env::var("INKLING_GGUF").expect("set INKLING_GGUF to the Inkling-2-Mini Q4_K_M GGUF (see tests/model/main.rs)")
+}
+
+/// The tokenizer of `gguf()`; the model itself is not loaded.
+pub fn tokenizer() -> Tokenizer {
+    let p = gguf();
+    let g = Gguf::open(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    Tokenizer::load(&g)
+}
+
+/// The text the tokens `ids` stand for.
+pub fn text_of(tk: &Tokenizer, ids: &[u32]) -> String {
+    let bytes: Vec<u8> = ids.iter().flat_map(|&i| tk.decode_bytes(i)).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// A G1a fixture body with a `model` spliced in as the first member: the fixtures keep only `messages`, `tools` and
+/// `reasoning_effort`, and a request needs a `model`.
+pub fn with_model(body: &str) -> String {
+    let rest = body.trim_start().strip_prefix('{').expect("fixture is an object");
+    format!("{{\"model\": \"inkling\", {rest}")
+}
+
+/// `key=value` of a space-separated request-log line (`openai::reqlog`).
+pub fn field<'a>(line: &'a str, key: &str) -> &'a str {
+    line.split(' ').find_map(|kv| kv.strip_prefix(&format!("{key}="))).unwrap_or_else(|| panic!("no {key} in {line}"))
+}
+
+/// `field` as a number.
+pub fn num(line: &str, key: &str) -> usize {
+    field(line, key).parse().unwrap_or_else(|_| panic!("{key} is not a number in {line}"))
 }
 
 fn s(v: Option<&JVal>) -> Option<String> {

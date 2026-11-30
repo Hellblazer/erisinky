@@ -1,4 +1,4 @@
-//! The chat-template guard of `serve-openai` (RDR-017 close critique S5), in the default suite: no engine, no Metal.
+//! The chat-template guard of `serve-openai` in the default suite: no engine, no Metal.
 //!
 //! * The pinned hash is checked against template T's own bytes (`tests/fixtures/g1a/chat-template-T.jinja`, extracted
 //!   from `inkling-2-mini-gguf@23c938b0`) and against the hash the G1a README records, so changing either the constant
@@ -10,8 +10,8 @@ use inkling::openai::launch::{check_template_hash, VALIDATED_TEMPLATE_SHA256};
 use inkling::openai::sha256::sha256_hex;
 use std::process::Command;
 
-const T: &[u8] = include_bytes!("fixtures/g1a/chat-template-T.jinja");
-const G1A_README: &str = include_str!("fixtures/g1a/README.md");
+const T: &[u8] = include_bytes!("../fixtures/g1a/chat-template-T.jinja");
+const G1A_README: &str = include_str!("../fixtures/g1a/README.md");
 
 #[test]
 fn the_pinned_hash_is_the_hash_of_template_t_and_of_the_g1a_readme() {
@@ -62,8 +62,8 @@ fn serve_openai_refuses_a_gguf_with_another_template_before_binding_or_loading()
         assert_eq!(out.status.code(), Some(1), "stderr: {err}");
         assert!(err.contains("[inkling] error:") && err.contains("template T") && err.contains("G1a validated"), "{err}");
         assert!(err.contains(VALIDATED_TEMPLATE_SHA256), "the pinned hash is named: {err}");
-        if template.is_some() {
-            assert!(err.contains(&sha256_hex(template.unwrap().as_bytes())), "the GGUF's own hash is named: {err}");
+        if let Some(t) = template {
+            assert!(err.contains(&sha256_hex(t.as_bytes())), "the GGUF's own hash is named: {err}");
         }
         assert!(!err.contains("listening") && !err.contains("loading "), "it must refuse before it binds or loads: {err}");
     }

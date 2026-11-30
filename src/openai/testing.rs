@@ -2,6 +2,8 @@
 //! of the real state that matters (`FakeContext`). Compiled for this crate's own tests and, through the `testing`
 //! feature, for the integration tests; never part of a normal build.
 
+use crate::engine::Engine;
+use objc2_metal::MTLDevice;
 use super::engine_api::{CtxError, EngineApi, EngineContext, EngineStats, GenSummary, JobSink, KvCopy, SnapshotInfo};
 use super::guard::{Prompt, PromptTokens};
 use super::prefix::{PrefixCache, PrefixReport, PrepareError};
@@ -12,6 +14,24 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// Whether a test that needs the M5 fp16 tensor path (the quad accumulator layout: the batch, persona and 256K kernels)
+/// can run on `eng`. On an M1-M4 it cannot, and the test skips: this prints a line and returns false (libtest shows the
+/// line for a passing test only with `--show-output`). On an M5 without the path, or when `INKLING_REQUIRE_M5` is set to
+/// anything but `0`, a missing path fails the test; `INKLING_REQUIRE_M5=0` turns that off.
+pub fn has_quad(eng: &Engine) -> bool {
+    if eng.quad_hgemm() {
+        return true;
+    }
+    let on_m5 = eng.gpu.dev.name().to_string().contains("M5");
+    let require = match std::env::var("INKLING_REQUIRE_M5") {
+        Ok(v) => v != "0",
+        Err(_) => on_m5,
+    };
+    assert!(!require, "this test needs the M5 fp16 tensor path and the device ({}) has none", eng.gpu.dev.name());
+    eprintln!("skipped: needs the M5 fp16 tensor path (quad layout), which this device lacks");
+    false
+}
 
 /// What `FakeEngine` does for one job.
 #[derive(Clone, Debug)]

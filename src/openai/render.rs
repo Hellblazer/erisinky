@@ -498,7 +498,7 @@ pub fn render_segments(messages: &[Message], tools: &[ToolSpec], effort: Option<
 /// Unlike `render_segments`, the segment holding the head's last text is never merged with the one after it, so `n` is
 /// a segment edge. The two cut points are both control tokens (`<|end_message|>` before, `<|message_system|>` after),
 /// where pre-tokenization splits anyway, so tokenizing the pieces separately gives the ids of the whole (tested with
-/// the real vocab in `tests/openai_tokenize.rs`).
+/// the real vocab in `tests/model/tokenize.rs`).
 pub fn render_segments_head(messages: &[Message], tools: &[ToolSpec], effort: Option<&Effort>) -> Result<(Vec<Segment>, usize), RenderError> {
     render_impl(messages, tools, effort, true)
 }

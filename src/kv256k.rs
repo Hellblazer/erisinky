@@ -6824,6 +6824,7 @@ mod checked_tests {
     use super::*;
     use crate::metal::induce::{failed_cb, run, LOCK, SRC};
     use crate::metal::inject;
+    use crate::openai::testing::has_quad;
 
     #[test]
     fn a_new_session_is_not_poisoned_and_a_poisoned_one_is_refused() {
@@ -7303,10 +7304,10 @@ mod checked_tests {
 
     /// `Engine::wait_step_check` against a real step, a failed buffer and an injected failure (no M5 path needed).
     #[test]
-    #[ignore = "needs the Inkling-2-Mini GGUF (INKLING_GGUF=<path>); run with --ignored"]
+    #[ignore = "needs INKLING_GGUF and Metal"]
     fn engine_wait_step_check_passes_a_real_step_and_returns_a_failed_or_injected_buffer() {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF to the Inkling-2-Mini Q4_K_M GGUF (see tests/common/mod.rs)");
+        let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF to the Inkling-2-Mini Q4_K_M GGUF (see tests/model/main.rs)");
         let eng = Engine::load(&path, 1024);
         eng.reserve(64, false);
         eng.set_tokens(0, &[1]);
@@ -7329,12 +7330,14 @@ mod checked_tests {
     /// pinned and allocated, leave `pos` where its contract says, poison the session, and leave the pool reusable after
     /// `reset_session`. The aborting wrappers must give the same results on the success path and refuse a poisoned session.
     #[test]
-    #[ignore = "needs the Inkling-2-Mini GGUF (INKLING_GGUF=<path>) and the M5 fp16 tensor path; run with --ignored"]
+    #[ignore = "needs INKLING_GGUF, Metal and the M5 fp16 tensor path"]
     fn m5_checked_variants_return_the_failure_and_leave_the_pool_consistent() {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());     // `inject` is process-global
-        let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF to the Inkling-2-Mini Q4_K_M GGUF (see tests/common/mod.rs)");
+        let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF to the Inkling-2-Mini Q4_K_M GGUF (see tests/model/main.rs)");
         let eng = Engine::load(&path, 1024);
-        assert!(eng.quad_hgemm(), "the Kv256kPool needs the M5 fp16 tensor path, which this device lacks");
+        if !has_quad(&eng) {
+            return;
+        }
         eng.reserve(256, false);
 
         let mut pool = Kv256kPool::try_new(&eng, pool_cfg()).expect("pool");
@@ -7562,12 +7565,14 @@ mod checked_tests {
     /// returns `Err`, poisons the session in both forms, leaves the other session's pages alone, and `reset_session` restores
     /// the baseline.
     #[test]
-    #[ignore = "needs the Inkling-2-Mini GGUF (INKLING_GGUF=<path>) and the M5 fp16 tensor path; run with --ignored"]
+    #[ignore = "needs INKLING_GGUF, Metal and the M5 fp16 tensor path"]
     fn m5_failed_allocations_leave_the_pool_consistent() {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF to the Inkling-2-Mini Q4_K_M GGUF (see tests/common/mod.rs)");
+        let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF to the Inkling-2-Mini Q4_K_M GGUF (see tests/model/main.rs)");
         let eng = Engine::load(&path, 1024);
-        assert!(eng.quad_hgemm(), "the Kv256kPool needs the M5 fp16 tensor path, which this device lacks");
+        if !has_quad(&eng) {
+            return;
+        }
         eng.reserve(1024, false);
         let mut pool = Kv256kPool::try_new(&eng, pool_cfg()).expect("pool");
         let base = books(&pool);

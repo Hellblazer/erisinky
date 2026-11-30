@@ -1,35 +1,19 @@
-//! Does the next request re-tokenize to the ids the model generated? (gj36.2.17 S5, RDR-017 Decision item 1.) Needs the
-//! GGUF for its vocab, so it is ignored:
+//! Does the next request re-tokenize to the ids the model generated?
 //!
-//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_token_log -- --ignored --test-threads=1 --nocapture
-//!
-//! `tests/fixtures/token-log/turn_*.json` are real turns captured from `inkling serve-openai --token-log` on the
-//! laptop (greedy, Inkling-2-Mini Q4_K_M, build aa25460): the request, the reply message exactly as the server sent
-//! it, and the ids of the token log line (the end-of-sampling token is not in it). The test sends the reply back as
-//! the assistant turn of the next request, the way qwen-code does, and compares the ids the renderer and tokenizer
-//! make for that turn with the ids the model generated.
-//!
-//! Result on 2026-11-29 (build aa25460, Q4_K_M): all five turns re-tokenize to exactly the generated ids, the
-//! reasoning and the tool call included. Greedy: a plain turn (207 ids) and a tool call (75). Sampled at temperature
-//! 1.0: code with 4-space indentation (916 ids), a numerals-and-three-scripts translation (2232), a plain list (874).
-//! So for these turns an exact retry or a next turn diverges nowhere inside the generation, and `lcp` in the request
-//! log line is never below the previous prompt's end plus the generation. A sampled token that is not the canonical
-//! encoding of its text would show as a mismatch here; none did in 4,022 sampled ids, which is evidence and not proof.
+//! `tests/fixtures/token-log/turn_*.json` are real turns captured from `inkling serve-openai --token-log` (greedy and
+//! sampled, Inkling-2-Mini Q4_K_M): the request, the reply message exactly as the server sent it, and the ids of the
+//! token log line (the end-of-sampling token is not in it). The test sends the reply back as the assistant turn of the
+//! next request, the way qwen-code does, and compares the ids the renderer and tokenizer make for that turn with the
+//! ids the model generated. All five turns match, the reasoning and the tool call included, so an exact retry or a next
+//! turn diverges nowhere inside the generation. A sampled token that is not the canonical encoding of its text would
+//! show as a mismatch here; none did in the 4,022 sampled ids, which is evidence and not proof.
 
-mod common;
-
-use inkling::gguf::Gguf;
+use crate::common::{text_of, tokenizer};
 use inkling::json::{parse_json, JVal};
 use inkling::openai::convert::prompt_tokens;
 use inkling::openai::parse::to_json_compact;
 use inkling::openai::request::parse_chat_request;
 use inkling::tokenizer::Tokenizer;
-
-fn tokenizer() -> Tokenizer {
-    let p = common::gguf();
-    let g = Gguf::open(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
-    Tokenizer::load(&g)
-}
 
 fn fixture(name: &str) -> JVal {
     let p = format!("{}/tests/fixtures/token-log/{name}.json", env!("CARGO_MANIFEST_DIR"));
@@ -87,14 +71,13 @@ fn check(tk: &Tokenizer, name: &str) {
     assert_eq!(&ids2[..ids1.len()], &ids1[..], "{name}: prompt prefix");
     let turn = &ids2[ids1.len()..];
     let k = gen.iter().zip(turn).take_while(|(a, b)| a == b).count();
-    let dec = |ids: &[u32]| String::from_utf8_lossy(&ids.iter().flat_map(|&t| tk.decode_bytes(t)).collect::<Vec<u8>>()).into_owned();
     eprintln!("{name}: {} generated ids, {k} identical in the re-rendered turn, {} ids after them (the follow-up)", gen.len(), turn.len().saturating_sub(gen.len()));
     assert_eq!(
         k,
         gen.len(),
         "{name}: the re-rendered turn first differs at generated id {k}: generated {:?}, re-rendered {:?}",
-        dec(&gen[k.min(gen.len())..(k + 12).min(gen.len())]),
-        dec(&turn[k.min(turn.len())..(k + 12).min(turn.len())])
+        text_of(tk, &gen[k.min(gen.len())..(k + 12).min(gen.len())]),
+        text_of(tk, &turn[k.min(turn.len())..(k + 12).min(turn.len())])
     );
     // after the turn comes the follow-up message, which starts with a message-header control token
     assert!(turn.len() > gen.len() && tk.is_special(turn[gen.len()]), "{name}: the follow-up starts at id {}", turn.get(gen.len()).copied().unwrap_or(0));
@@ -114,7 +97,7 @@ fn follow_up(fx: &JVal) -> Vec<JVal> {
 }
 
 #[test]
-#[ignore = "needs INKLING_GGUF=<path to an Inkling-2-Mini gguf>"]
+#[ignore = "needs INKLING_GGUF"]
 fn the_next_request_retokenizes_every_captured_turn_to_the_generated_ids() {
     let tk = tokenizer();
     for name in TURNS {
