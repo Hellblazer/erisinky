@@ -80,15 +80,27 @@
 //! - Weak and strong (bead 2k83). A side request (qwen-code's compression call, a forked agent, a recap) is a full
 //!   re-prefill on the live main, so it parks the main; and a client that rewrites its early history leaves a stale
 //!   pre-rewrite context. Neither should push a live main conversation out of the store (60 to 90 s of re-prefill for
-//!   the main). A parked context is weak when its conversation had been served once (`live_turns` below 2), or when it
-//!   shares more than `STALE_SHARE_TOKENS` with the request beyond the prompt's head and is set aside anyway (a stale
-//!   version of the request's own conversation; two different sessions share about 450 tokens past the head, a
-//!   rewritten one its whole system message). Room is made weak entries first, oldest first; a strong context then
-//!   evicts the oldest strong one as before, but a weak one never does: when weak entries cannot make its room it
-//!   is not parked (`park_skip ... reason=would_evict`) and the live main stays where it is. A context that goes on
-//!   (second request and later) is strong the next time it is set aside. Limit: a new main conversation set aside
-//!   after its first request only is weak, so it cannot evict an established one; if it has to come back, that is
-//!   one full prefill.
+//!   the main). A context set aside is strong or weak, decided when it is set aside:
+//!   1. served once (`live_turns` below 2): weak, a side request;
+//!   2. else swapped in from the store at least once (`live_resumed`): strong, it has been seen to alternate;
+//!   3. else sharing more than `STALE_SHARE_TOKENS` (1024) with the request beyond the prompt's head, and set aside
+//!      anyway: weak, probably a stale version of the request's own conversation;
+//!   4. else strong only if it starts with the pinned head (the main client's tool declaration); a multi-turn side agent
+//!      with tools of its own that never alternated is weak.
+//!   Room is made weak entries first, oldest first; a strong context then evicts the oldest strong one as before, but a
+//!   weak one never does: when weak entries cannot make its room (asked before the tip snapshot is taken) it is not
+//!   parked (`park_skip ... reason=would_evict`) and the live main stays where it is. `park` and `evict` lines end in
+//!   `weak=0|1`.
+//!   Limits, stated so they are not found by surprise: (a) strong entries never age: a main the user abandoned keeps
+//!   its bytes until a strong context needs them, and a weak context can never take them; (b) rule 3 cannot tell a
+//!   rewritten history from a second session in the same directory, because their prompts are the same through the
+//!   system message and the setup message (measured, `tests/openai_tokenize.rs`: 449 tokens past the head for
+//!   sessions in different directories, 3,663 for the same directory), so the first of two same-directory sessions
+//!   is parked weak until it has been swapped back in once, after which rule 2 holds; (c) a forked agent that shares
+//!   the main's tool declaration is indistinguishable from a main by rule 4 until it alternates, and a multi-turn one
+//!   that does can be parked strong; (d) a new main conversation set aside after its first request only is weak, so it
+//!   cannot evict an established one, and if it comes back that is one full prefill; (e) without a pin
+//!   (`--no-pin-head`) rule 4 never holds, and an unproven main is weak until it has alternated once.
 //!
 //! The cap is on what the store holds, K/V and snapshots, and is never exceeded: room is made (oldest out first)
 //! before the copy is, and an insert past the cap is refused. A swap takes the parked entry out before the live one
@@ -97,11 +109,11 @@
 //!
 //! Lines (one per action, to the `with_parking` log, in the order the actions happen; `req` is the request that
 //! caused it; `bytes` is the entry's, `total_bytes` and `entries` are the store's after the action):
-//! `park req=N tokens=T bytes=B total_bytes=B entries=E ms=M`,
+//! `park req=N tokens=T bytes=B total_bytes=B entries=E ms=M weak=<0|1>`,
 //! `swap req=N tokens=T lcp=L prefill=P bytes=B total_bytes=B entries=E ms=M` (`prefill` is what the request will
 //! prefill; written once the swap is done, after the `park` of the context it set aside, and a swap that fails writes
 //! none),
-//! `evict req=N tokens=T bytes=B total_bytes=B entries=E`,
+//! `evict req=N tokens=T bytes=B total_bytes=B entries=E weak=<0|1>`,
 //! `park_skip req=N tokens=T bytes=B cap=C reason=<short|too_big|would_evict|no_logits|snapshot_failed|export_failed>`.
 //!
 //! What it does not do: a context is parked whole, so a new conversation that shares only a head (the tools) with
@@ -356,6 +368,8 @@ pub struct PrefixCache<S> {
     /// Requests served on the live context's conversation: 1 after a cold start, a full re-prefill or a pinned-head
     /// restore, +1 for each same, append or rollback. Carried through a park and a swap (bead 2k83).
     live_turns: usize,
+    /// Whether the live context was swapped in from the store at some point of its life (`parked::Parked::resumed`).
+    live_resumed: bool,
 }
 
 impl<S: SnapshotInfo> PrefixCache<S> {
@@ -372,6 +386,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
             pin_on: false,
             pin: None,
             live_turns: 0,
+            live_resumed: false,
         }
     }
 
@@ -428,6 +443,11 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         self.parked.iter().map(|p| p.weak).collect()
     }
 
+    /// How many requests each parked context's conversation had been served, least recently parked first.
+    pub fn parked_turns(&self) -> Vec<usize> {
+        self.parked.iter().map(|p| p.turns).collect()
+    }
+
     /// Drop every parked context.
     pub fn clear_parked(&mut self) {
         self.parked.clear();
@@ -458,6 +478,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         self.cks.clear();
         self.prompt_len = None;
         self.live_turns = 0;
+        self.live_resumed = false;
     }
 
     /// Bring the context to `req` minus whatever it already holds. On `Ok` the context holds exactly `req`, and
@@ -563,6 +584,9 @@ impl<S: SnapshotInfo> PrefixCache<S> {
                     Plan::Rollback { .. } if !via_pin => self.live_turns + 1,
                     _ => 1,
                 };
+                if self.live_turns == 1 && !swapped {
+                    self.live_resumed = false; // another conversation began
+                }
                 self.committed.truncate(start);
                 self.committed.extend_from_slice(&req[start..]);
                 self.promote(ctx);
@@ -634,10 +658,32 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         }
     }
 
-    /// Whether the live context would be parked weak (bead 2k83): it has been served once (a side request) or it looks
-    /// like the stale version of the request's own conversation.
+    /// Whether the live context starts with the pinned head: it belongs to the tool configuration the pin was taken from,
+    /// the main client's, not a side agent with tools of its own.
+    fn live_shares_pin(&self) -> bool {
+        self.pin.as_ref().is_some_and(|p| self.committed.len() >= p.tokens.len() && self.committed[..p.tokens.len()] == p.tokens[..])
+    }
+
+    /// Whether the live context would be parked weak (bead 2k83). Served once or never: weak (a side request). Served
+    /// twice or more and resumed from the store at least once: strong, whatever it shares with the request (it has been
+    /// seen to alternate, so it is no stale copy and no side agent that ended). Otherwise stale-looking: weak. Otherwise
+    /// strong only when it belongs to the pinned head's tool configuration; a multi-turn side agent with its own tools
+    /// that has never alternated is weak.
     fn live_weak(&self, stale: bool) -> bool {
-        self.live_turns < 2 || stale
+        if self.live_turns < 2 {
+            return true;
+        }
+        if self.live_resumed {
+            return false;
+        }
+        stale || !self.live_shares_pin()
+    }
+
+    /// Whether `need` bytes can be made under the cap by evicting what a context of this weakness may evict. Touches
+    /// nothing, so it is asked before the tip snapshot is taken.
+    fn room_possible(&self, need: usize, incoming_weak: bool) -> bool {
+        let eligible: usize = self.parked.iter().filter(|p| !incoming_weak || p.weak).map(Parked::size).sum();
+        self.parked.total() - eligible + need <= self.parked.cap()
     }
 
     /// Evict until `need` more bytes fit under the cap: weak entries first, oldest first, then (for a strong incoming
@@ -645,8 +691,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
     /// may evict weak entries only: when they cannot make the room, nothing is evicted and this returns false, so a side
     /// request never pushes out a main conversation (bead 2k83).
     fn make_room(&mut self, need: usize, incoming_weak: bool, req_id: &str) -> bool {
-        let eligible: usize = self.parked.iter().filter(|p| !incoming_weak || p.weak).map(Parked::size).sum();
-        if self.parked.total() - eligible + need > self.parked.cap() {
+        if !self.room_possible(need, incoming_weak) {
             return false;
         }
         while self.parked.total() + need > self.parked.cap() {
@@ -654,7 +699,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
             let Some(i) = weak_first.or(if incoming_weak { None } else { Some(0) }) else { break };
             let Some((size, p)) = self.parked.take(i) else { break };
             self.stats.evictions += 1;
-            let line = format!("evict req={req_id} tokens={} bytes={size} total_bytes={} entries={}", p.tokens.len(), self.parked.total(), self.parked.len());
+            let line = format!("evict req={req_id} tokens={} bytes={size} total_bytes={} entries={} weak={}", p.tokens.len(), self.parked.total(), self.parked.len(), p.weak as u8);
             self.event(line);
         }
         true
@@ -704,11 +749,11 @@ impl<S: SnapshotInfo> PrefixCache<S> {
 
     /// `t0` is when the park (or the swap that includes it) began, for the `ms` field.
     fn insert_entry(&mut self, req_id: &str, entry: Parked<S>, t0: Instant) {
-        let (tokens, size) = (entry.tokens.len(), entry.size());
+        let (tokens, size, weak) = (entry.tokens.len(), entry.size(), entry.weak);
         match self.parked.insert(entry) {
             Ok(()) => {
                 self.stats.parks += 1;
-                let line = format!("park req={req_id} tokens={tokens} bytes={size} total_bytes={} entries={} ms={}", self.parked.total(), self.parked.len(), t0.elapsed().as_millis());
+                let line = format!("park req={req_id} tokens={tokens} bytes={size} total_bytes={} entries={} ms={} weak={}", self.parked.total(), self.parked.len(), t0.elapsed().as_millis(), weak as u8);
                 self.event(line);
             }
             // bigger than estimated; the live context is lost to the cap, and the cap holds
@@ -722,16 +767,18 @@ impl<S: SnapshotInfo> PrefixCache<S> {
     fn park_live<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, req_id: &str, stale: bool) {
         let t0 = Instant::now();
         let Some(est) = self.parkable(ctx, req_id) else { return };
-        let Some(tip) = self.tip(ctx, req_id, est) else { return };
         let weak = self.live_weak(stale);
         let n = self.committed.len();
-        if !self.make_room(est, weak, req_id) {
+        // asked before the tip snapshot (about 164 MiB copied) is taken for a context that would be refused
+        if !self.room_possible(est, weak) {
             self.skip(req_id, n, est, "would_evict");
             return;
         }
+        let Some(tip) = self.tip(ctx, req_id, est) else { return };
+        self.make_room(est, weak, req_id);
         match ctx.export_kv(n) {
             Ok(kv) => {
-                let entry = Parked { tokens: self.committed.clone(), kv, tip, cks: std::mem::take(&mut self.cks), turns: self.live_turns, weak };
+                let entry = Parked { tokens: self.committed.clone(), kv, tip, cks: std::mem::take(&mut self.cks), turns: self.live_turns, resumed: self.live_resumed, weak };
                 self.insert_entry(req_id, entry, t0);
             }
             Err(_) => self.skip(req_id, n, est, "export_failed"),
@@ -746,35 +793,35 @@ impl<S: SnapshotInfo> PrefixCache<S> {
     fn swap_in<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, idx: usize, at: usize, req: &[u32], req_id: &str, stale: bool) -> Result<(), CtxError> {
         let t0 = Instant::now();
         let (size, entry) = self.parked.take(idx).expect("the route names a held entry");
-        let Parked { tokens, kv: mut in_kv, tip: in_tip, cks: in_cks, turns: in_turns, weak: in_weak } = entry;
+        let Parked { tokens, kv: mut in_kv, tip: in_tip, cks: in_cks, turns: in_turns, resumed: in_resumed, weak: in_weak } = entry;
         let (n_in, lcp) = (tokens.len(), common_prefix(&tokens, req));
         let live_n = self.committed.len();
         let weak = self.live_weak(stale);
         let keep = match self.parkable(ctx, req_id) {
-            Some(est) => match self.tip(ctx, req_id, est) {
-                Some(t) if self.make_room(est, weak, req_id) => Some(t),
-                Some(_) => {
-                    self.skip(req_id, live_n, est, "would_evict");
-                    None
-                }
-                None => None,
-            },
+            Some(est) if !self.room_possible(est, weak) => {
+                self.skip(req_id, live_n, est, "would_evict");
+                None
+            }
+            Some(est) => self.tip(ctx, req_id, est).inspect(|_| {
+                self.make_room(est, weak, req_id);
+            }),
             None => None,
         };
         if let Err(e) = ctx.exchange_kv(&mut in_kv, if keep.is_some() { live_n } else { 0 }) {
             // All or nothing: the engine's K/V and the copy are as they were, so the parked context is still good and
             // goes back. The live context is forgotten, as after any engine failure.
-            let _ = self.parked.insert(Parked { tokens, kv: in_kv, tip: in_tip, cks: in_cks, turns: in_turns, weak: in_weak });
+            let _ = self.parked.insert(Parked { tokens, kv: in_kv, tip: in_tip, cks: in_cks, turns: in_turns, resumed: in_resumed, weak: in_weak });
             self.invalidate();
             return Err(e);
         }
         if let Some(tip) = keep {
-            let entry = Parked { tokens: std::mem::take(&mut self.committed), kv: in_kv, tip, cks: std::mem::take(&mut self.cks), turns: self.live_turns, weak };
+            let entry = Parked { tokens: std::mem::take(&mut self.committed), kv: in_kv, tip, cks: std::mem::take(&mut self.cks), turns: self.live_turns, resumed: self.live_resumed, weak };
             self.insert_entry(req_id, entry, t0);
         }
         self.committed = tokens;
         self.cks = in_cks;
         self.live_turns = in_turns;
+        self.live_resumed = true;
         if let Err(e) = ctx.restore(&in_tip) {
             self.invalidate();
             return Err(e);
@@ -2063,6 +2110,11 @@ mod parked_tests {
 
 
     // ---- weak parked contexts (bead 2k83) ----
+    //
+    // The main client's conversations all begin with one tool declaration (`MAIN_HEAD`, 2,500 tokens), which the rig
+    // pins; a side agent has tools of its own and does not.
+
+    const MAIN_HEAD: usize = 2500;
 
     /// A conversation served `turns` times (the first is `first` tokens, each later one USER new tokens).
     fn served(rig: &mut Rig, c: &mut Conv, first: usize, turns: usize) {
@@ -2072,56 +2124,131 @@ mod parked_tests {
         }
     }
 
+    fn main_head() -> Vec<u32> {
+        (0..MAIN_HEAD as u32).map(|i| 4_000_000 + i).collect()
+    }
+
+    /// A rig that pins the head of the first request it serves (`MAIN_HEAD` tokens).
+    fn pinned_rig(cap: usize) -> Rig {
+        let mut rig = Rig::new(cap);
+        let sink = rig.events.clone();
+        rig.cache = PrefixCache::new(|_| {}).with_parking(cap, move |l| sink.borrow_mut().push(l.to_string())).with_pin(true);
+        rig
+    }
+
+    /// One request of a main conversation: the shared head, then the conversation's own tokens.
+    fn main_turn(rig: &mut Rig, c: &mut Conv, user: usize) -> PrefixReport {
+        let req = if c.history.is_empty() { [main_head(), c.fresh(user)].concat() } else { c.request(user) };
+        rig.turn_headed(c, req, GEN, MAIN_HEAD)
+    }
+
+    fn main_served(rig: &mut Rig, c: &mut Conv, first: usize, turns: usize) {
+        main_turn(rig, c, first);
+        for _ in 1..turns {
+            main_turn(rig, c, USER);
+        }
+    }
+
     #[test]
     fn a_side_request_does_not_push_a_second_main_conversation_out_of_the_store() {
-        // Two mains of about 3,800 tokens (52 KB parked) fit with a little spare; a 5,000-token side request does not
-        // fit beside them. It arrives while main B is live, sets B aside (room for both), and when main A returns the
-        // side context would have to evict B to be parked: it is not (z7dk's two-mains-plus-a-side-request case).
-        let mut rig = Rig::new(2 * entry_bytes(3800, 3) + 100);
+        // Two mains of about 4,050 tokens fit with a little spare; a 5,500-token side request does not fit beside
+        // them. It arrives while main B is live, sets B aside (room for both), and when main A returns the side
+        // context would have to evict B to be parked: it is not (z7dk's two-mains-plus-a-side-request case).
+        let mut rig = pinned_rig(2 * entry_bytes(4100, 3) + 100);
         let (mut a, mut b, mut side) = (Conv::new(1), Conv::new(2), Conv::new(3));
-        served(&mut rig, &mut a, FIRST, 3);
-        served(&mut rig, &mut b, FIRST, 3);
+        main_served(&mut rig, &mut a, 1000, 3);
+        main_served(&mut rig, &mut b, 1000, 3);
         assert_eq!(rig.cache.parked_tokens().len(), 1);
         let evictions = rig.cache.stats().evictions;
-        // the side request: B (live, served 3 times) is parked beside A
-        let s = rig.turn(&mut side, 5000, 20);
+        let s = rig.turn(&mut side, 5500, 20);
         assert!(s.full_reprefill, "{s:?}");
         assert_eq!(rig.cache.parked_weak(), vec![false, false], "both mains are strong");
         assert_eq!(rig.cache.parked_tokens().len(), 2);
         // A comes back for its suffix; the live side context cannot be parked without evicting B
+        rig.ctx.clear_calls();
         let r = rig.turn(&mut a, USER, GEN);
         assert_eq!(r.prefilled_tokens, USER, "{r:?}");
         let skips = rig.events_of("park_skip");
         let last = skips.last().expect("the side context was skipped");
-        assert_eq!((text(last, "reason"), field(last, "tokens")), ("would_evict".to_string(), 5020), "{:?}", rig.events());
+        assert_eq!((text(last, "reason"), field(last, "tokens")), ("would_evict".to_string(), 5520), "{:?}", rig.events());
         assert_eq!(rig.cache.stats().evictions, evictions, "nothing was evicted: {:?}", rig.events());
-        // B is still there and returns for its suffix, not a 3,000-token re-prefill
+        // the refusal came before the tip snapshot (about 164 MiB on the real engine) was taken for the swap
+        let calls = rig.ctx.calls().to_vec();
+        let ex = calls.iter().position(|c| matches!(c, CtxCall::Exchange { .. })).expect("the swap exchanged");
+        assert!(!calls[..ex].contains(&CtxCall::Snapshot), "a tip snapshot was taken for a context that was then refused: {calls:?}");
+        // B is still there and returns for its suffix, not a full re-prefill
         let r = rig.turn(&mut b, USER, GEN);
         assert_eq!(r.prefilled_tokens, USER, "B was kept: {r:?}");
         assert!(!r.full_reprefill);
     }
 
     #[test]
+    fn a_multi_turn_side_agent_with_tools_of_its_own_is_weak_and_does_not_evict_a_main() {
+        // a forked agent runs several turns, so "served twice or more" is not enough; what it lacks is the main
+        // client's tool declaration, and it never alternated with anything
+        let mut rig = pinned_rig(2 * entry_bytes(4100, 3) + 100);
+        let (mut a, mut b, mut fork) = (Conv::new(1), Conv::new(2), Conv::new(3));
+        main_served(&mut rig, &mut a, 1000, 3);
+        main_served(&mut rig, &mut b, 1000, 3);
+        served(&mut rig, &mut fork, 5200, 4); // B is set aside; the fork has no head in common with them
+        assert_eq!(rig.cache.parked_weak(), vec![false, false]);
+        let evictions = rig.cache.stats().evictions;
+        let r = main_turn(&mut rig, &mut a, USER);
+        assert_eq!(r.prefilled_tokens, USER, "{r:?}");
+        let skips = rig.events_of("park_skip");
+        assert_eq!(text(skips.last().expect("the fork's context was skipped"), "reason"), "would_evict", "{:?}", rig.events());
+        assert_eq!(rig.cache.stats().evictions, evictions, "{:?}", rig.events());
+        let r = main_turn(&mut rig, &mut b, USER);
+        assert_eq!(r.prefilled_tokens, USER, "B was kept: {r:?}");
+    }
+
+    #[test]
+    fn a_conversation_that_has_alternated_is_strong_without_a_pin() {
+        // no pinned head to compare with (the pin is off): a context that was swapped back in has been seen to
+        // alternate and is strong from then on, a one-way multi-turn context is not
+        let mut rig = Rig::new(1 << 22);
+        let (mut a, mut b, mut c) = (Conv::new(1), Conv::new(2), Conv::new(3));
+        served(&mut rig, &mut a, FIRST, 3);
+        served(&mut rig, &mut b, FIRST, 3); // A parked: served 3 times, never resumed
+        assert_eq!(rig.cache.parked_weak(), vec![true], "unproven, and no pin to show it belongs to the main client");
+        rig.turn(&mut a, USER, GEN); // A resumed, B parked
+        rig.turn(&mut c, FIRST, GEN); // A parked again, now resumed
+        assert_eq!(rig.cache.parked_weak(), vec![true, false], "B (never resumed) weak, A strong");
+    }
+
+    #[test]
+    fn a_swapped_in_context_keeps_the_turns_it_had() {
+        let mut rig = Rig::new(1 << 22);
+        let (mut x, mut y, mut z) = (Conv::new(1), Conv::new(2), Conv::new(3));
+        served(&mut rig, &mut x, FIRST, 5);
+        rig.turn(&mut y, FIRST, GEN); // X parked with 5 turns
+        rig.turn(&mut x, USER, GEN); // X swapped in (Y parked with 1), served a 6th time
+        rig.turn(&mut z, FIRST, GEN); // X parked again
+        assert_eq!(rig.cache.parked_turns(), vec![1, 6], "Y once, X six times: the turns went through the swap");
+    }
+
+    #[test]
     fn a_context_served_once_is_parked_weak_and_goes_first_when_room_is_needed() {
-        // cap: two entries of about 3,750 tokens, not three
-        let mut rig = Rig::new(110_000);
-        let (mut m, mut w, mut x, mut y) = (Conv::new(1), Conv::new(2), Conv::new(3), Conv::new(4));
+        // no pin: strength comes from having alternated. Z and M alternate, so both are strong; W is a side request.
+        let mut rig = Rig::new(2 * entry_bytes(4100, 3) + 100);
+        let (mut m, mut z, mut w, mut y) = (Conv::new(1), Conv::new(2), Conv::new(3), Conv::new(4));
         served(&mut rig, &mut m, FIRST, 3);
-        rig.turn(&mut w, FIRST + 700, GEN); // M parked (strong); W live, served once
-        served(&mut rig, &mut x, FIRST, 3); // W parked (weak); X live, served 3 times
-        assert_eq!(rig.cache.parked_weak(), vec![false, true], "M strong and older, W weak and newer");
-        let (m_len, w_len) = (3000 + 2 * (USER + GEN) + GEN, 3700 + GEN);
-        assert_eq!(rig.cache.parked_tokens(), vec![m_len, w_len]);
-        // Y arrives: X (strong) is parked and needs room: W goes, though M is older
+        served(&mut rig, &mut z, FIRST, 3); // M parked
+        rig.turn(&mut m, USER, GEN); // M swapped in, Z parked
+        rig.turn(&mut z, USER, GEN); // Z swapped in, M parked: both have alternated
+        rig.turn(&mut w, FIRST + 700, GEN); // Z parked (strong); W live, served once
+        rig.turn(&mut m, USER, GEN); // M swapped in; W parked, weak and newer than Z
+        assert_eq!(rig.cache.parked_weak(), vec![false, true], "Z strong and older, W weak and newer: {:?}", rig.events());
+        let (z_len, w_len) = (z.history.len(), w.history.len());
+        assert_eq!(rig.cache.parked_tokens(), vec![z_len, w_len]);
+        // Y arrives: M (strong) is parked and needs room: W goes, though Z is older
         rig.turn(&mut y, FIRST, GEN);
         let ev = rig.events_of("evict");
         assert_eq!(ev.len(), 1, "{:?}", rig.events());
-        assert_eq!(field(&ev[0], "tokens"), w_len, "the weak entry was evicted, not the older strong one");
+        assert_eq!((field(&ev[0], "tokens"), field(&ev[0], "weak")), (w_len, 1), "the weak entry was evicted, not the older strong one");
         assert_eq!(rig.cache.parked_weak(), vec![false, false]);
-        assert_eq!(rig.cache.parked_tokens().len(), 2);
-        // M is still there
-        let r = rig.turn(&mut m, USER, GEN);
-        assert_eq!(r.prefilled_tokens, USER, "{r:?}");
+        let r = rig.turn(&mut z, USER, GEN);
+        assert_eq!(r.prefilled_tokens, USER, "Z is still there: {r:?}");
     }
 
     #[test]
@@ -2136,56 +2263,51 @@ mod parked_tests {
         assert_eq!(rig.cache.parked_weak(), vec![true, true]);
         rig.turn(&mut d, FIRST + 300, GEN);
         assert_eq!(rig.cache.parked_tokens(), vec![FIRST + 100 + GEN, FIRST + 200 + GEN], "A, the oldest weak one, made room for C");
+        assert!(rig.events_of("park").iter().all(|l| text(l, "weak") == "1"), "park lines say weak: {:?}", rig.events());
     }
-
-    /// A tool declaration of `HEAD` tokens common to every conversation, and a per-conversation system message.
-    const HEAD: usize = 2000;
 
     fn headed_request(head: &[u32], system: &[u32], rest: Vec<u32>) -> Vec<u32> {
         [head, system, &rest[..]].concat()
+    }
+
+    /// A main conversation whose prompt is the shared head, a 1,500-token system message of its own (or shared with
+    /// a sibling session in the same directory when `system` is), and `first` tokens of its own.
+    fn rewrite_scene(rig: &mut Rig, c: &mut Conv, system: &[u32], first: usize, turns: usize) {
+        let rest = c.fresh(first);
+        rig.turn_headed(c, headed_request(&main_head(), system, rest), GEN, MAIN_HEAD);
+        for _ in 1..turns {
+            let mut req = c.history.clone();
+            req.extend(c.fresh(USER));
+            rig.turn_headed(c, req, GEN, MAIN_HEAD);
+        }
+    }
+
+    fn system_of(tag: u32) -> Vec<u32> {
+        (0..1500).map(|i| 6_000_000 + tag * 100_000 + i).collect()
     }
 
     #[test]
     fn a_full_that_shares_the_system_message_with_the_live_context_parks_it_weak() {
         // A rewrites its early history (a compression): its new prompt keeps the tool declaration and the system
         // message and replaces what followed. The pre-rewrite context will not match again.
-        let head: Vec<u32> = (0..HEAD as u32).map(|i| 6_000_000 + i).collect();
-        let mut rig = Rig::new(2 * entry_bytes(5100, 3) + 100);
+        let mut rig = pinned_rig(2 * entry_bytes(5600, 3) + 100);
         let (mut a, mut b) = (Conv::new(1), Conv::new(2));
-        let sys_a: Vec<u32> = (0..1500).map(|i| 6_100_000 + i).collect();
-        let sys_b: Vec<u32> = (0..1500).map(|i| 6_200_000 + i).collect();
-        // B: a strong, parked main conversation
-        let rest = b.fresh(1000);
-        rig.turn_headed(&mut b, headed_request(&head, &sys_b, rest), GEN, HEAD);
-        for _ in 0..2 {
-            let mut req = b.history.clone();
-            req.extend(b.fresh(USER));
-            rig.turn_headed(&mut b, req, GEN, HEAD);
-        }
-        // A: the same, then rewritten
-        let rest = a.fresh(1000);
-        rig.turn_headed(&mut a, headed_request(&head, &sys_a, rest), GEN, HEAD); // B parked, strong
-        for _ in 0..2 {
-            let mut req = a.history.clone();
-            req.extend(a.fresh(USER));
-            rig.turn_headed(&mut a, req, GEN, HEAD);
-        }
-        assert_eq!(rig.cache.parked_weak(), vec![false]);
+        rewrite_scene(&mut rig, &mut b, &system_of(2), 1000, 3);
+        rewrite_scene(&mut rig, &mut a, &system_of(1), 1000, 3); // B parked
+        assert_eq!(rig.cache.parked_weak(), vec![false], "B strong: a main, a different system message");
         let stale_len = a.history.len();
         let rest = a.fresh(400);
-        let r = rig.turn_headed(&mut a, headed_request(&head, &sys_a, rest), GEN, HEAD);
-        assert!(r.full_reprefill && r.lcp == HEAD + 1500, "the rewrite shares the head and the system message: {r:?}");
+        let r = rig.turn_headed(&mut a, headed_request(&main_head(), &system_of(1), rest), GEN, MAIN_HEAD);
+        assert!(r.lcp == MAIN_HEAD + 1500, "the rewrite shares the head and the system message: {r:?}");
         assert_eq!(rig.cache.parked_weak(), vec![false, true], "B strong, the stale A weak");
         assert_eq!(rig.cache.parked_tokens()[1], stale_len);
-        // the rewritten A goes on and is strong again when it is next set aside; a new conversation C arrives, and the
-        // stale context, not B, makes the room
+        // the rewritten A goes on; a new conversation C arrives; the stale context, not B, makes the room
         let mut req = a.history.clone();
         req.extend(a.fresh(USER));
-        rig.turn_headed(&mut a, req, GEN, HEAD);
+        rig.turn_headed(&mut a, req, GEN, MAIN_HEAD);
         let mut c = Conv::new(3);
-        let sys_c: Vec<u32> = (0..1500).map(|i| 6_300_000 + i).collect();
         let rest = c.fresh(1000);
-        rig.turn_headed(&mut c, headed_request(&head, &sys_c, rest), GEN, HEAD);
+        rig.turn_headed(&mut c, headed_request(&main_head(), &system_of(3), rest), GEN, MAIN_HEAD);
         let ev = rig.events_of("evict");
         assert_eq!(ev.len(), 1, "{:?}", rig.events());
         assert_eq!(field(&ev[0], "tokens"), stale_len, "the stale context was evicted");
@@ -2195,28 +2317,13 @@ mod parked_tests {
 
     #[test]
     fn a_stale_context_does_not_evict_a_main_conversation_to_be_parked() {
-        let head: Vec<u32> = (0..HEAD as u32).map(|i| 6_000_000 + i).collect();
         // room for one main conversation and not two
-        let mut rig = Rig::new(entry_bytes(5100, 3) + 100);
+        let mut rig = pinned_rig(entry_bytes(5600, 3) + 100);
         let (mut a, mut b) = (Conv::new(1), Conv::new(2));
-        let sys_a: Vec<u32> = (0..1500).map(|i| 6_100_000 + i).collect();
-        let sys_b: Vec<u32> = (0..1500).map(|i| 6_200_000 + i).collect();
-        let rest = b.fresh(1000);
-        rig.turn_headed(&mut b, headed_request(&head, &sys_b, rest), GEN, HEAD);
-        for _ in 0..2 {
-            let mut req = b.history.clone();
-            req.extend(b.fresh(USER));
-            rig.turn_headed(&mut b, req, GEN, HEAD);
-        }
-        let rest = a.fresh(1000);
-        rig.turn_headed(&mut a, headed_request(&head, &sys_a, rest), GEN, HEAD); // B parked
-        for _ in 0..2 {
-            let mut req = a.history.clone();
-            req.extend(a.fresh(USER));
-            rig.turn_headed(&mut a, req, GEN, HEAD);
-        }
+        rewrite_scene(&mut rig, &mut b, &system_of(2), 1000, 3);
+        rewrite_scene(&mut rig, &mut a, &system_of(1), 1000, 3); // B parked
         let rest = a.fresh(400);
-        rig.turn_headed(&mut a, headed_request(&head, &sys_a, rest), GEN, HEAD); // the rewrite
+        rig.turn_headed(&mut a, headed_request(&main_head(), &system_of(1), rest), GEN, MAIN_HEAD); // the rewrite
         let skips = rig.events_of("park_skip");
         assert_eq!(text(skips.last().expect("the stale context was skipped"), "reason"), "would_evict", "{:?}", rig.events());
         assert_eq!(rig.cache.stats().evictions, 0);
@@ -2225,25 +2332,39 @@ mod parked_tests {
 
     #[test]
     fn a_new_conversation_that_shares_only_the_head_and_the_opening_of_the_system_message_is_not_a_stale_one() {
-        // two sessions share the tool declaration and about 450 tokens of the system message (measured): the live
-        // main is parked strong, as before
-        let head: Vec<u32> = (0..HEAD as u32).map(|i| 6_000_000 + i).collect();
+        // two sessions in different directories share the tool declaration and about 450 tokens of the system message
+        // (measured, tests/openai_tokenize.rs): the live main is parked strong
         let opening: Vec<u32> = (0..450).map(|i| 6_050_000 + i).collect();
-        let mut rig = Rig::new(1 << 22);
+        let mut rig = pinned_rig(1 << 22);
         let (mut a, mut b) = (Conv::new(1), Conv::new(2));
         let sys = |c: &mut Conv| [&opening[..], &c.fresh(1000)[..]].concat();
         let (sa, sb) = (sys(&mut a), sys(&mut b));
-        let rest = a.fresh(500);
-        rig.turn_headed(&mut a, headed_request(&head, &sa, rest), GEN, HEAD);
-        for _ in 0..2 {
-            let mut req = a.history.clone();
-            req.extend(a.fresh(USER));
-            rig.turn_headed(&mut a, req, GEN, HEAD);
-        }
+        rewrite_scene(&mut rig, &mut a, &sa, 500, 3);
         let rest = b.fresh(500);
-        let r = rig.turn_headed(&mut b, headed_request(&head, &sb, rest), GEN, HEAD);
-        assert!(r.full_reprefill && r.lcp == HEAD + 450, "{r:?}");
+        let r = rig.turn_headed(&mut b, headed_request(&main_head(), &sb, rest), GEN, MAIN_HEAD);
+        assert!(r.lcp == MAIN_HEAD + 450, "{r:?}");
         assert_eq!(rig.cache.parked_weak(), vec![false], "A is a main conversation, not a stale copy");
+    }
+
+    #[test]
+    fn a_swap_parks_the_live_context_weak_when_it_looks_stale() {
+        // L and P are two sessions in one directory (the same system message). The request continues P, so P is
+        // swapped in and L is set aside; L shares the head and the system message with the request, so it is parked weak
+        // as a stale copy would be. (A swap parks through `swap_in`, not `park_live`.)
+        let mut rig = pinned_rig(1 << 22);
+        let (mut p, mut l) = (Conv::new(1), Conv::new(2));
+        let sys = system_of(7);
+        rewrite_scene(&mut rig, &mut p, &sys, 1000, 2);
+        rewrite_scene(&mut rig, &mut l, &sys, 1000, 3); // P parked
+        let r = main_turn_with(&mut rig, &mut p, USER);
+        assert!(r.swapped, "{r:?}");
+        assert_eq!(rig.cache.parked_weak(), vec![true], "L, parked on the swap, looks stale to this request");
+    }
+
+    /// The next request of a conversation already started, with the main head.
+    fn main_turn_with(rig: &mut Rig, c: &mut Conv, user: usize) -> PrefixReport {
+        let req = c.request(user);
+        rig.turn_headed(c, req, GEN, MAIN_HEAD)
     }
 
     #[test]
@@ -2470,7 +2591,7 @@ mod parked_tests {
         c.prefill(&tokens[at..], at).unwrap();
         let tip = c.snapshot().unwrap();
         let kv = c.export_kv(tokens.len()).unwrap();
-        Parked { tokens: tokens.to_vec(), kv, tip, cks: held, turns: 2, weak: false }
+        Parked { tokens: tokens.to_vec(), kv, tip, cks: held, turns: 2, resumed: true, weak: false }
     }
 
     /// A live context that holds nothing the request has: every plan on it is a cold start.
