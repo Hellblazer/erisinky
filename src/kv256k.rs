@@ -131,7 +131,7 @@ pub fn proc_rusage_summary() -> (u64, u64, u64, u64) {
 fn open_nocache_temp_file(tag: &str) -> Result<File, String> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("inkling-{tag}-{}-{seq}.bin", std::process::id()));
+    let path = std::env::temp_dir().join(format!("phlegethon-{tag}-{}-{seq}.bin", std::process::id()));
     let file = OpenOptions::new()
         .read(true)
         .write(true)

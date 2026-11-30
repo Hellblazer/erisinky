@@ -1,5 +1,5 @@
 //! Position-by-position comparison of two runs' logits (gate G1c): argmax agreement and KL(reference || other), with the
-//! formula `inkling check --ref` uses (`main.rs` `check`): the engine's raw logits go through the softcap, then a
+//! formula `phlegethon check --ref` uses (`main.rs` `check`): the engine's raw logits go through the softcap, then a
 //! log-sum-exp, summed in f64 so the number is the divergence of the runs and not rounding in the sum. The reference is
 //! a cold prefill from position 0, the other the incremental prefill through the prefix cache. Identical inputs give
 //! agreement n/n and KL exactly 0.

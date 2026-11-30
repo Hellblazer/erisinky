@@ -8,7 +8,7 @@
 # Environment:
 #   GGUF       the model (required; pass the manifested file)
 #   REF_LOGITS tools/ref_logits.cpp built against llama.cpp b12649 (required unless every dump exists in OUTDIR)
-#   INKLING    the inkling binary (default target/release/inkling)
+#   PHLEGETHON the phlegethon binary (default target/release/phlegethon)
 #   G1B_REPORT_ONLY=1  run nothing: judge the NAME.{pair,fb}.{out,err} already in OUTDIR (needs NAME.tokens there)
 #   G1B_SET=long  the long-context check instead of the five-prompt set: ref/g1b/long28k.txt (about 28K tokens, so the
 #              prefill crosses the 4096-token chunks and the sliding window), dumped with REF_CTX=32768 REF_LAST=25 (logits
@@ -23,7 +23,7 @@
 #       -Wl,-rpath,<dyl>/llama-b12649 -o ref_logits
 #
 # Protocol per prompt (as the original G1b): `ref_logits GGUF "$(cat PROMPT)" 24 OUTDIR/NAME 1` (batch prefill, 24
-# greedy tokens; `$(cat)` drops trailing newlines, as the original dump did), then `inkling check --ref OUTDIR/NAME
+# greedy tokens; `$(cat)` drops trailing newlines, as the original dump did), then `phlegethon check --ref OUTDIR/NAME
 # -c 4096` with INK_PF = (reference tokens - 24), once with the default path and once with INK_NO_HGEMM=1: 25
 # counted positions (the last prefill token and 24 decodes). An existing OUTDIR/NAME.logits is reused.
 #
@@ -31,12 +31,12 @@
 # least the fallback's, and the default path's summed KL over all prompts is at most the fallback's.
 # The run also fails unless every check counted 25 positions, the default run took the fp16 tensor path (no
 # "unexpected tensor accumulator layout" fallback on stderr) and the default and fallback logit hashes differ.
-# Engines run one at a time: before each, no inkling or ref_logits process may be running.
+# Engines run one at a time: before each, no phlegethon or ref_logits process may be running.
 set -euo pipefail
 OUT=${1:?usage: tools/g1b_multi.sh OUTDIR}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 GGUF=${GGUF:?set GGUF}
-INKLING=${INKLING:-$ROOT/target/release/inkling}
+PHLEGETHON=${PHLEGETHON:-$ROOT/target/release/phlegethon}
 if [ "${G1B_SET:-five}" = long ]; then
   PROMPTS=("long28k:ref/g1b/long28k.txt"); CTX=32768; DUMP_ENV=(REF_CTX=32768 REF_LAST=25)
 else
@@ -52,7 +52,7 @@ fi
 mkdir -p "$OUT"
 
 wait_engines() {
-  while ps -Ao command= | grep -Eq '^([^ ]*/)?(inkling|ref_logits)( |$)'; do sleep 10; done
+  while ps -Ao command= | grep -Eq '^([^ ]*/)?(phlegethon|ref_logits)( |$)'; do sleep 10; done
 }
 
 # summary of one check output: argmax-ok count, worst KL, summed KL over the counted positions
@@ -70,7 +70,7 @@ for e in "${PROMPTS[@]}"; do
   [ -n "${G1B_REPORT_ONLY:-}" ] || for mode in pair fb; do
     wait_engines
     if [ $mode = fb ]; then extra=(INK_NO_HGEMM=1); else extra=(); fi
-    env ${extra[@]+"${extra[@]}"} INK_PF=$pf "$INKLING" check --ref "$OUT/$name" -m "$GGUF" -c "$CTX" > "$OUT/$name.$mode.out" 2> "$OUT/$name.$mode.err"
+    env ${extra[@]+"${extra[@]}"} INK_PF=$pf "$PHLEGETHON" check --ref "$OUT/$name" -m "$GGUF" -c "$CTX" > "$OUT/$name.$mode.out" 2> "$OUT/$name.$mode.err"
   done
   read -r pa pw ps <<< "$(summ "$OUT/$name.pair.out")"
   read -r fa fw fs <<< "$(summ "$OUT/$name.fb.out")"

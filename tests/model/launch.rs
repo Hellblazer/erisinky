@@ -12,7 +12,7 @@ use phlegethon::openai::request::parse_chat_request;
 #[ignore = "needs INKLING_GGUF and Metal"]
 fn the_effort_flag_reaches_the_tokenized_prompt_and_the_token_log_gets_a_line_per_request() {
     let path = gguf();
-    let log = std::env::temp_dir().join(format!("inkling-launch-tokenlog-{}.txt", std::process::id()));
+    let log = std::env::temp_dir().join(format!("phlegethon-launch-tokenlog-{}.txt", std::process::id()));
     let _ = std::fs::remove_file(&log);
     let w = wire(&LaunchOptions {
         model: path.clone(),

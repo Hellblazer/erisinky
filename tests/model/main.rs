@@ -5,7 +5,7 @@
 //!
 //! An engine is about 16 GiB and two must never be alive at once: `rig::one_engine` makes every loader in this binary take
 //! one lock, and `--test-threads=1` keeps the other binaries (the lib's `kv256k` tests) from running beside it;
-//! `pgrep -fl 'inkling '` must show nothing else. `--no-fail-fast` so one red binary does not hide the rest; `--show-output`
+//! `pgrep -fl 'phlegethon '` must show nothing else. `--no-fail-fast` so one red binary does not hide the rest; `--show-output`
 //! so a skip is printed. Only this binary: add `--test model`. The tests that read only the GGUF header and vocabulary
 //! load no engine and take about a second together.
 //!

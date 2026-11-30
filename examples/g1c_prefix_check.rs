@@ -25,7 +25,7 @@
 //!   same tokens are then teacher-forced through B again (cold) and through A, from A's own state after its
 //!   incremental prefill, with no re-prefill. Position `i` compares the logits that predict token `i`: position 0 is
 //!   the state right after the prompt, position `i` the state after `i` forced tokens. KL is KL(B || A) on the
-//!   softcapped logits (`logit_compare`, the formula of `inkling check --ref`).
+//!   softcapped logits (`logit_compare`, the formula of `phlegethon check --ref`).
 //!
 //! Modes: default runs B, B', A and compares B' with A; it stops with exit 1 first when B and B' are not identical,
 //! since a cold prefill that does not reproduce cannot be the reference. `--self` runs only B and B' and requires 64/64 and KL 0

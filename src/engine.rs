@@ -720,7 +720,7 @@ impl Engine {
             path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, t0.elapsed());
         let tier = if KV_DISK.load(std::sync::atomic::Ordering::Relaxed) {
             assert!(!kv8, "--kv-disk keeps the exact fp16 cache; it cannot be combined with --kv8");
-            let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
+            let path = std::env::temp_dir().join(format!("phlegethon-kv-{}.bin", std::process::id()));
             let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).expect("create the K/V file");
             // uncached I/O: the point of the file is that its contents are NOT in memory
             unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_NOCACHE, 1); }

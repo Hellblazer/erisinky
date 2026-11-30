@@ -1,9 +1,9 @@
 //! Weights split across several Metal buffers give the same output as one buffer. The real
 //! trigger is a device whose `maxBufferLength` is smaller than the model (13.3 GiB on a 24 GB M5 Pro against 16.3 GiB);
 //! `INK_WEIGHT_CHUNK_GIB` lowers the limit on any device, so a laptop with a larger limit can exercise the same code.
-//! The test runs the built `inkling` binary, one process at a time (an engine holds the 16.3 GiB model; this is a single test
+//! The test runs the built `phlegethon` binary, one process at a time (an engine holds the 16.3 GiB model; this is a single test
 //! function so that the harness cannot run two of them at once), unsplit and then at two chunk limits, and compares the 256
-//! greedy tokens of `inkling run --greedy -n 256 --token-log`, unsplit against split. A run that did not split (the override
+//! greedy tokens of `phlegethon run --greedy -n 256 --token-log`, unsplit against split. A run that did not split (the override
 //! ignored, or a limit larger than the file) fails the test, as does a comparison over fewer than 200 tokens, so it cannot
 //! pass vacuously. The same limits are then run with `--kv-disk` (the disk tier, engaged early with `INK_TIER_MIN`), whose
 //! cache is exact, so its tokens must equal the plain run's. `QW::off` aborts a dispatch whose weight chunk is not the one
@@ -25,17 +25,17 @@ struct Out {
     stderr: String,
 }
 
-fn inkling(model: &str, args: &[&str], chunk_gib: Option<&str>, env: &[(&str, &str)]) -> Out {
+fn phlegethon(model: &str, args: &[&str], chunk_gib: Option<&str>, env: &[(&str, &str)]) -> Out {
     let mut c = Command::new(env!("CARGO_BIN_EXE_phlegethon"));
-    // `inkling <command> [options]`: the command comes first
+    // `phlegethon <command> [options]`: the command comes first
     c.arg(args[0]).args(["-m", model]).args(&args[1..]).current_dir(env!("CARGO_MANIFEST_DIR")).envs(env.iter().copied());
     c.env_remove("INK_WEIGHT_CHUNK_GIB");
     if let Some(g) = chunk_gib {
         c.env("INK_WEIGHT_CHUNK_GIB", g);
     }
-    let o = c.output().expect("spawn inkling");
+    let o = c.output().expect("spawn phlegethon");
     let out = Out { stderr: String::from_utf8_lossy(&o.stderr).into_owned() };
-    assert!(o.status.success(), "inkling {args:?} (chunk limit {chunk_gib:?}) failed: {:?}\n{}", o.status, out.stderr);
+    assert!(o.status.success(), "phlegethon {args:?} (chunk limit {chunk_gib:?}) failed: {:?}\n{}", o.status, out.stderr);
     out
 }
 
@@ -66,7 +66,7 @@ impl Drop for TempDir {
 fn weights_in_several_buffers_match_one_buffer_token_for_token() {
     one_engine();
     let model = gguf();
-    let dir = TempDir(std::env::temp_dir().join(format!("inkling-weight-chunks-{}", std::process::id())));
+    let dir = TempDir(std::env::temp_dir().join(format!("phlegethon-weight-chunks-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
 
     let gen = |limit: Option<&str>, kv_disk: bool, tag: &str| -> (Vec<u32>, usize) {
@@ -74,7 +74,7 @@ fn weights_in_several_buffers_match_one_buffer_token_for_token() {
         let mut args = vec!["run", "--greedy", "--effort", "none", "-n", "256", "-c", "2048", "--token-log", log.to_str().unwrap(),
                             "-p", "Count from one to three hundred in words, one number per line."];
         if kv_disk { args.push("--kv-disk"); }
-        let r = inkling(&model, &args, limit, if kv_disk { &[("INK_TIER_MIN", "64")] } else { &[] });
+        let r = phlegethon(&model, &args, limit, if kv_disk { &[("INK_TIER_MIN", "64")] } else { &[] });
         // the tier must really have been in use, or the run proves nothing about it
         assert!(!kv_disk || r.stderr.contains("MiB on disk"), "--kv-disk run {tag} never moved any K/V to the disk tier:\n{}", r.stderr);
         (tokens(&log), weight_buffers(&r.stderr))

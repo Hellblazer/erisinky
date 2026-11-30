@@ -44,7 +44,7 @@ fn gguf_with(template: Option<&str>) -> std::path::PathBuf {
     b.extend_from_slice(&s(k));
     b.extend_from_slice(&8u32.to_le_bytes());
     b.extend_from_slice(&s(v));
-    let p = std::env::temp_dir().join(format!("inkling-guard-bin-{}-{}.gguf", std::process::id(), template.is_some()));
+    let p = std::env::temp_dir().join(format!("phlegethon-guard-bin-{}-{}.gguf", std::process::id(), template.is_some()));
     std::fs::write(&p, b).unwrap();
     p
 }

@@ -907,7 +907,7 @@ mod real_tests {
     fn a_token_log_line_is_the_ids_separated_by_spaces_and_files_are_appended_to() {
         assert_eq!(token_line(&[1, 22, 333]), "1 22 333");
         assert_eq!(token_line(&[]), "");
-        let dir = std::env::temp_dir().join(format!("inkling-tokenlog-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("phlegethon-tokenlog-{}", std::process::id()));
         let _ = std::fs::remove_file(&dir);
         let p = dir.to_str().unwrap();
         append_token_log(p, &[1, 2]).unwrap();

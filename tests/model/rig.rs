@@ -20,7 +20,7 @@ thread_local! {
 /// Takes the process-wide engine lock for the rest of the test's thread, unless this thread has it: an engine is about
 /// 16 GiB, so no two tests may hold one at once, whatever `--test-threads` says. The lock is released when the thread
 /// ends, after the test's engine is dropped. Every load in this binary goes through `load_engine` or `Serve::load`;
-/// a test that starts the `inkling` binary (`weight_chunks`) calls this first.
+/// a test that starts the `phlegethon` binary (`weight_chunks`) calls this first.
 pub fn one_engine() {
     HELD.with(|h| {
         let mut h = h.borrow_mut();

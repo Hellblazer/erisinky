@@ -14,9 +14,9 @@ use std::io::{BufRead, Write};
 const DEFAULT_MODEL: &str = "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
 const DEFAULT_ADAPTER: &str = "/Users/eris/Documents/Programming/Projects/inkling-multistream/checkpoints/native_ms_v5_selfplay_rl_best.imsa";
 
-const USAGE: &str = "inkling - a hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini
+const USAGE: &str = "phlegethon - a hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini
 
-usage: inkling <command> [options]
+usage: phlegethon <command> [options]
 
 commands:
   chat              interactive multi-turn chat (KV cache reused across turns)
