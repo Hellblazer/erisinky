@@ -7,7 +7,7 @@
 //!   so deleting the call in `run_serve_openai` fails.
 
 use inkling::openai::launch::{check_template_hash, VALIDATED_TEMPLATE_SHA256};
-use inkling::sha256::sha256_hex;
+use inkling::openai::sha256::sha256_hex;
 use std::process::Command;
 
 const T: &[u8] = include_bytes!("fixtures/g1a/chat-template-T.jinja");

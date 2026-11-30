@@ -8,7 +8,7 @@
 //! directories, one reference script:
 //!
 //! * `request` (default; `tests/fixtures/g1a`): the Rust side renders through the path the server uses:
-//!   `parse_chat_request` -> `convert::render_prompt_segments` (`render_input` + `render_segments`), not the
+//!   `parse_chat_request` -> `convert::render_input`, not the
 //!   test-only mapper. The G1a fixtures keep only `messages`, `tools` and `reasoning_effort` (no `model`), so
 //!   `"model":"inkling"` is spliced in as the first member, as `tests/openai_request_path.rs` does.
 //! * `direct` (`tests/fixtures/g1a-direct`): the constructs the request layer refuses (image and audio parts,
@@ -43,9 +43,9 @@
 mod common;
 
 use inkling::gguf::Gguf;
-use inkling::multistream::{parse_json, JVal};
+use inkling::json::{parse_json, JVal};
 use inkling::openai::render::render_segments;
-use inkling::openai::convert::render_prompt_segments;
+use inkling::openai::convert::render_input;
 use inkling::openai::render::{segments_text, tokenize_segments, Segment};
 use inkling::openai::request::parse_chat_request;
 use inkling::tokenizer::Tokenizer;
@@ -82,7 +82,7 @@ fn rust_prompt(mode: Mode, body: &str) -> Result<Vec<Segment>, String> {
     match mode {
         Mode::Request => {
             let req = parse_chat_request(with_model(body).as_bytes()).map_err(|e| format!("parse: {e}"))?;
-            render_prompt_segments(&req).map_err(|e| e.message)
+            render_input(&req, None).map(|(segs, _)| segs).map_err(|e| e.message)
         }
         Mode::Direct => {
             let d = parse_json(body).map_err(|e| format!("fixture is not JSON: {e}"))?;

@@ -1,4 +1,4 @@
-//! The request path end to end: body bytes -> `parse_chat_request` -> `convert::render_input` -> `render_chat`.
+//! The request path end to end: body bytes -> `parse_chat_request` -> `convert::render_input`.
 //!
 //! Every G1a fixture and every captured qwen-code request body must render, and the text must equal what the
 //! G1a reference mapper (`common::reference_*`, no request parser) gives the renderer for the same JSON.
@@ -6,9 +6,9 @@
 mod common;
 
 use common::{body_of, g1a_direct_fixtures, g1a_fixtures, reference_input, CAPTURES};
-use inkling::multistream::{parse_json, JVal};
-use inkling::openai::convert::{render_input, render_prompt};
-use inkling::openai::render::render_chat;
+use inkling::json::{parse_json, JVal};
+use inkling::openai::convert::{effort, render_input};
+use inkling::openai::render::{render_chat, segments_text};
 use inkling::openai::request::parse_chat_request;
 
 /// The G1a fixtures keep only `messages`, `tools` and `reasoning_effort` (their README); a request needs a
@@ -24,13 +24,12 @@ fn check_body(name: &str, body: &str) -> Result<String, String> {
     let d = parse_json(body).unwrap();
     let (rm, rt, re) = reference_input(&d);
     let want = render_chat(&rm, &rt, re.as_ref());
-    let (msgs, tools, effort) = render_input(&req).unwrap_or_else(|e| panic!("{name}: convert: {e}"));
-    let got = render_chat(&msgs, &tools, effort.as_ref());
-    let prompt = render_prompt(&req);
+    let got = render_chat(&req.messages, &req.tools, effort(&req, None).as_ref());
+    let prompt = render_input(&req, None).map(|(segs, _)| segments_text(&segs));
     // the request path and the reference mapper must agree on the text, or on T's refusal and its message
     match (got, want, prompt) {
         (Ok(g), Ok(w), Ok(p)) => {
-            assert_eq!(p, g, "{name}: render_prompt differs from render_input + render_chat");
+            assert_eq!(p, g, "{name}: render_input differs from render_chat of the request's messages");
             assert_eq!(g, w, "{name}: request path and reference mapper render differently");
             Ok(g)
         }

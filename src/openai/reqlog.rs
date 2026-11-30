@@ -1,8 +1,6 @@
-//! The request log line of `serve-openai` (gj36.2.17 S3): one `key=value` line per request, on stderr as
-//! `[inkling] <line>`. The P3 extractor (`scripts/erisinky/battery_metrics.py`, bead gj36.4.1) and the gates G1d
-//! (rollback rate) and G2e (no full re-prefill on a switch) read it, so the field set and order are fixed.
-//!
-//! Every line, success or not, carries the same keys in the same order:
+//! The request log line of `serve-openai`: one `key=value` line per request, on stderr as `[inkling] <line>`. External
+//! extractors read it, so the field set and order are fixed: every line, success or not, carries the same keys in the
+//! same order (`KEYS`), and a field a line cannot know is `-`.
 //!
 //! ```text
 //! ts=<epoch ms at completion> req=<id|-> outcome=<ok|cancelled|error|refused|skipped> status=<http status|->
@@ -11,42 +9,25 @@
 //! swapped=<yes|no> pinned=<yes|no> malformed_calls=N
 //! ```
 //!
-//! The first 17 keys are what P3 read from the start (gj36.2.17); `swapped` was appended after them (gj36.3.1),
-//! `pinned` after that (bead eza3) and `malformed_calls` last (bead qa5c).
-//!
-//! - `ts`: wall clock, milliseconds since the Unix epoch, taken when the request ended. P3 attributes a line to the
-//!   dispatch whose `[started_at, ended_at]` window holds it.
-//! - `req`: the engine's request number; `-` for a request that never reached the engine (refused, skipped).
-//! - `outcome`: `ok` a reply was produced; `cancelled` the client left and generation stopped early (it may still
-//!   hold decoded tokens); `error` the engine refused or failed the request (`status` is the HTTP status); `refused`
-//!   the server answered before queueing (bad body, context too long, queue full, not loaded); `skipped` the client
-//!   left while the job waited, so the engine never saw it.
+//! - `req`: the engine's request number; `-` for a request that never reached the engine.
+//! - `outcome`: `ok` a reply was produced; `cancelled` the client left and generation stopped early; `error` the engine
+//!   failed the request; `refused` the server answered before queueing (bad body, context too long, queue full, not
+//!   loaded); `skipped` the client left while the job waited.
 //! - `prompt_tokens`, `prefilled_tokens`: the prompt, and the part of it the engine had to feed.
-//! - `committed`, `lcp`: the tokens the context held before this request, and how many of them this request's
-//!   prompt shares from the start. `lcp == committed` is an append. Otherwise the request diverged at `lcp`; with the
-//!   previous request's `prompt_tokens` P3 tells a changed prompt (`lcp` below that prompt's length) from a
-//!   re-tokenized generation (`lcp` at or past it).
-//! - `rollback=<depth>`: a checkpoint was restored and part of the prompt was prefilled after it; the depth is
-//!   `committed` minus the checkpoint's position. `restore=exact`: the request's end was a checkpoint, restored with
-//!   nothing prefilled (a retry of the same prompt). It is not a rollback, so it does not count in the G1d rate.
-//!   `full_reprefill=yes`: no checkpoint was usable and everything was prefilled again (counted apart, G2e).
-//! - `prompt_s`, `decode_tokens`, `decode_s`, `decode_tok_s`, `peak_ctx`: time to bring the context to the prompt;
-//!   the tokens sampled, the end-of-sampling token included, and the time they took (P3 pools
-//!   `sum(decode_tokens) / sum(decode_s)`); the context length when generation ended. The token log (`--token-log`)
-//!   holds the same sampled ids without the end-of-sampling token, in `run` and in `serve-openai`.
+//! - `committed`, `lcp`: the tokens the context held before this request, and how many of them this prompt shares from
+//!   the start. `lcp == committed` is an append; otherwise the request diverged at `lcp`.
+//! - `rollback=<depth>`: a checkpoint was restored and part of the prompt prefilled after it; the depth is `committed`
+//!   minus the checkpoint's position. `restore=exact`: the request's end was a checkpoint, restored with nothing
+//!   prefilled (a retry), which is not a rollback. `full_reprefill=yes`: no checkpoint was usable.
+//! - `prompt_s`, `decode_tokens`, `decode_s`, `decode_tok_s`, `peak_ctx`: time to bring the context to the prompt; the
+//!   tokens sampled (the end-of-sampling token included) and the time they took; the context length when generation
+//!   ended. The token log (`--token-log`) holds the same sampled ids without the end-of-sampling token.
 //! - `finish_reason`: `stop`, `length`, `tool_calls`, or `error`, `refused`, `skipped` for the outcomes without a
 //!   generation.
-//! - `swapped=yes`: a parked context was swapped in for this request, so `committed` and `lcp` are that context's, not
-//!   the one that was live before (`prefix.rs`, "Parked contexts"). `no` otherwise, `-` where there is no prefix step.
-//! - `pinned=yes`: the context was brought back to the end of the pinned head, the tool declaration another
-//!   conversation left in it, and only the tokens after that were prefilled (`prefix.rs`, "The pinned head"). It is
-//!   not a rollback (`rollback=none`) and not a full re-prefill. `no` otherwise, `-` where there is no prefix step.
-//! - `malformed_calls=N`: how many tool-call blocks (`<|content_invoke_tool_json|>`) of this reply did not parse and
-//!   were passed through as content (the parser logs a `WARN openai output: malformed tool call` for each). Zero on
-//!   a healthy reply (a block cut inside its JSON by `max_tokens` counts too); `/health` `malformed_tool_calls` is the running total. `-` where there was no generation.
-//!
-//! A field a line cannot know is `-` (a refused request has no `lcp`; an error before generation has no
-//! `decode_s`). The keys are never left out, so a parser reads one shape.
+//! - `swapped=yes`: a parked context was swapped in, so `committed` and `lcp` are that context's. `pinned=yes`: the
+//!   context was brought back to the end of the pinned head and only the tokens after it were prefilled; not a rollback.
+//! - `malformed_calls=N`: tool-call blocks of this reply that did not parse and were passed through as content;
+//!   `/health` `malformed_tool_calls` is the running total.
 
 use super::engine_api::DecodeReport;
 use super::prefix::PrefixReport;

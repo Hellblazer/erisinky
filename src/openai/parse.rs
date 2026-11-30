@@ -1,4 +1,4 @@
-//! Output parser for the OpenAI-compatible endpoint (RDR-017 P1, bead gj36.2.4).
+//! Output parser for the OpenAI-compatible endpoint.
 //!
 //! Turns the generated token stream of one assistant turn into `reasoning_content`, `content` and
 //! `tool_calls` deltas, one `push` per token. The block layout is the one T (the GGUF chat template)
@@ -9,7 +9,7 @@
 //! The JSON section at the bottom wraps `render.rs`'s serializer for tool-call arguments, so what this
 //! parser hands to the client is, byte for byte, what the renderer writes back on the next request.
 
-use crate::multistream::{parse_json, JVal};
+use crate::json::{parse_json, JVal};
 use crate::tokenizer::Tokenizer;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -29,6 +29,7 @@ pub struct Specials {
 
 impl Specials {
     /// The ids in the Inkling-2-Mini GGUF vocab, checked against the vocab by `real_vocab_matches_inkling_ids`.
+    #[cfg(any(test, feature = "testing"))]
     pub const INKLING: Specials = Specials {
         message_model: 200001,
         content_thinking: 200008,
@@ -125,7 +126,7 @@ pub struct OutputParser {
     n_calls: usize,
     eos_seen: bool,
     warnings: Vec<String>,
-    /// `<|content_invoke_tool_json|>` blocks that did not parse and were passed through as content (bead qa5c).
+    /// `<|content_invoke_tool_json|>` blocks that did not parse and were passed through as content.
     malformed_calls: usize,
 }
 
@@ -599,7 +600,7 @@ mod tests {
 
     #[test]
     fn only_malformed_tool_json_blocks_are_counted_not_good_calls_or_other_warnings() {
-        // (bead qa5c) two bad blocks among good ones, a good call alone, a plain text turn, and the text-form block,
+        // two bad blocks among good ones, a good call alone, a plain text turn, and the text-form block,
         // which warns but is not a JSON block
         let mut parts = call("f", "{}");
         parts.extend([Sp(S.message_model), T("g"), Sp(S.invoke_json), T("{not json"), Sp(S.end_message)]);

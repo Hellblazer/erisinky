@@ -15,8 +15,8 @@
 //!   rewritten when that position is. The first B pass runs on a freshly loaded engine, so it is cold in the plain
 //!   sense; the second B pass runs after other work on the same engine, and the check that it reproduces the first
 //!   bit for bit is what shows `reset` plus a prefill from 0 leaves no old state behind ("B vs B'", below).
-//! * Path A, incremental: every request of the capture goes through `convert::prompt_tokens_with` and
-//!   `PrefixCache::prepare_guarded` with the real `EngineCtx`, which prefills only what the cache decides. The
+//! * Path A, incremental: every request of the capture goes through `convert::prompt_tokens` and
+//!   `PrefixCache::prepare` with the real `EngineCtx`, which prefills only what the cache decides. The
 //!   assistant turn that request `--edit-before` carries over from the request before it is edited (a marker is put
 //!   in front of its text) in that request and every later one, so the request leaves the committed list inside a
 //!   committed turn and the cache has to roll back. The final prompt of A is the edited final request; B prefills the
@@ -69,12 +69,13 @@
 mod common;
 
 use inkling::engine::{Engine, EXT, HD, NKV, N_SLOT};
-use inkling::openai::convert::{prompt_tokens_head_with, prompt_tokens_with};
+use inkling::openai::convert::prompt_tokens;
 use inkling::openai::engine_api::{argmax, CtxError, EngineContext, EngineCtx, KvCopy, RealSnapshot, SharedTokenizer};
-use inkling::openai::logit_compare::{argmax_capped, compare, Comparison, G1C_MAX_DISAGREE, G1C_MAX_WORST_KL};
+use common::logit_compare::{argmax_capped, compare, Comparison, G1C_MAX_DISAGREE, G1C_MAX_WORST_KL};
 use inkling::openai::parked::MIN_PARK_TOKENS;
-use inkling::openai::prefix::{common_prefix, PrefixCache, PrefixReport, PrefixStats};
-use inkling::openai::request::{parse_chat_request, ChatRequest, Content, Role};
+use inkling::openai::prefix::{common_prefix, PrefixCache, PrefixReport, PrefixStats, PrepareError};
+use inkling::openai::render::{Content, Role};
+use inkling::openai::request::{parse_chat_request, ChatRequest};
 use inkling::tokenizer::Tokenizer;
 use objc2_metal::MTLBuffer;
 use std::cell::RefCell;
@@ -370,20 +371,35 @@ struct Replay {
 /// Path A's prefill: each request through the cache, one after another, with no generation in between (the capture
 /// carries the assistant turns), so `finish` records an empty generation.
 fn replay<C: EngineContext<Snapshot = RealSnapshot>>(ctx: &mut C, ids: &[Vec<u32>]) -> Result<Replay, String> {
-    let lines = Rc::new(RefCell::new(Vec::<String>::new()));
-    let sink = lines.clone();
-    let mut cache = PrefixCache::<RealSnapshot>::new(move |l| sink.borrow_mut().push(l.to_string()));
+    let mut cache = PrefixCache::<RealSnapshot>::new(|_| {});
     let mut reports = Vec::new();
     for (i, req) in ids.iter().enumerate() {
         let id = (i + 1).to_string();
-        let r = cache.prepare(ctx, &id, req).map_err(|e| format!("request {id}: prepare: {e}"))?;
+        let r = prepare(&mut cache, ctx, &id, req, 0).map_err(|e| format!("request {id}: prepare: {e}"))?;
         // whatever way the request was served, the live logits are those of its last token
         ctx.first_token().map_err(|e| format!("request {id}: first_token: {e}"))?;
         cache.finish(&[], req.len()).map_err(|e| format!("request {id}: finish: {e}"))?;
         reports.push(r);
     }
-    let lines = lines.borrow().clone();
+    let lines = reports.iter().enumerate().map(|(i, r)| report_line(&(i + 1).to_string(), r)).collect();
     Ok(Replay { reports, lines, stats: cache.stats(), committed: cache.committed().to_vec() })
+}
+
+/// `PrefixCache::prepare` with no guard, for a request whose first `head` tokens are the head of its prompt, and a
+/// client that never leaves.
+fn prepare<C: EngineContext<Snapshot = RealSnapshot>>(cache: &mut PrefixCache<RealSnapshot>, ctx: &mut C, id: &str, ids: &[u32], head: usize) -> Result<PrefixReport, PrepareError> {
+    cache.prepare(ctx, id, ids, head, &mut |_, _| Ok(()), &|| false)
+}
+
+/// One request's prefix report as a `req=<id> key=value ...` line.
+fn report_line(id: &str, r: &PrefixReport) -> String {
+    let rollback = r.rollback.map_or("none".to_string(), |d| d.to_string());
+    let restore = if r.restore_exact { "exact" } else { "none" };
+    let full = if r.full_reprefill { "yes" } else { "no" };
+    format!(
+        "req={id} prompt_tokens={} prefilled_tokens={} committed={} lcp={} rollback={rollback} restore={restore} full_reprefill={full}",
+        r.prompt_tokens, r.prefilled_tokens, r.committed, r.lcp
+    )
 }
 
 /// What a replay through a parking cache leaves behind.
@@ -411,11 +427,11 @@ fn replay_parking<C: EngineContext<Snapshot = RealSnapshot> + PoisonKv>(ctx: &mu
     let harness = |msg: String| ReplayError { at_swap: false, msg };
     let events = Rc::new(RefCell::new(Vec::<String>::new()));
     let sink = events.clone();
-    let mut cache = PrefixCache::<RealSnapshot>::new(|_| {}).with_parking(PARK_CAP, move |l| sink.borrow_mut().push(l.to_string()));
+    let mut cache = PrefixCache::<RealSnapshot>::new(move |l| sink.borrow_mut().push(l.to_string())).with_parking(PARK_CAP);
     let mut reports = Vec::new();
     for (i, req) in ids.iter().enumerate() {
         if let Some((k, d)) = decoy.filter(|(k, _)| *k == i) {
-            cache.prepare(ctx, "decoy", d).map_err(|e| harness(format!("decoy before request {}: prepare: {e}", k + 1)))?;
+            prepare(&mut cache, ctx, "decoy", d, 0).map_err(|e| harness(format!("decoy before request {}: prepare: {e}", k + 1)))?;
             ctx.first_token().map_err(|e| harness(format!("decoy: first_token: {e}")))?;
             cache.finish(&[], d.len()).map_err(|e| harness(format!("decoy: finish: {e}")))?;
             if poison {
@@ -424,7 +440,7 @@ fn replay_parking<C: EngineContext<Snapshot = RealSnapshot> + PoisonKv>(ctx: &mu
         }
         let id = (i + 1).to_string();
         let swapping = decoy.is_some_and(|(k, _)| k == i);
-        let r = cache.prepare(ctx, &id, req).map_err(|e| ReplayError { at_swap: swapping, msg: format!("request {id}: prepare: {e}") })?;
+        let r = prepare(&mut cache, ctx, &id, req, 0).map_err(|e| ReplayError { at_swap: swapping, msg: format!("request {id}: prepare: {e}") })?;
         ctx.first_token().map_err(|e| harness(format!("request {id}: first_token: {e}")))?;
         cache.finish(&[], req.len()).map_err(|e| harness(format!("request {id}: finish: {e}")))?;
         reports.push(r);
@@ -438,7 +454,7 @@ fn decoy_ids(tk: &Tokenizer, effort: f64) -> Vec<u32> {
     let text: String = (0..130).map(|i| format!("Decoy item {i}: unrelated words about gardens and rivers, number {}. ", i * 31 + 7)).collect();
     let body = format!(r#"{{"model":"m","messages":[{{"role":"user","content":"{text}"}}]}}"#);
     let req = parse_chat_request(body.as_bytes()).expect("the decoy request parses");
-    let ids = prompt_tokens_with(tk, &req, Some(effort)).expect("the decoy tokenizes");
+    let ids = prompt_tokens(tk, &req, Some(effort)).expect("the decoy tokenizes").0;
     assert!(ids.len() > MIN_PARK_TOKENS, "the decoy has {} tokens", ids.len());
     ids
 }
@@ -499,7 +515,7 @@ fn run_swap(o: &Opts, ctx: &mut EngineCtx, ids: &[Vec<u32>], tkr: &Tokenizer, ca
             println!("[park] {l}");
         }
         let (rx, ry) = (&x.reports[k], &y.reports[k]);
-        println!("swap {arm}: request {} of {}: X {} | Y {}", k + 1, ids.len(), rx.line("x"), ry.line("y"));
+        println!("swap {arm}: request {} of {}: X {} | Y {}", k + 1, ids.len(), report_line("x", &rx), report_line("y", &ry));
         // the arm must be the arm: the request swapped, at the size of a qwen-code session, and was served the way X's
         // was (the same suffix, the same rollback), so the comparison below is of one thing and not another
         let shape_ok = y.stats.swaps == 1
@@ -560,18 +576,18 @@ struct PinRun {
 fn pin_replay<C: EngineContext<Snapshot = RealSnapshot>>(ctx: &mut C, a: (&[u32], usize), b: (&[u32], usize), decoy: Option<&[u32]>) -> Result<PinRun, String> {
     let events = Rc::new(RefCell::new(Vec::<String>::new()));
     let sink = events.clone();
-    let mut cache = PrefixCache::<RealSnapshot>::new(|_| {}).with_parking(PARK_CAP, move |l| sink.borrow_mut().push(l.to_string())).with_pin(true);
+    let mut cache = PrefixCache::<RealSnapshot>::new(move |l| sink.borrow_mut().push(l.to_string())).with_parking(PARK_CAP).with_pin(true);
     let step = |cache: &mut PrefixCache<RealSnapshot>, ctx: &mut C, id: &str, ids: &[u32], head: usize| -> Result<PrefixReport, String> {
-        let r = cache.prepare_headed(ctx, id, ids, head).map_err(|e| format!("{id}: prepare: {e}"))?;
+        let r = prepare(cache, ctx, id, ids, head).map_err(|e| format!("{id}: prepare: {e}"))?;
         ctx.first_token().map_err(|e| format!("{id}: first_token: {e}"))?;
         cache.finish(&[], ids.len()).map_err(|e| format!("{id}: finish: {e}"))?;
         Ok(r)
     };
     let ra = step(&mut cache, ctx, "A", a.0, a.1)?;
-    println!("  A: {}", ra.line("A"));
+    println!("  A: {}", report_line("A", &ra));
     if let Some(d) = decoy {
         let rd = step(&mut cache, ctx, "decoy", d, 0)?;
-        println!("  decoy: {}", rd.line("decoy"));
+        println!("  decoy: {}", report_line("decoy", &rd));
     }
     let report = step(&mut cache, ctx, "B", b.0, b.1)?;
     let events = events.borrow().clone();
@@ -591,8 +607,8 @@ fn run_pin(o: &Opts) -> ExitCode {
     let mut ctx = EngineCtx::new(eng, tk.clone());
     eprintln!("[g1c] engine loaded in {:.1}s (model {})", t0.elapsed().as_secs_f64(), o.model);
     let tkr = tk.get().unwrap();
-    let (a, ha) = prompt_tokens_head_with(tkr, &ra_req, Some(o.effort)).expect("session A tokenizes");
-    let (b, hb) = prompt_tokens_head_with(tkr, &rb_req, Some(o.effort)).expect("session B tokenizes");
+    let (a, ha) = prompt_tokens(tkr, &ra_req, Some(o.effort)).expect("session A tokenizes");
+    let (b, hb) = prompt_tokens(tkr, &rb_req, Some(o.effort)).expect("session B tokenizes");
     let decoy = decoy_ids(tkr, o.effort);
     println!("pinned-head arm{}: A = {} ({} tokens, head {ha}), B = {} ({} tokens, head {hb}), lcp(A, B) = {}", if control { " (CONTROL: restore is a no-op)" } else { "" }, o.run, a.len(), o.run_b, b.len(), common_prefix(&a, &b));
     if ha != hb || a[..ha] != b[..hb] || ha < inkling::openai::prefix::MIN_PIN_TOKENS || a == b || a.len() < 45_000 || b.len() < 45_000 {
@@ -646,7 +662,7 @@ fn run_pin(o: &Opts) -> ExitCode {
             println!("[park] {l}");
         }
         let r = &y.report;
-        println!("pin {arm}: B: {}", r.line("B"));
+        println!("pin {arm}: B: {}", report_line("B", &r));
         println!("pin {arm}: pin {} tokens {} bytes, stats pins={} pin_restores={} swaps={} full_reprefills={}", y.pin_tokens, y.pin_bytes, y.stats.pins, y.stats.pin_restores, y.stats.swaps, y.stats.full_reprefills);
         // the arm must be the arm: B was served from the pin, prefilled exactly what follows the head, and (swapped) came
         // in by a swap; the pin was taken once, by A's cold prefill
@@ -747,7 +763,7 @@ fn main() -> ExitCode {
     eprintln!("[g1c] engine loaded in {:.1}s (model {})", t0.elapsed().as_secs_f64(), o.model);
     let tkr = tk.get().unwrap();
 
-    let ids: Vec<Vec<u32>> = reqs.iter().enumerate().map(|(i, r)| prompt_tokens_with(tkr, r, Some(o.effort)).unwrap_or_else(|e| panic!("request {}: {e}", i + 1))).collect();
+    let ids: Vec<Vec<u32>> = reqs.iter().enumerate().map(|(i, r)| prompt_tokens(tkr, r, Some(o.effort)).unwrap_or_else(|e| panic!("request {}: {e}", i + 1)).0).collect();
     let fin = ids.last().unwrap().clone();
     println!("prompt tokens per request: {:?}", ids.iter().map(Vec::len).collect::<Vec<_>>());
     assert!(fin.len() + o.n + 2 < o.ctx, "the final prompt and {} tokens do not fit --ctx {}", o.n, o.ctx);
@@ -839,7 +855,7 @@ fn main() -> ExitCode {
     let (_, la) = positions(ctx.engine(), fin.len(), o.n, Some(&toks));
     eprintln!("[g1c] A: {} forced steps in {:.1}s", o.n, t0.elapsed().as_secs_f64());
     // the logits A starts from are the ones its last prefill left; its first greedy token must be B's first token
-    println!("A's position-0 argmax {} / B's first token {}", argmax(&la[0].iter().map(|&x| inkling::openai::logit_compare::softcap(x, cap)).collect::<Vec<_>>()), toks[0]);
+    println!("A's position-0 argmax {} / B's first token {}", argmax(&la[0].iter().map(|&x| common::logit_compare::softcap(x, cap)).collect::<Vec<_>>()), toks[0]);
 
     println!("--- B' (reference) vs A, KL(B||A), {} positions", o.n);
     let c = compare(&lb, &la, cap);

@@ -16,6 +16,7 @@ mod common;
 
 use inkling::engine::Engine;
 use inkling::openai::engine_api::{EngineContext, EngineCtx, RealSnapshot, SharedTokenizer};
+use inkling::openai::testing::prepare_plain;
 use inkling::openai::prefix::{LogitsSource, PrefixCache};
 use inkling::tokenizer::Tokenizer;
 use std::sync::{Arc, OnceLock};
@@ -62,10 +63,10 @@ fn one_token_suffix(allow_hgemm: bool) {
     // 1. append: the committed list is toks[..N-1]; the request adds one token
     ctx.reset();
     let mut cache = PrefixCache::<RealSnapshot>::new(|_| {});
-    let r = cache.prepare(&mut ctx, "a1", &toks[..N - 1]).unwrap();
+    let r = prepare_plain(&mut cache, &mut ctx, "a1", &toks[..N - 1]).unwrap();
     assert_eq!(r.prefilled_tokens, N - 1);
     cache.finish(&[], N - 1).unwrap();
-    let r = cache.prepare(&mut ctx, "a2", &toks).unwrap();
+    let r = prepare_plain(&mut cache, &mut ctx, "a2", &toks).unwrap();
     assert_eq!((r.prefilled_tokens, r.rollback, r.logits), (1, None, LogitsSource::Live), "{r:?}");
     assert_eq!(cold, bits(ctx.engine().logits()), "one-token append differs from a cold prefill");
     assert_eq!(ctx.first_token().unwrap(), inkling::openai::engine_api::argmax(ctx.engine().logits()));
@@ -74,16 +75,16 @@ fn one_token_suffix(allow_hgemm: bool) {
     // the checkpoint and the request has exactly one token left to prefill
     ctx.reset();
     let mut cache = PrefixCache::<RealSnapshot>::new(|_| {});
-    cache.prepare(&mut ctx, "b1", &toks[..N - 1]).unwrap();
+    prepare_plain(&mut cache, &mut ctx, "b1", &toks[..N - 1]).unwrap();
     let wrong = (toks[N - 1] + 1) % 1000;
     let gen = [wrong, 5, 6, 7];
     cache.finish(&[], N - 1).unwrap();
     // the client resends the "generation" as part of a longer prompt, so the engine holds it
     let longer: Vec<u32> = toks[..N - 1].iter().copied().chain(gen).collect();
-    let r = cache.prepare(&mut ctx, "b2", &longer).unwrap();
+    let r = prepare_plain(&mut cache, &mut ctx, "b2", &longer).unwrap();
     assert_eq!(r.prefilled_tokens, gen.len(), "{r:?}");
     cache.finish(&[], longer.len()).unwrap();
-    let r = cache.prepare(&mut ctx, "b3", &toks).unwrap();
+    let r = prepare_plain(&mut cache, &mut ctx, "b3", &toks).unwrap();
     assert_eq!((r.prefilled_tokens, r.rollback.is_some(), r.full_reprefill, r.logits), (1, true, false, LogitsSource::Live), "{r:?}");
     assert_eq!(cold, bits(ctx.engine().logits()), "a restore followed by a one-token prefill differs from a cold prefill");
 }

@@ -1,44 +1,25 @@
-//! The context-length guard (RDR-017 item 1, bead gj36.2.12, residual ht6q S3a).
+//! The context-length guard. `Session::prefill` asserts `n_past + len < max_ctx` and `Engine::reserve` asserts
+//! `n <= max_ctx`, and the release profile aborts on a panic, so a request that does not fit must be refused. The guard
+//! runs twice: on the connection thread before any response byte (`check_fit(0, prompt_len, max_tokens, n_ctx)`; a
+//! failure is a plain `400 context_length_exceeded` and the job is never queued), and on the engine thread right before
+//! prefill (`Prompt::fit(n_past, new_tokens, max_ctx)` with the engine's real state; the `Err` ends the job as a 400 body
+//! or, once the stream is open, an SSE error frame).
 //!
-//! `Session::prefill` asserts `n_past + len < max_ctx` and `Engine::reserve` asserts `n <= max_ctx`; the release
-//! profile is `panic = "abort"`, so a request that does not fit would kill the server. The guard runs twice:
+//! A request fits when `n_past + new_tokens + max(max_tokens, 1) <= max_ctx`: the prompt plus `max_tokens` may fill the
+//! context exactly and one more token is refused (OpenAI's rule). The floor of 1 is deliberate: prefill returns one
+//! sampled token even for `max_tokens = 0`, and `... + 1 <= max_ctx` is what keeps both asserts out of reach.
 //!
-//! 1. On the connection thread, before any response byte: the prompt is rendered and tokenized there (through
-//!    `PromptTokens`, which for the real `Tokenizer` is `convert::prompt_tokens`, so the counted length is the
-//!    length the engine will prefill) and `check_fit(0, prompt_len, max_tokens, n_ctx)` decides. A failure is a
-//!    plain `400 context_length_exceeded`, before the `200` and the SSE headers that the queue wait needs
-//!    (`server.rs`), and the job is never queued.
-//! 2. On the engine thread, immediately before prefill: `check_fit(n_past, new_tokens, max_tokens, max_ctx)` with
-//!    the engine's real state (the committed tokens that prefix reuse keeps, a pending sampled token, the real
-//!    `max_ctx`). The engine returns the `Err` from `generate`; the server turns it into an SSE error frame (the
-//!    stream is already open) or a 400 body (plain reply). The engine never reaches the assert.
+//! A request with neither `max_tokens` nor `max_completion_tokens` has no budget of its own: it gets
+//! `min(default_max_tokens, room)` with `room = max_ctx - prompt`, and only a prompt with no room for one token is
+//! refused. A named `max_tokens` is never clamped. `Prompt::clamp` says which kind of budget the job has.
 //!
-//! The boundary, decided here: a request fits when `n_past + new_tokens + max(max_tokens, 1) <= max_ctx`, that
-//! is, the prompt plus `max_tokens` may fill the context exactly and one more token is refused. That is OpenAI's
-//! rule (`prompt + max_tokens > context` is an error), and it keeps both asserts out of reach:
-//! - prefill needs `n_past + new_tokens < max_ctx`, which `... + 1 <= max_ctx` implies even for `max_tokens = 0`
-//!   (the prompt of such a request still gets one sampled token out of prefill, so the floor of 1 is deliberate);
-//! - decoding `max_tokens` tokens writes positions up to `prompt + max_tokens - 1`, so the largest `reserve` call
-//!   is `prompt + max_tokens <= max_ctx`.
-//!
-//! `Session::generate` also stops on its own when `ctx_left()` runs low (two or three positions before the end),
-//! so a request exactly at the limit can end up to two tokens short of `max_tokens`. That is a graceful stop
-//! (the engine wiring, gj36.2.14, reports it as `finish_reason: length`), not an abort.
-//!
-//! # The budget when the client names none
-//! A request with neither `max_tokens` nor `max_completion_tokens` has no output budget of its own. Its budget is
-//! `min(default_max_tokens, room)`, where `room = max_ctx - prompt` is what the context has left after the prompt,
-//! so a long prompt is served with whatever room remains instead of being refused for a budget the client never
-//! asked for. Only a prompt that leaves no room for even one token (`prompt + 1 > max_ctx`) is a 400. This is the
-//! same as OpenAI's behaviour with `max_tokens` absent: the output is limited by the context left.
-//! A `max_tokens` the client did name is never clamped: `prompt + max_tokens > max_ctx` is a 400, as above.
-//!
-//! The clamp is applied twice, like the check: on the connection thread (`Prompt::for_request`, against the
-//! server's context) and again on the engine thread (`Prompt::fit`, against the engine's real position and
-//! context). `Prompt::clamp` carries which of the two kinds of budget the job has.
+//! The engine's check counts what it will feed, not the whole prompt: `n_past` is the position the context is at once
+//! prefix reuse has applied its plan (a checkpoint's position after a rollback, 0 after a cold start or a full
+//! re-prefill, the committed length for an append or an identical request) and `new_tokens` is the suffix after it. The
+//! suffix may be empty: the check still runs, since the first token has to fit. `fit` returns the budget to generate
+//! under.
 
 use super::request::{ApiError, ChatRequest};
-use crate::tokenizer::Tokenizer;
 
 /// What a job carries to the engine thread: the prompt already tokenized on the connection thread, and the output
 /// budget the guard checked it against. `max_tokens` counts thinking tokens.
@@ -51,14 +32,13 @@ pub struct Prompt {
     /// False when the client named one: it is checked as it stands and never lowered.
     pub clamp: bool,
     /// How many of the first `ids` are the head of the prompt, the tool declaration every conversation of a client that
-    /// sends the same tools shares (bead eza3); 0 when the prompt has none or the source cannot tell. The prefix cache
-    /// pins a snapshot at its end.
+    /// sends the same tools shares; 0 when the prompt has none. The prefix cache pins a snapshot at its end.
     pub head: usize,
 }
 
 impl Prompt {
-    /// The connection thread's check, against the server's context `max_ctx` (module doc, "The budget when the
-    /// client names none"). `default` is `ServerConfig::default_max_tokens`.
+    /// The connection thread's check, against the server's context `max_ctx`. `default` is
+    /// `ServerConfig::default_max_tokens`.
     pub fn for_request(req: &ChatRequest, ids: Vec<u32>, default: usize, max_ctx: usize) -> Result<Prompt, ApiError> {
         let mut p = Prompt { ids, max_tokens: 0, clamp: req.max_tokens.is_none(), head: 0 };
         p.max_tokens = match req.max_tokens {
@@ -69,16 +49,16 @@ impl Prompt {
         Ok(p)
     }
 
-    /// The same prompt with its head length set (`PromptTokens::tokens_with_head`). A head past the prompt is cut to it.
+    /// The same prompt with its head length set. A head past the prompt is cut to it.
     pub fn with_head(mut self, head: usize) -> Prompt {
         self.head = head.min(self.ids.len());
         self
     }
 
-    /// The engine's check, right before prefill: `n_past` tokens are in the context and `new_tokens` more are about
-    /// to be fed (what prefix reuse leaves to prefill, not the whole prompt; `new_tokens` may be 0). Returns the
-    /// budget to generate under. A client-named budget is returned unchanged or refused (`check_fit`); a defaulted
-    /// one is lowered to the room left, and refused only when there is none (`room < 1`).
+    /// The engine's check, right before prefill: `n_past` tokens are in the context and `new_tokens` more are about to
+    /// be fed (what prefix reuse leaves, not the whole prompt; may be 0). Returns the budget to generate under: a
+    /// client-named budget unchanged or refused (`check_fit`), a defaulted one lowered to the room left and refused only
+    /// when there is none.
     pub fn fit(&self, n_past: usize, new_tokens: usize, max_ctx: usize) -> Result<usize, ApiError> {
         if !self.clamp {
             return check_fit(n_past, new_tokens, self.max_tokens, max_ctx).map(|()| self.max_tokens);
@@ -95,56 +75,15 @@ impl Prompt {
     }
 }
 
-/// Renders and tokenizes a request exactly as the engine will prefill it. The server calls it from many
-/// connection threads at once through an `Arc`, so an implementation is read-only.
+/// Renders and tokenizes a request exactly as the engine will prefill it, and says how many of the leading ids are the
+/// head of the prompt (`Prompt::head`; 0 when the source cannot tell). The server calls it from many connection threads
+/// at once through an `Arc`, so an implementation is read-only.
 pub trait PromptTokens: Send + Sync {
-    fn tokens(&self, req: &ChatRequest) -> Result<Vec<u32>, ApiError>;
-
-    /// `tokens`, and how many of the leading ids are the head of the prompt (`Prompt::head`). The default knows no
-    /// head: 0.
-    fn tokens_with_head(&self, req: &ChatRequest) -> Result<(Vec<u32>, usize), ApiError> {
-        self.tokens(req).map(|ids| (ids, 0))
-    }
+    fn tokens(&self, req: &ChatRequest) -> Result<(Vec<u32>, usize), ApiError>;
 }
 
-/// The real tokenizer: `convert::prompt_tokens`, template segments with control tokens parsed and message bodies
-/// as plain text (Decision 11).
-impl PromptTokens for Tokenizer {
-    fn tokens(&self, req: &ChatRequest) -> Result<Vec<u32>, ApiError> {
-        super::convert::prompt_tokens(self, req)
-    }
-
-    fn tokens_with_head(&self, req: &ChatRequest) -> Result<(Vec<u32>, usize), ApiError> {
-        super::convert::prompt_tokens_head_with(self, req, None)
-    }
-}
-
-// `Tokenizer` is plain data (`Vec`, `HashMap`, arrays, `u32`), so one `Arc<Tokenizer>` is shared by every
-// connection thread. This line fails the build if a field ever stops being `Send + Sync`.
-const _: fn() = || {
-    fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<Tokenizer>();
-};
-
-/// A stand-in for tests without a vocab: the real renderer (`convert::render_prompt`, so a refusal from T is a
-/// refusal here too), then one token id per byte of the rendered text.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ByteTokens;
-
-impl PromptTokens for ByteTokens {
-    fn tokens(&self, req: &ChatRequest) -> Result<Vec<u32>, ApiError> {
-        super::convert::render_prompt(req).map(|s| (0..s.len() as u32).collect())
-    }
-
-    fn tokens_with_head(&self, req: &ChatRequest) -> Result<(Vec<u32>, usize), ApiError> {
-        let (segs, head) = super::convert::render_prompt_segments_head_with(req, None)?;
-        let n = super::render::segments_text(&segs).len();
-        Ok(((0..n as u32).collect(), super::render::segments_text(&segs[..head]).len()))
-    }
-}
-
-/// Does `new_tokens` more prompt tokens after `n_past` committed ones, plus a budget of `max_tokens` output
-/// tokens, fit in `max_ctx`? See the module doc for the boundary. `n_past` includes any pending sampled token.
+/// Do `new_tokens` more prompt tokens after `n_past` committed ones, plus `max_tokens` output tokens, fit in `max_ctx`?
+/// `n_past` includes any pending sampled token.
 pub fn check_fit(n_past: usize, new_tokens: usize, max_tokens: usize, max_ctx: usize) -> Result<(), ApiError> {
     let prompt = n_past.checked_add(new_tokens);
     let need = prompt.and_then(|p| p.checked_add(max_tokens.max(1)));
@@ -262,41 +201,10 @@ mod tests {
     }
 
     #[test]
-    fn byte_tokens_count_the_rendered_prompt_and_pass_a_refusal_from_t_through() {
-        let r = req("");
-        let ids = ByteTokens.tokens(&r).unwrap();
-        assert_eq!(ids.len(), super::super::convert::render_prompt(&r).unwrap().len());
-        assert!(ids.len() > 2, "the template adds its own text around 'hi'");
-        let e = ByteTokens.tokens(&req(r#", "reasoning_effort": "bogus""#)).unwrap_err();
-        assert_eq!(e.status, 400);
-    }
-
-    #[test]
-    fn a_source_that_cannot_tell_has_no_head_and_a_prompt_carries_the_head_it_is_given_cut_to_its_length() {
-        struct Plain;
-        impl PromptTokens for Plain {
-            fn tokens(&self, _: &ChatRequest) -> Result<Vec<u32>, ApiError> {
-                Ok(vec![1, 2, 3])
-            }
-        }
-        assert_eq!(Plain.tokens_with_head(&req("")).unwrap(), (vec![1, 2, 3], 0), "the default knows no head");
+    fn a_prompt_carries_the_head_it_is_given_cut_to_its_length() {
         let p = prompt_of("", 3, 100, 1000).unwrap();
         assert_eq!(p.head, 0, "for_request knows no head");
         assert_eq!(p.clone().with_head(2).head, 2);
         assert_eq!(p.with_head(9).head, 3, "never past the prompt");
-    }
-
-    #[test]
-    fn byte_tokens_report_the_head_as_the_bytes_of_the_tool_declaration() {
-        let r = parse_chat_request(
-            br#"{"model":"m","tools":[{"type":"function","function":{"name":"f","parameters":{}}}],"messages":[{"role":"system","content":"S"},{"role":"user","content":"hi"}]}"#,
-        )
-        .unwrap();
-        let (ids, head) = ByteTokens.tokens_with_head(&r).unwrap();
-        assert_eq!(ids, ByteTokens.tokens(&r).unwrap(), "the same ids as `tokens`");
-        let text = super::super::convert::render_prompt(&r).unwrap();
-        let head_text = &text[..head];
-        assert!(head_text.starts_with("<|message_system|>tool_declare") && head_text.ends_with("}]<|end_message|>"), "{head_text}");
-        assert!(text[head..].starts_with("<|message_system|><|content_text|>S<|end_message|>"), "{}", &text[head..]);
     }
 }

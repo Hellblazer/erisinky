@@ -12,10 +12,9 @@
 mod common;
 
 use common::{body_of, CAPTURES};
-use inkling::multistream::parse_json;
-use inkling::openai::convert::render_input;
+use inkling::json::parse_json;
 use inkling::openai::parse::{json_string, Delta, FinishReason, OutputParser, Specials, ToolCall as ParsedCall};
-use inkling::openai::render::{render_chat, Content, Message, Role, ToolCall};
+use inkling::openai::render::{render_chat, Content, Message, Part, Role, ToolCall};
 use inkling::openai::request::parse_chat_request;
 
 const S: Specials = Specials::INKLING;
@@ -212,8 +211,7 @@ fn the_parsed_turn_sent_back_renders_to_the_text_the_model_wrote() {
         assert_turn(c, &t, &format!("case {n}"));
 
         let req = parse_chat_request(resend(&t).as_bytes()).unwrap_or_else(|e| panic!("case {n}: {e}"));
-        let (msgs, tools, effort) = render_input(&req).unwrap();
-        let again = render_chat(&msgs, &tools, effort.as_ref()).unwrap();
+        let again = render_chat(&req.messages, &req.tools, None).unwrap();
 
         // the assistant part of the new prompt is the generated text, byte for byte
         let prefix = render_chat(&base(), &[], None).unwrap();
@@ -237,35 +235,39 @@ fn every_assistant_turn_of_every_capture_round_trips_through_the_real_renderer()
         // the last request of a capture holds the whole conversation
         let line = jsonl.lines().filter(|l| !l.trim().is_empty()).last().unwrap();
         let req = parse_chat_request(body_of(line).as_bytes()).unwrap();
-        let (msgs, tools, effort) = render_input(&req).unwrap();
-        assert!(effort.is_none() && tools.len() == 63);
-        for (i, m) in req.messages.iter().enumerate() {
-            if m.role != inkling::openai::request::Role::Assistant {
+        let (msgs, tools) = (&req.messages, &req.tools);
+        assert!(req.reasoning_effort.is_none() && tools.len() == 63);
+        // the arguments as the client wrote them, per message and call
+        let body_json = parse_json(body_of(line)).unwrap();
+        for (i, m) in msgs.iter().enumerate() {
+            if m.role != Role::Assistant {
                 continue;
             }
-            let prefix = render_chat(&msgs[..i], &tools, None).unwrap();
-            let full = render_chat(&msgs[..=i], &tools, None).unwrap();
+            let prefix = render_chat(&msgs[..i], tools, None).unwrap();
+            let full = render_chat(&msgs[..=i], tools, None).unwrap();
             assert!(full.starts_with(&prefix), "{cap} message {i}");
             let gen = &full[prefix.len()..];
 
             let t = parse_tokens(&tokens_of(gen, 2));
             assert_eq!(t.warnings, 0, "{cap} message {i}");
             assert_eq!(t.reasoning, m.reasoning.clone().unwrap_or_default(), "{cap} message {i}: reasoning");
-            assert_eq!(t.content, m.content.text(), "{cap} message {i}: content");
+            assert_eq!(t.content, text_of(&m.content), "{cap} message {i}: content");
             assert_eq!(t.calls.len(), m.tool_calls.len(), "{cap} message {i}: calls");
-            for (got, sent) in t.calls.iter().zip(&m.tool_calls) {
+            let raw_calls = body_json.get("messages").and_then(|a| a.as_arr()).unwrap()[i].get("tool_calls").and_then(|c| c.as_arr()).unwrap_or(&[]);
+            for ((got, sent), raw) in t.calls.iter().zip(&m.tool_calls).zip(raw_calls) {
+                let raw_args = raw.get("function").and_then(|f| f.get("arguments")).and_then(|a| a.as_str()).unwrap();
                 assert_eq!(got.name, sent.name, "{cap} message {i}");
                 // the arguments the parser returns are what the renderer writes for the client's own text
                 assert!(gen.contains(&format!("\"args\":{}}}<|end_message|>", got.arguments)), "{cap} message {i}");
                 // the same members as the client wrote, as raw text (no number or string passes through a value type
                 // here): only the order of the top-level members may differ. qwen-code writes compact JSON, so a member's
                 // text is the same on both sides.
-                let (mut mg, mut ms) = (top_level_members(&got.arguments), top_level_members(&sent.arguments_raw));
+                let (mut mg, mut ms) = (top_level_members(&got.arguments), top_level_members(raw_args));
                 mg.sort();
                 ms.sort();
                 assert_eq!(mg, ms, "{cap} message {i}: arguments changed");
                 members += mg.len();
-                exact_args += (got.arguments == sent.arguments_raw) as usize;
+                exact_args += (got.arguments == raw_args) as usize;
             }
             turns += 1;
             calls += t.calls.len();
@@ -279,6 +281,15 @@ fn every_assistant_turn_of_every_capture_round_trips_through_the_real_renderer()
     // are not already in order (an independent count over the captures) come back reordered, the other 43 unchanged
     assert_eq!(exact_args, 43);
     assert_eq!(members, MEMBERS_IN_CAPTURE_ARGS, "members compared");
+}
+
+/// The text of a content: the string itself, or the text parts joined with no separator.
+fn text_of(c: &Content) -> String {
+    match c {
+        Content::None => String::new(),
+        Content::Text(s) => s.clone(),
+        Content::Parts(ps) => ps.iter().map(|p| if let Part::Text(s) = p { s.as_str() } else { "" }).collect(),
+    }
 }
 
 /// The members of a JSON object text, each as written (`"key":value`), split at the commas of the top level.

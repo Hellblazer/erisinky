@@ -70,7 +70,7 @@ fn the_real_engine_generates_reuses_prefixes_and_matches_a_cold_prefill() {
     let run = |e: &mut RealEngine, messages: &str, extra: &str| -> (Collect, String, FinishReason) {
         let body = format!(r#"{{"model":"m","messages":{messages},"temperature":0,"max_tokens":48{extra}}}"#);
         let req = parse_chat_request(body.as_bytes()).unwrap();
-        let ids = prompts.tokens(&req).unwrap();
+        let ids = prompts.tokens(&req).unwrap().0;
         let prompt = Prompt::for_request(&req, ids, 16384, max_ctx).unwrap();
         let mut c = Collect::default();
         let sum = e.generate(&req, &prompt, &mut c).unwrap();
@@ -124,7 +124,7 @@ fn the_real_engine_generates_reuses_prefixes_and_matches_a_cold_prefill() {
     // 6. a client that leaves stops generation within a token and the context stays usable
     let body = format!(r#"{{"model":"m","messages":{p1},"temperature":0,"max_tokens":200}}"#);
     let req = parse_chat_request(body.as_bytes()).unwrap();
-    let prompt = Prompt::for_request(&req, prompts.tokens(&req).unwrap(), 16384, max_ctx).unwrap();
+    let prompt = Prompt::for_request(&req, prompts.tokens(&req).unwrap().0, 16384, max_ctx).unwrap();
     let mut gone = Stopper(2, 0);
     let sum = e.generate(&req, &prompt, &mut gone).unwrap();
     assert!(sum.completion_tokens < 50, "cancel was not honoured: {sum:?}");
@@ -176,7 +176,7 @@ fn the_real_engine_generates_reuses_prefixes_and_matches_a_cold_prefill() {
     let call = |e: &mut RealEngine, max: usize| {
         let body = format!(r#"{{"model":"m","messages":{tp},"temperature":0,"max_tokens":{max}{tools}}}"#);
         let req = parse_chat_request(body.as_bytes()).unwrap();
-        let prompt = Prompt::for_request(&req, prompts.tokens(&req).unwrap(), 16384, max_ctx).unwrap();
+        let prompt = Prompt::for_request(&req, prompts.tokens(&req).unwrap().0, 16384, max_ctx).unwrap();
         let mut c = Collect::default();
         let sum = e.generate(&req, &prompt, &mut c).unwrap();
         (c, sum, lines.borrow().last().cloned().unwrap())
@@ -226,7 +226,7 @@ fn a_client_that_leaves_during_a_long_prefill_stops_at_the_next_chunk_and_a_retr
     let words: String = (0..3000).map(|i| format!("item{i} zq{} ", (i * 7919) % 1000)).collect();
     let body = format!(r#"{{"model":"m","messages":[{{"role":"user","content":"{words} Say ok."}}],"temperature":0,"max_tokens":24}}"#);
     let req = parse_chat_request(body.as_bytes()).unwrap();
-    let prompt = Prompt::for_request(&req, prompts.tokens(&req).unwrap(), 16384, max_ctx).unwrap();
+    let prompt = Prompt::for_request(&req, prompts.tokens(&req).unwrap().0, 16384, max_ctx).unwrap();
     let n = prompt.ids.len();
     assert!(n > 14_000 && n < 30_000, "the prompt is {n} tokens: several chunks of 4,096");
 

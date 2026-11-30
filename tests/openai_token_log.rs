@@ -19,7 +19,7 @@
 mod common;
 
 use inkling::gguf::Gguf;
-use inkling::multistream::{parse_json, JVal};
+use inkling::json::{parse_json, JVal};
 use inkling::openai::convert::prompt_tokens;
 use inkling::openai::parse::to_json_compact;
 use inkling::openai::request::parse_chat_request;
@@ -79,8 +79,8 @@ fn check(tk: &Tokenizer, name: &str) {
     let follow_up = follow_up(&fx);
     let gen = ids_of(get(&fx, "generated_ids"));
     let (first, next) = bodies(&fx, &follow_up);
-    let ids1 = prompt_tokens(tk, &parse_chat_request(first.as_bytes()).unwrap()).unwrap();
-    let ids2 = prompt_tokens(tk, &parse_chat_request(next.as_bytes()).unwrap()).unwrap();
+    let ids1 = prompt_tokens(tk, &parse_chat_request(first.as_bytes()).unwrap(), None).unwrap().0;
+    let ids2 = prompt_tokens(tk, &parse_chat_request(next.as_bytes()).unwrap(), None).unwrap().0;
     let usage_prompt = get(get(&fx, "usage"), "prompt_tokens").as_f64().unwrap() as usize;
     assert_eq!(ids1.len(), usage_prompt, "{name}: the fixture's prompt is what this renderer makes today");
     // the first request's prompt is a prefix of the second: the context the server holds stays valid up to there

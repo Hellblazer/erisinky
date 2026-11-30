@@ -1,42 +1,29 @@
-//! Parked contexts (RDR-017 Decision 4, bead gj36.3.1): the store behind `PrefixCache`'s swap. The live context is the
-//! only one the engine can decode with; a context that is set aside is a host copy of what the engine would need to
-//! carry on from where it stopped, kept in a byte-capped LRU.
+//! Parked contexts: the store behind `PrefixCache`'s swap. The live context is the only one the engine can decode with;
+//! a context that is set aside is a host copy of what the engine needs to carry on from where it stopped, kept in a
+//! byte-capped LRU.
 //!
-//! A parked context holds four things:
-//! - `tokens`: the token list the context held when it was parked (the prompt and what was generated after it),
-//! - `kv`: the full-attention K/V rows for those positions, a host copy (`KvCopy`, about 32 KiB a token),
-//! - `tip`: a snapshot (conv state, window ring, logits) taken at the last of those positions. Conv state cannot be
-//!   rewound, so a context swapped back in needs a snapshot at exactly its end to carry on from there, as the live
-//!   context carries on from its own end. This is the one snapshot beyond the two checkpoints the bead names, and
-//!   it is why a switch back to a conversation prefills only the new suffix instead of the last generation again,
-//! - `cks`: the live context's checkpoints at the time (the end of its current prompt and of the one before it), so
-//!   that a retry or a divergence inside the last turn still has something to restore.
+//! A parked context holds `tokens` (the list the context held), `kv` (the full-attention K/V rows for those positions),
+//! `tip` (a snapshot with logits at the last of them: conv state cannot be rewound, so a context swapped back in needs
+//! a snapshot at exactly its end, which is why a switch back prefills only the new suffix), and `cks` (the live
+//! context's checkpoints at the time, so a retry or a divergence inside the last turn still has something to restore).
 //!
-//! Size and order. An entry costs its K/V bytes, its token list and every snapshot. The LRU keeps the sum of those at or
-//! under `cap` at all times: `insert` refuses an entry that would pass it, and the caller (`PrefixCache`) makes room
-//! first, by evicting the oldest. "Used" means parked: an entry's place in the order is when its conversation last
-//! gave up the live slot, and taking an entry out (a swap-in) is not a use of what is left.
+//! An entry costs its K/V bytes, its token list and every snapshot. The LRU keeps the sum at or under `cap` at all
+//! times: `insert` refuses an entry that would pass it, and the caller makes room first by evicting. An entry's place in
+//! the order is when its conversation last gave up the live slot; taking one out (a swap-in) is not a use of the rest.
 //!
-//! Weak entries (bead 2k83; the rules are in `prefix.rs`, "Weak and strong"). qwen-code sends side requests
-//! (compression, a forked agent, a recap) that share nothing with the main conversation, and a client that rewrites its
-//! early history leaves a stale context behind. Parking them in plain LRU order would push a live main conversation out
-//! for a context that will not be resumed (a 60 to 90 second re-prefill for the main). Weak entries go first when room
-//! is needed, and a weak context is parked only if weak entries alone can make the room. Strong entries are the LRU as
-//! before and never age.
+//! Weak entries (rules in `prefix.rs`) go first when room is needed; strong entries are the LRU and never age.
 
 use super::engine_api::{KvCopy, SnapshotInfo};
 use std::collections::VecDeque;
 
-/// A context shorter than this is not parked. Each parked context holds three snapshots of about 164 MiB however short
-/// it is, so a short one (the side requests of qwen-code, a title or a recap) would use about half a GiB of the cap to
-/// save under three seconds of prefill (2,048 tokens at 762 tok/s), and would push out a main conversation.
+/// A context shorter than this is not parked: it holds three snapshots of about 164 MiB however short it is, which is
+/// more of the cap than the few seconds of prefill it saves.
 pub const MIN_PARK_TOKENS: usize = 2048;
 
 /// A context that shares more than this many tokens with a request beyond the head of the prompt, and is still not the
-/// context the request is served from, is probably a stale version of the request's own conversation (its early
-/// history was rewritten, as by a compression), not another conversation. Measured on the captured qwen-code
-/// sessions: two sessions share about 450 tokens past the tool declaration (the opening of the system message); one
-/// session whose history was rewritten keeps its whole system message, about 3,500.
+/// context the request is served from, is probably a stale version of the request's own conversation (its early history
+/// was rewritten, as by a compression), not another conversation. Two sessions share about 450 tokens past the tool
+/// declaration; a session whose history was rewritten keeps its whole system message, about 3,500.
 pub const STALE_SHARE_TOKENS: usize = 1024;
 
 /// Bytes a token takes in a parked context's token list.
@@ -55,15 +42,12 @@ pub struct Parked<S> {
     pub tip: S,
     /// Ascending by position, as `PrefixCache` holds them.
     pub cks: Vec<Checkpoint<S>>,
-    /// How many requests the conversation had been served when it was parked (1 for a context that was only ever
-    /// prefilled once).
+    /// How many requests the conversation had been served when it was parked.
     pub turns: usize,
-    /// The conversation had been swapped in from the store at least once: it has been seen to alternate with another,
-    /// which a side agent that runs once and ends never does.
+    /// The conversation had been swapped in from the store at least once: it has been seen to alternate with another.
     pub resumed: bool,
-    /// Parked on weak terms (bead 2k83): a context that was served once (a side request: a recap, a title, a
-    /// compression call) or that looks like the stale pre-rewrite version of the live conversation. A weak entry is
-    /// evicted before any other, and never evicts a strong one to get in.
+    /// Parked on weak terms: a context that was served once (a side request) or that looks like the stale pre-rewrite
+    /// version of the live conversation. A weak entry is evicted before any other, and never evicts a strong one.
     pub weak: bool,
 }
 

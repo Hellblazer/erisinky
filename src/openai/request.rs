@@ -1,12 +1,19 @@
-//! Typed form of an OpenAI `/v1/chat/completions` request body.
+//! Typed form of an OpenAI `/v1/chat/completions` request body, built directly in the renderer's own types
+//! (`render::Message`, `ToolSpec`).
 //!
 //! `parse_chat_request` is the one entry point. It checks the size first (over `MAX_BODY_BYTES` is a 413, the body is
 //! never truncated), then requires strict UTF-8, then runs the crate's own `parse_json`. Only the keys named here are
-//! read; every other key is ignored (a message `name` is read on assistant and tool messages only). A repeated key reads as its last value, as in Python. A JSON `null` counts as an absent field. Each tool call's `arguments` string is
-//! parsed to an object and kept twice, as written (`arguments_raw`) and as a `JVal` (key order preserved), because the
-//! chat template renders the object and G1a compares that rendering byte for byte.
+//! read; every other key is ignored. A repeated key reads as its last value, as in Python. A JSON `null` counts as an
+//! absent field. Each tool call's `arguments` string is parsed to an object (key order preserved), because the chat
+//! template renders the object and G1a compares that rendering byte for byte.
+//!
+//! The request decides what a client may send: an image or audio content part is a 400 (only text parts are read), and
+//! a numeric `reasoning_effort` is a 400, so `render::Part::Image` and `Effort::Value` are not reachable from HTTP. Tool
+//! declarations are read as `{type, function: {name, description, parameters}}` or the bare form with those keys at
+//! the top level; a malformed one is a 400.
 
-use crate::multistream::{parse_json, JVal};
+use super::render::{Content, Message, Part, Role, ToolCall, ToolSpec};
+use crate::json::{parse_json, JVal};
 
 /// Largest request body accepted: 8 MiB, headroom for 131,072 tokens of text. A larger body is refused with 413.
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -56,74 +63,12 @@ impl std::fmt::Display for ApiError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    System,
-    User,
-    Assistant,
-    Tool,
-}
-
-impl Role {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Role::System => "system",
-            Role::User => "user",
-            Role::Assistant => "assistant",
-            Role::Tool => "tool",
-        }
-    }
-}
-
-/// A message's `content`: a string, an array of text parts, or absent (missing or `null`, as on an assistant turn
-/// that only carries tool calls).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Content {
-    Absent,
-    Text(String),
-    Parts(Vec<String>),
-}
-
-impl Content {
-    /// The text of the content: the string itself, or the parts joined with no separator; empty when absent.
-    pub fn text(&self) -> String {
-        match self {
-            Content::Absent => String::new(),
-            Content::Text(s) => s.clone(),
-            Content::Parts(p) => p.concat(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ToolCall {
-    pub id: String,
-    pub name: String,
-    /// `function.arguments` exactly as the client sent it.
-    pub arguments_raw: String,
-    /// `arguments_raw` parsed; always a `JVal::Obj`.
-    pub arguments: JVal,
-}
-
-#[derive(Debug, Clone)]
-pub struct Message {
-    pub role: Role,
-    pub content: Content,
-    /// From `reasoning_content`, else `reasoning`.
-    pub reasoning: Option<String>,
-    /// `name`, read on assistant and tool messages only: T appends it to those two headers (T:52-53, 65-66) and
-    /// ignores it on the other roles, so a user or system `name` is not read at all.
-    pub name: Option<String>,
-    pub tool_calls: Vec<ToolCall>,
-    pub tool_call_id: Option<String>,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StreamOptions {
     pub include_usage: bool,
 }
 
-/// Request fields that are read but not acted on, so the server can say so once (gj36.2.17 minor, comparison 3e).
+/// Request fields that are read but not acted on, so the server can say so once.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IgnoredFields {
     /// `stop` carries at least one sequence. The model ends its turn on its own end token; the sequences are not applied.
@@ -137,8 +82,8 @@ pub struct IgnoredFields {
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<Message>,
-    /// The `tools` array as sent; each entry is a JSON object, key order kept.
-    pub tools: Option<Vec<JVal>>,
+    /// The declared tools, in the order sent; empty when the request declares none.
+    pub tools: Vec<ToolSpec>,
     pub stream: bool,
     pub stream_options: StreamOptions,
     /// `max_completion_tokens` when present, else `max_tokens`.
@@ -176,15 +121,15 @@ pub fn parse_chat_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         messages.push(parse_message(m, i)?);
     }
 
-    let tools = match present(&root, "tools") {
-        None => None,
+    let raw_tools: &[JVal] = match present(&root, "tools") {
+        None => &[],
         Some(JVal::Arr(a)) => {
             for (i, t) in a.iter().enumerate() {
                 if !matches!(t, JVal::Obj(_)) {
                     return Err(ApiError::invalid_request(format!("tools[{i}]: must be an object")));
                 }
             }
-            Some(a.clone())
+            a
         }
         Some(_) => return Err(ApiError::invalid_request("tools: must be an array")),
     };
@@ -226,23 +171,15 @@ pub fn parse_chat_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         },
     };
 
-    Ok(ChatRequest {
-        model,
-        messages,
-        tools,
-        stream,
-        stream_options,
-        max_tokens: match opt_uint(&root, "max_completion_tokens")? {
-            Some(n) => Some(n),
-            None => opt_uint(&root, "max_tokens")?,
-        },
-        temperature: opt_f64(&root, "temperature")?,
-        top_p: opt_f64(&root, "top_p")?,
-        top_k: opt_uint(&root, "top_k")?,
-        seed: opt_int(&root, "seed")?,
-        reasoning_effort,
-        ignored,
-    })
+    let max_tokens = match opt_uint(&root, "max_completion_tokens")? {
+        Some(n) => Some(n),
+        None => opt_uint(&root, "max_tokens")?,
+    };
+    let (temperature, top_p, top_k, seed) = (opt_f64(&root, "temperature")?, opt_f64(&root, "top_p")?, opt_uint(&root, "top_k")?, opt_int(&root, "seed")?);
+    // The shape of each declaration is checked last, so a request with a bad tool and a bad field names the field.
+    let tools = raw_tools.iter().enumerate().map(|(i, t)| parse_tool(t, i)).collect::<Result<Vec<_>, _>>()?;
+
+    Ok(ChatRequest { model, messages, tools, stream, stream_options, max_tokens, temperature, top_p, top_k, seed, reasoning_effort, ignored })
 }
 
 fn parse_message(m: &JVal, i: usize) -> Result<Message, ApiError> {
@@ -260,7 +197,7 @@ fn parse_message(m: &JVal, i: usize) -> Result<Message, ApiError> {
     };
 
     let content = match present(m, "content") {
-        None => Content::Absent,
+        None => Content::None,
         Some(JVal::Str(s)) => Content::Text(s.clone()),
         Some(JVal::Arr(parts)) => {
             let mut texts = Vec::with_capacity(parts.len());
@@ -276,7 +213,7 @@ fn parse_message(m: &JVal, i: usize) -> Result<Message, ApiError> {
                     }
                     None => return Err(ApiError::invalid_request(format!("{pat}.type: required string"))),
                 }
-                texts.push(req_str(p, "text", &format!("{pat}.text"))?);
+                texts.push(Part::Text(req_str(p, "text", &format!("{pat}.text"))?));
             }
             Content::Parts(texts)
         }
@@ -304,7 +241,9 @@ fn parse_message(m: &JVal, i: usize) -> Result<Message, ApiError> {
         Role::Assistant | Role::Tool => opt_str(m, "name", &format!("{at}.name"))?,
         Role::System | Role::User => None,
     };
-    Ok(Message { role, content, reasoning, name, tool_calls, tool_call_id })
+    let mut out = Message::new(role, content);
+    (out.reasoning, out.name, out.tool_calls, out.tool_call_id) = (reasoning, name, tool_calls, tool_call_id);
+    Ok(out)
 }
 
 fn parse_tool_call(c: &JVal, at: &str) -> Result<ToolCall, ApiError> {
@@ -322,17 +261,36 @@ fn parse_tool_call(c: &JVal, at: &str) -> Result<ToolCall, ApiError> {
         _ => return Err(ApiError::invalid_request(format!("{at}.function: required object"))),
     };
     let name = req_str(f, "name", &format!("{at}.function.name"))?;
-    let arguments_raw = req_str(f, "arguments", &format!("{at}.function.arguments"))?;
+    let raw = req_str(f, "arguments", &format!("{at}.function.arguments"))?;
     // T reads an empty `arguments` string as {} (T:106: a falsy value is replaced by an empty object)
-    let arguments = if arguments_raw.is_empty() {
+    let arguments = if raw.is_empty() {
         JVal::Obj(Vec::new())
     } else {
-        parse_json(&arguments_raw).map_err(|e| ApiError::invalid_request(format!("{at}.function.arguments: not valid JSON ({e})")))?
+        parse_json(&raw).map_err(|e| ApiError::invalid_request(format!("{at}.function.arguments: not valid JSON ({e})")))?
     };
     if !matches!(arguments, JVal::Obj(_)) {
         return Err(ApiError::invalid_request(format!("{at}.function.arguments: must be a JSON object")));
     }
-    Ok(ToolCall { id, name, arguments_raw, arguments })
+    Ok(ToolCall { id: Some(id), name, arguments })
+}
+
+fn parse_tool(t: &JVal, i: usize) -> Result<ToolSpec, ApiError> {
+    let at = format!("tools[{i}]");
+    let (f, fat) = match present(t, "function") {
+        None => (t, at.clone()),
+        Some(f @ JVal::Obj(_)) => (f, format!("{at}.function")),
+        Some(_) => return Err(ApiError::invalid_request(format!("{at}.function: must be an object"))),
+    };
+    let name = match f.get("name") {
+        Some(JVal::Str(s)) => s.clone(),
+        _ => return Err(ApiError::invalid_request(format!("{fat}.name: required string"))),
+    };
+    Ok(ToolSpec {
+        kind: opt_str(t, "type", &format!("{at}.type"))?,
+        name,
+        description: opt_str(f, "description", &format!("{fat}.description"))?,
+        parameters: present(f, "parameters").cloned(),
+    })
 }
 
 // ----------------------------------------------------------------------------- field readers
@@ -404,6 +362,15 @@ fn opt_uint(obj: &JVal, key: &str) -> Result<Option<u64>, ApiError> {
 mod tests {
     use super::*;
 
+    /// The text of a content: the string itself, or the text parts joined with no separator.
+    fn text(c: &Content) -> String {
+        match c {
+            Content::None => String::new(),
+            Content::Text(s) => s.clone(),
+            Content::Parts(ps) => ps.iter().map(|p| if let Part::Text(s) = p { s.as_str() } else { "" }).collect(),
+        }
+    }
+
     // ------------------------------------------------------------------------------------------ helpers
 
     fn parse(body: &str) -> Result<ChatRequest, ApiError> {
@@ -464,7 +431,7 @@ mod tests {
             // the typed message count matches the JSON's own count
             let j = parse_json(raw).unwrap();
             assert_eq!(req.messages.len(), j.get("messages").unwrap().as_arr().unwrap().len(), "{name} line {ln}");
-            assert_eq!(req.tools.as_ref().map(|t| t.len()), Some(63), "{name} line {ln}");
+            assert_eq!(req.tools.len(), 63, "{name} line {ln}");
             assert!(req.stream && req.stream_options.include_usage, "{name} line {ln}");
             assert_eq!(req.max_tokens, Some(16384), "{name} line {ln}");
             assert_eq!(req.messages[0].role, Role::System, "{name} line {ln}");
@@ -476,10 +443,10 @@ mod tests {
                 census.reasoning += m.reasoning.is_some() as usize;
                 census.tool_calls += m.tool_calls.len();
                 census.array_content += matches!(m.content, Content::Parts(_)) as usize;
-                census.absent_content += matches!(m.content, Content::Absent) as usize;
+                census.absent_content += matches!(m.content, Content::None) as usize;
                 for tc in &m.tool_calls {
                     assert!(matches!(tc.arguments, JVal::Obj(_)));
-                    assert!(!tc.id.is_empty() && !tc.name.is_empty());
+                    assert!(tc.id.as_deref().is_some_and(|i| !i.is_empty()) && !tc.name.is_empty());
                 }
             }
         }
@@ -505,16 +472,12 @@ mod tests {
     }
 
     #[test]
-    fn fixture_tool_arguments_keep_the_client_text_and_key_order() {
+    fn fixture_tool_arguments_keep_the_client_key_order() {
         // run-1's last request, the first `edit` call: qwen-code writes `file_path, old_string, new_string`, which is
         // not sorted order, so a parser that sorted or reordered would show here. The expected values are literals.
         let last = include_str!("../../tests/fixtures/qwen-code-0.15.6/run-1.jsonl").lines().last().unwrap();
         let req = ok(body_of(last));
         let tc = req.messages.iter().flat_map(|m| m.tool_calls.iter()).find(|tc| tc.name == "edit").expect("an edit call");
-        assert_eq!(
-            tc.arguments_raw,
-            r#"{"file_path":"/Volumes/data/tmp/gj36-capture-1/stats.py","old_string":"def mean(xs):\n    return sum(xs) / len(xs) + 1","new_string":"def mean(xs):\n    return sum(xs) / len(xs)"}"#
-        );
         match &tc.arguments {
             JVal::Obj(p) => {
                 assert_eq!(p.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["file_path", "old_string", "new_string"]);
@@ -542,7 +505,7 @@ mod tests {
             {"role": "assistant", "content": "a"}, {"role": "tool", "content": "t", "tool_call_id": "c"}]}"#);
         let roles: Vec<Role> = r.messages.iter().map(|m| m.role).collect();
         assert_eq!(roles, [Role::System, Role::User, Role::Assistant, Role::Tool]);
-        let texts: Vec<String> = r.messages.iter().map(|m| m.content.text()).collect();
+        let texts: Vec<String> = r.messages.iter().map(|m| text(&m.content)).collect();
         assert_eq!(texts, ["s", "u", "a", "t"]);
         assert_400(&bad(r#"{"model": "m"}"#));
         assert_400(&bad(r#"{"model": "m", "messages": []}"#));
@@ -556,7 +519,29 @@ mod tests {
         assert_400(&bad(&msg(r#"{"role": "function", "content": "x"}"#)));
         assert_400(&bad(&msg(r#"{"content": "x"}"#)));
         assert_400(&bad(&msg(r#"{"role": 3, "content": "x"}"#)));
-        assert_eq!(Role::Tool.as_str(), "tool");
+    }
+
+    #[test]
+    fn roles_content_forms_and_ids_come_through_in_the_renderers_types() {
+        let r = ok(&msg(
+            r#"{"role": "system", "content": "s"}, {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]},
+               {"role": "assistant", "content": null, "reasoning": "why", "tool_calls": [
+                   {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"k\": 1}"}}]},
+               {"role": "tool", "content": "", "tool_call_id": "c1"}"#,
+        ));
+        let m = &r.messages;
+        let roles: Vec<Role> = m.iter().map(|x| x.role).collect();
+        assert_eq!(roles, [Role::System, Role::User, Role::Assistant, Role::Tool]);
+        assert_eq!(m[0].content, Content::Text("s".into()));
+        assert_eq!(m[1].content, Content::Parts(vec![Part::Text("a".into()), Part::Text("b".into())]));
+        assert_eq!(m[2].content, Content::None);
+        assert_eq!(m[2].reasoning.as_deref(), Some("why"));
+        assert_eq!(m[2].tool_calls.len(), 1);
+        assert_eq!((m[2].tool_calls[0].id.as_deref(), m[2].tool_calls[0].name.as_str()), (Some("c1"), "f"));
+        assert!(matches!(&m[2].tool_calls[0].arguments, JVal::Obj(p) if p.len() == 1));
+        assert_eq!(m[3].content, Content::Text(String::new()));
+        assert_eq!(m[3].tool_call_id.as_deref(), Some("c1"));
+        assert!(m.iter().all(|x| x.name.is_none()));
     }
 
     #[test]
@@ -565,15 +550,15 @@ mod tests {
         assert_eq!(r.messages[0].content, Content::Text("plain \u{e9} text".into()));
 
         let r = ok(&msg(r#"{"role": "user", "content": [{"type": "text", "text": "ab"}, {"type": "text", "text": "cd"}]}"#));
-        assert_eq!(r.messages[0].content, Content::Parts(vec!["ab".into(), "cd".into()]));
-        assert_eq!(r.messages[0].content.text(), "abcd");
+        assert_eq!(r.messages[0].content, Content::Parts(vec![Part::Text("ab".into()), Part::Text("cd".into())]));
+        assert_eq!(text(&r.messages[0].content), "abcd");
 
         let r = ok(&msg(r#"{"role": "user", "content": []}"#));
         assert_eq!(r.messages[0].content, Content::Parts(vec![]));
 
-        assert_eq!(ok(&msg(r#"{"role": "assistant", "content": null}"#)).messages[0].content, Content::Absent);
-        assert_eq!(ok(&msg(r#"{"role": "assistant"}"#)).messages[0].content, Content::Absent);
-        assert_eq!(Content::Absent.text(), "");
+        assert_eq!(ok(&msg(r#"{"role": "assistant", "content": null}"#)).messages[0].content, Content::None);
+        assert_eq!(ok(&msg(r#"{"role": "assistant"}"#)).messages[0].content, Content::None);
+        assert_eq!(text(&Content::None), "");
     }
 
     #[test]
@@ -628,11 +613,10 @@ mod tests {
         ));
         let tcs = &r.messages[0].tool_calls;
         assert_eq!(tcs.len(), 2);
-        assert_eq!((tcs[0].id.as_str(), tcs[0].name.as_str()), ("call_1", "read_file"));
-        assert_eq!(tcs[0].arguments_raw, r#"{"path": "/a", "n": 2}"#);
+        assert_eq!((tcs[0].id.as_deref(), tcs[0].name.as_str()), (Some("call_1"), "read_file"));
         assert_eq!(tcs[0].arguments.get("path").and_then(JVal::as_str), Some("/a"));
         assert_eq!(tcs[0].arguments.get("n").and_then(JVal::as_u64), Some(2));
-        assert_eq!((tcs[1].id.as_str(), tcs[1].name.as_str()), ("call_2", "ls"));
+        assert_eq!((tcs[1].id.as_deref(), tcs[1].name.as_str()), (Some("call_2"), "ls"));
         assert!(matches!(&tcs[1].arguments, JVal::Obj(v) if v.is_empty()));
         // absent or null tool_calls is an empty list
         assert!(ok(&msg(r#"{"role": "assistant", "content": "a"}"#)).messages[0].tool_calls.is_empty());
@@ -684,19 +668,17 @@ mod tests {
         // T:106 replaces a falsy `arguments` with {}; only the empty string is falsy (a blank one is not, and is no JSON)
         let r = ok(&msg(r#"{"role": "assistant", "content": null, "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": ""}}]}"#));
         let tc = &r.messages[0].tool_calls[0];
-        assert_eq!(tc.arguments_raw, "");
         assert!(matches!(&tc.arguments, JVal::Obj(p) if p.is_empty()));
         assert_400(&bad(&msg(r#"{"role": "assistant", "content": null, "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": " "}}]}"#)));
     }
 
     #[test]
-    fn tool_arguments_keep_raw_text_and_key_order() {
+    fn tool_arguments_keep_key_order() {
         let r = ok(&msg(
             r#"{"role": "assistant", "content": null, "tool_calls": [{"id": "c", "type": "function",
                 "function": {"name": "f", "arguments": "{ \"z\": 1,  \"a\": {\"k\": [1, 2]} }"}}]}"#,
         ));
         let tc = &r.messages[0].tool_calls[0];
-        assert_eq!(tc.arguments_raw, r#"{ "z": 1,  "a": {"k": [1, 2]} }"#);
         match &tc.arguments {
             JVal::Obj(p) => assert_eq!(p.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["z", "a"]),
             _ => panic!(),
@@ -713,24 +695,46 @@ mod tests {
     }
 
     #[test]
-    fn field_tools() {
+    fn field_tools_map_from_the_nested_and_the_bare_form() {
         let r = ok(&with(
-            r#""tools": [{"type": "function", "function": {"name": "b", "description": "d", "parameters": {"type": "object"}}},
-                         {"type": "function", "function": {"name": "a"}}]"#,
+            r#""tools": [
+                {"type": "function", "function": {"name": "a", "description": "da", "parameters": {"z": 1, "b": {"type": "object"}}}},
+                {"name": "b", "parameters": null},
+                {"type": "function", "function": {"name": "c", "description": null}}]"#,
         ));
-        let tools = r.tools.expect("tools");
-        assert_eq!(tools.len(), 2);
-        assert_eq!(tools[0].get("function").and_then(|f| f.get("name")).and_then(JVal::as_str), Some("b"));
-        // key order of the definition is kept for the renderer
-        match tools[0].get("function").unwrap() {
-            JVal::Obj(p) => assert_eq!(p.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["name", "description", "parameters"]),
-            _ => panic!(),
+        let tools = &r.tools;
+        assert_eq!(tools.len(), 3);
+        assert_eq!((tools[0].kind.as_deref(), tools[0].name.as_str(), tools[0].description.as_deref()), (Some("function"), "a", Some("da")));
+        // the key order of the parameters is kept for the renderer
+        match &tools[0].parameters {
+            Some(JVal::Obj(p)) => assert_eq!(p.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["z", "b"]),
+            other => panic!("{other:?}"),
         }
-        assert!(ok(&with(r#""x": 1"#)).tools.is_none());
-        assert!(ok(&with(r#""tools": null"#)).tools.is_none());
-        assert_eq!(ok(&with(r#""tools": []"#)).tools.map(|t| t.len()), Some(0));
+        assert_eq!((tools[1].kind.as_deref(), tools[1].name.as_str()), (None, "b"));
+        assert!(tools[1].parameters.is_none() && tools[1].description.is_none());
+        assert_eq!(tools[2].description, None);
+        assert!(ok(&with(r#""x": 1"#)).tools.is_empty());
+        assert!(ok(&with(r#""tools": null"#)).tools.is_empty());
+        assert!(ok(&with(r#""tools": []"#)).tools.is_empty(), "an empty array declares nothing");
         assert_400(&bad(&with(r#""tools": {"type": "function"}"#)));
         assert_400(&bad(&with(r#""tools": ["f"]"#)));
+    }
+
+    #[test]
+    fn a_malformed_tool_is_a_400_that_names_it() {
+        for tools in [
+            r#"[{"type": "function", "function": {"description": "no name"}}]"#,
+            r#"[{"type": "function", "function": {"name": 7}}]"#,
+            r#"[{"type": "function", "function": "f"}]"#,
+            r#"[{"type": "function", "function": {"name": "f", "description": 3}}]"#,
+            r#"[{"type": 3, "function": {"name": "f"}}]"#,
+        ] {
+            let e = bad(&with(&format!(r#""tools": {tools}"#)));
+            assert_400(&e);
+            assert!(e.message.starts_with("tools[0]"), "{}", e.message);
+        }
+        // a bad tool does not hide a bad field that comes with it
+        assert!(bad(&with(r#""tools": [{"description": "no name"}], "temperature": "hot""#)).message.starts_with("temperature"));
     }
 
     #[test]
@@ -787,7 +791,7 @@ mod tests {
         let r = ok(r#"{"model": "first", "messages": [{"role": "user", "content": "a", "content": "b"}], "model": "last",
             "max_tokens": 1, "max_tokens": 2, "stream": true, "stream": false}"#);
         assert_eq!(r.model, "last");
-        assert_eq!(r.messages[0].content.text(), "b");
+        assert_eq!(text(&r.messages[0].content), "b");
         assert_eq!(r.max_tokens, Some(2));
         assert!(!r.stream);
     }
@@ -872,7 +876,7 @@ mod tests {
                 "messages": [{"role": "user", "content": "hi", "name": "bob", "cache_control": {"type": "ephemeral"}}]}"#,
         );
         assert_eq!(r.messages.len(), 1);
-        assert_eq!(r.messages[0].content.text(), "hi");
+        assert_eq!(text(&r.messages[0].content), "hi");
         // T ignores `name` on a user or system message, so it is not read there, whatever its type
         assert_eq!(r.messages[0].name, None);
         let r = ok(r#"{"model": "m", "messages": [{"role": "system", "content": "s", "name": 7}, {"role": "user", "content": "u", "name": ["x"]}]}"#);
@@ -897,7 +901,7 @@ mod tests {
     fn a_minimal_request_has_the_documented_defaults() {
         let r = ok(&msg(r#"{"role": "user", "content": "hi"}"#));
         assert!(!r.stream && !r.stream_options.include_usage);
-        assert!(r.tools.is_none() && r.max_tokens.is_none() && r.temperature.is_none() && r.top_p.is_none());
+        assert!(r.tools.is_empty() && r.max_tokens.is_none() && r.temperature.is_none() && r.top_p.is_none());
         assert!(r.top_k.is_none() && r.seed.is_none() && r.reasoning_effort.is_none());
     }
 

@@ -12,8 +12,7 @@ use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::HashMap;
 use std::time::Instant;
 
-// The OpenAI layer and the tests still import the JSON parser from here.
-pub use crate::json::{is_int_lexeme, json_escape, normalize_int_lexeme, parse_json, JVal};
+use crate::json::parse_json;
 
 pub const MS_CHANNELS: usize = 7;
 pub const MS_MAX_M: usize = 8; // at most 3 inputs + 4 outputs = 7 active tokens per tick

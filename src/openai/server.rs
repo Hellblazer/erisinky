@@ -65,7 +65,7 @@ pub struct ServerConfig {
     pub bind: SocketAddr,
     /// Most connection threads alive at once (64). Each is a thread and, for a POST, up to one body buffer of
     /// `MAX_BODY_BYTES` (8 MiB), so the worst case is 512 MiB of raw bodies, and only if every connection really
-    /// sends 8 MiB. Streams that wait in the engine queue (gj36.2.11) hold a connection each for minutes, so the
+    /// sends 8 MiB. Streams that wait in the engine queue hold a connection each for minutes, so the
     /// cap has to sit well above the queue depth a client such as qwen-code produces (a handful). A connection
     /// beyond the cap is answered 503 with `Retry-After` by the accept thread and closed.
     pub max_connections: usize,
@@ -142,7 +142,7 @@ pub fn build_info_from(commit: Option<&str>) -> String {
     }
 }
 
-/// `build_info_from` the commit baked in at compile time (`ERISINKY_COMMIT`, set by the build, bead gj36.3 P2).
+/// `build_info_from` the commit baked in at compile time (`ERISINKY_COMMIT`, set by the build).
 pub fn build_info() -> String {
     build_info_from(option_env!("ERISINKY_COMMIT"))
 }
@@ -231,7 +231,7 @@ impl StaticState {
 
 /// Numbers `/health` reports. The engine thread writes them, the connection threads read them, and nothing on that
 /// path waits on the engine: the counters are one `EngineStats` snapshot behind a mutex that is held for a copy and
-/// never across engine work, so a reader sees one publish and never a mix of two (bead v1fg).
+/// never across engine work, so a reader sees one publish and never a mix of two.
 #[derive(Default)]
 struct Gauges {
     /// Milliseconds since `StaticState::born` at the engine thread's last sign of life.
@@ -268,8 +268,8 @@ impl StaticState {
     /// for a copy only, never across engine work, so this never waits on the engine. `queue_depth` is the jobs waiting behind the running one.
     /// `engine_heartbeat_age_ms` is the time since the engine thread last showed life (an idle thread every
     /// `heartbeat_interval`, a running job on every delta and cancel check): it grows when the engine hangs, and
-    /// `engine_busy` says whether a job is running. The counters are the prefix cache's (`prefix::PrefixStats`), the park counters and the store's bytes and entries (gj36.3.1) among them, and the pinned head's counters, tokens and
-    /// bytes (bead eza3; its bytes are outside `parked_bytes`).
+    /// `engine_busy` says whether a job is running. The counters are the prefix cache's (`prefix::PrefixStats`), the park counters and the store's bytes and entries among them, and the pinned head's counters, tokens and bytes
+    /// (its bytes are outside `parked_bytes`).
     fn health_json(&self, queue_depth: usize) -> String {
         let g = &self.gauges;
         let e = self.engine_stats();
@@ -394,7 +394,7 @@ struct JobQueue {
     cap: usize,
     /// The waiting jobs whose client is still there, for `/health`, which must not take the queue lock. A job whose
     /// client left while it waited drops out at once (`uncount`) though it stays in `state.waiting` until the engine
-    /// thread dequeues and skips it (bead v1fg).
+    /// thread dequeues and skips it.
     waiting_n: AtomicUsize,
 }
 
@@ -470,6 +470,7 @@ impl JobQueue {
     }
 
     /// Every job in the deque, a departed client's included.
+    #[cfg(test)]
     fn waiting(&self) -> usize {
         self.state.lock().unwrap().waiting.len()
     }
@@ -537,6 +538,7 @@ pub struct Server {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+    #[cfg(test)]
     parse_gate: Arc<Gate>,
     queue: Arc<JobQueue>,
 }
@@ -547,12 +549,14 @@ impl Server {
         self.addr
     }
 
-    /// The gate that caps concurrent parses. Exposed so a test can hold a permit.
+    /// The gate that caps concurrent parses, so a test can hold a permit.
+    #[cfg(test)]
     pub fn parse_gate(&self) -> Arc<Gate> {
         self.parse_gate.clone()
     }
 
     /// Jobs waiting behind the running one.
+    #[cfg(test)]
     pub fn queued(&self) -> usize {
         self.queue.waiting()
     }
@@ -616,7 +620,9 @@ where
     let engine_state = state.clone();
     let interval = cfg.heartbeat_interval.max(Duration::from_millis(1));
     std::thread::Builder::new().name("openai-engine".into()).spawn(move || engine_main(engine_queue, engine_state, interval, make_engine))?;
-    let ctx = Arc::new(Ctx { cfg, state, queue: queue.clone(), parse_gate: parse_gate.clone(), prompts });
+    #[cfg(test)]
+    let held_gate = parse_gate.clone();
+    let ctx = Arc::new(Ctx { cfg, state, queue: queue.clone(), parse_gate, prompts });
     let stop_flag = stop.clone();
     let join = std::thread::Builder::new().name("openai-accept".into()).spawn(move || {
         for conn in listener.incoming() {
@@ -644,7 +650,7 @@ where
             let _ = spawned;
         }
     })?;
-    Ok(Server { addr, stop, join: Some(join), parse_gate, queue })
+    Ok(Server { addr, stop, join: Some(join), #[cfg(test)] parse_gate: held_gate, queue })
 }
 
 // ------------------------------------------------------------------------------------------ responses
@@ -945,7 +951,7 @@ fn chat(stream: &mut TcpStream, head: &mut Head, ctx: &Ctx) {
             return write_error(stream, 503, "server_error", "too many requests are being parsed; retry", &[("Retry-After", "1")]);
         };
         parse_chat_request(&body).and_then(|req| {
-            let (ids, head) = ctx.prompts.tokens_with_head(&req)?;
+            let (ids, head) = ctx.prompts.tokens(&req)?;
             Ok((req, ids, head))
         })
     };
@@ -1103,7 +1109,7 @@ fn stream_reply(stream: &mut TcpStream, ctx: &Ctx, rx: &Receiver<Event>, include
 /// A plain reply: wait for the job to end, then answer once. Nothing is written before that, so the only way to
 /// learn the client left is the peek. The peek runs on a timer (`disconnect_poll`), checked after every event as well
 /// as when the channel is quiet: during decode a delta arrives every few milliseconds, so a peek that waited for a
-/// quiet channel would never run (gj36.2.16 C1).
+/// quiet channel would never run.
 fn plain_reply(stream: &mut TcpStream, ctx: &Ctx, rx: &Receiver<Event>) {
     let mut acc = Accum::default();
     let mut last_peek = Instant::now();
@@ -1131,9 +1137,9 @@ fn plain_reply(stream: &mut TcpStream, ctx: &Ctx, rx: &Receiver<Event>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::multistream::{parse_json, JVal};
-    use crate::openai::engine_api::{EngineApi, FakeEngine, FakeScript, EngineStats, GenSummary, JobSink};
-    use crate::openai::guard::ByteTokens;
+    use crate::json::{parse_json, JVal};
+    use crate::openai::engine_api::{EngineApi, EngineStats, GenSummary, JobSink};
+    use crate::openai::testing::{ByteTokens, FakeEngine, FakeScript};
     use crate::openai::parse::{Delta, FinishReason, ToolCall};
     use crate::openai::request::{ApiError, ChatRequest};
     use crate::openai::request::MAX_BODY_BYTES;
@@ -1619,7 +1625,7 @@ mod tests {
         srv.shutdown();
     }
 
-    // ---- SSE, queue and cancel (bead gj36.2.11) ----
+    // ---- SSE, queue and cancel ----
 
     #[derive(Debug, PartialEq)]
     enum Frame {
@@ -1954,7 +1960,7 @@ mod tests {
     #[test]
     fn a_non_streaming_client_that_leaves_during_decode_cancels_the_job() {
         // Tokens arrive every 20 ms, faster than the 50 ms poll: a peek that runs only when the channel is quiet
-        // never runs, and the job decodes to the end for a client that is gone (gj36.2.16 C1).
+        // never runs, and the job decodes to the end for a client that is gone.
         let mut cfg = test_cfg();
         cfg.disconnect_poll = ms(50);
         let engine = Arc::new(FakeEngine::new(Duration::ZERO));
@@ -2234,7 +2240,7 @@ mod tests {
         assert!(st.loaded.load(Ordering::SeqCst));
     }
 
-    // ---- the context-length guard (bead gj36.2.12) ----
+    // ---- the context-length guard ----
 
     /// The request the guard tests send: one user message, `max_tokens` when given, streaming or not.
     fn guarded_body(stream: bool, max_tokens: Option<usize>) -> String {
@@ -2245,7 +2251,7 @@ mod tests {
     /// What `ByteTokens` counts for `guarded_body`: the same number whatever the stream flag or `max_tokens`.
     fn guarded_len() -> usize {
         let req = parse_chat_request(guarded_body(false, None).as_bytes()).unwrap();
-        ByteTokens.tokens(&req).unwrap().len()
+        ByteTokens.tokens(&req).unwrap().0.len()
     }
 
     fn start_ctx(n_ctx: usize, cfg: ServerConfig, engine: Arc<FakeEngine>) -> Server {
@@ -2449,7 +2455,7 @@ mod tests {
     }
 
     impl PromptTokens for SlowTokens {
-        fn tokens(&self, req: &ChatRequest) -> Result<Vec<u32>, ApiError> {
+        fn tokens(&self, req: &ChatRequest) -> Result<(Vec<u32>, usize), ApiError> {
             self.entered.fetch_add(1, Ordering::SeqCst);
             let (lock, cv) = &*self.open;
             let mut open = lock.lock().unwrap();
@@ -2485,7 +2491,7 @@ mod tests {
         srv.shutdown();
     }
 
-    // ---- the request line of requests the engine never served (gj36.2.17 S3) ----
+    // ---- the request line of requests the engine never served ----
 
     type Lines = Arc<Mutex<Vec<String>>>;
 
@@ -2576,15 +2582,15 @@ mod tests {
         srv.shutdown();
     }
 
-    // ---- /health gauges, cached_tokens, ignored fields (gj36.2.17 minor, comparison 3e and 5a) ----
+    // ---- /health gauges, cached_tokens, ignored fields ----
 
-    fn health_of(addr: SocketAddr) -> (u16, crate::multistream::JVal) {
+    fn health_of(addr: SocketAddr) -> (u16, crate::json::JVal) {
         let r = get(addr, "/health");
         let v = parse_json(&r.body).unwrap_or_else(|e| panic!("{e}: {}", r.body));
         (r.status, v)
     }
 
-    fn num_of(v: &crate::multistream::JVal, k: &str) -> u64 {
+    fn num_of(v: &crate::json::JVal, k: &str) -> u64 {
         v.get(k).unwrap_or_else(|| panic!("no {k}")).as_f64().unwrap_or_else(|| panic!("{k} is not a number")) as u64
     }
 
@@ -2609,7 +2615,7 @@ mod tests {
         assert_eq!((num_of(&h, "parked_bytes"), num_of(&h, "parked_entries")), (1_234_567_890_123, 2), "{h:?}");
         assert_eq!((num_of(&h, "pins"), num_of(&h, "pin_restores"), num_of(&h, "pin_tokens"), num_of(&h, "pin_bytes")), (6, 7, 41_937, 172_573_748), "{h:?}");
         assert_eq!((num_of(&h, "malformed_tool_calls"), num_of(&h, "cancelled_prefills")), (3, 4), "{h:?}");
-        assert!(matches!(h.get("engine_busy"), Some(crate::multistream::JVal::Bool(false))), "{h:?}");
+        assert!(matches!(h.get("engine_busy"), Some(crate::json::JVal::Bool(false))), "{h:?}");
         assert!(num_of(&h, "engine_heartbeat_age_ms") < 250, "an idle engine ticks every 50 ms: {h:?}");
 
         // a job in a prefill that never checks the sink (60 s, no ticks) with two more behind it: the answer comes at once
@@ -2625,7 +2631,7 @@ mod tests {
         assert_eq!(st, 200);
         assert!(t.elapsed() < ms(500), "/health waited for the engine");
         assert_eq!(num_of(&h, "queue_depth"), 2, "{h:?}");
-        assert!(matches!(h.get("engine_busy"), Some(crate::multistream::JVal::Bool(true))), "{h:?}");
+        assert!(matches!(h.get("engine_busy"), Some(crate::json::JVal::Bool(true))), "{h:?}");
         assert!(num_of(&h, "engine_heartbeat_age_ms") >= 300, "a prefill that never checks the sink gives no sign of life, and the age says so: {h:?}");
         engine.release();
         srv.shutdown();
@@ -2641,7 +2647,7 @@ mod tests {
         wait_for("A to run", || engine.entered() == 1);
         thread::sleep(ms(400));
         let (_, h) = health_of(addr);
-        assert!(matches!(h.get("engine_busy"), Some(crate::multistream::JVal::Bool(true))), "{h:?}");
+        assert!(matches!(h.get("engine_busy"), Some(crate::json::JVal::Bool(true))), "{h:?}");
         assert!(num_of(&h, "engine_heartbeat_age_ms") < 250, "a long prefill must not look like a hang: {h:?}");
         engine.release();
         srv.shutdown();
@@ -2650,7 +2656,7 @@ mod tests {
     #[test]
     fn queue_depth_drops_a_queued_job_the_moment_its_client_leaves() {
         // A holds the engine in a 60 s prefill; B and C queue behind it; B's client closes while A still runs. The
-        // engine has not dequeued B, so it is still in the deque, but /health must not count it (bead v1fg).
+        // engine has not dequeued B, so it is still in the deque, but /health must not count it.
         let mut cfg = test_cfg();
         cfg.disconnect_poll = ms(50);
         let engine = Arc::new(FakeEngine::new(secs(60)));
@@ -2689,7 +2695,7 @@ mod tests {
             drop(c);
         }
         wait_for("the queue to drain", || srv.queued() == 0);
-        wait_for("the engine to go idle", || !matches!(health_of(addr).1.get("engine_busy"), Some(crate::multistream::JVal::Bool(true))));
+        wait_for("the engine to go idle", || !matches!(health_of(addr).1.get("engine_busy"), Some(crate::json::JVal::Bool(true))));
         assert_eq!(num_of(&health_of(addr).1, "queue_depth"), 0, "a count that wrapped would show as a huge number");
         srv.shutdown();
     }
