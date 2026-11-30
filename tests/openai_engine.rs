@@ -193,3 +193,70 @@ fn the_real_engine_generates_reuses_prefixes_and_matches_a_cold_prefill() {
     assert_eq!(field(&again.2, "malformed_calls"), "0");
     assert_eq!(e.stats().malformed_tool_calls, 1, "a clean call adds nothing");
 }
+
+/// Cancels once it has been asked `after` times: the prefill asks before each chunk.
+struct CancelAfterPolls {
+    asked: std::cell::Cell<usize>,
+    after: usize,
+}
+
+impl JobSink for CancelAfterPolls {
+    fn cancelled(&self) -> bool {
+        self.asked.set(self.asked.get() + 1);
+        self.asked.get() > self.after
+    }
+    fn delta(&mut self, _: Delta) {}
+}
+
+/// Bead ri8y: a client that leaves during a long prefill stops it at the next chunk (4,096 tokens), the context holds
+/// exactly what was fed, and the same prompt sent again appends the rest and gives the greedy reply a cold prefill
+/// gives. Run with `--test-threads=1` beside the other test: each loads an engine.
+#[test]
+#[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf> and Metal"]
+fn a_client_that_leaves_during_a_long_prefill_stops_at_the_next_chunk_and_a_retry_resumes_from_there() {
+    let path = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
+    let max_ctx = 32768;
+    let eng = Engine::load_with(&path, max_ctx, false);
+    let tk: SharedTokenizer = Arc::new(OnceLock::new());
+    let prompts = ServerPrompts { tk: tk.clone(), default_effort: Some(0.2) };
+    let lines = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = lines.clone();
+    let mut e = RealEngine::new(eng, tk, RealOptions { token_log: None, seed: 7, park_bytes: 0, pin_head: false }).unwrap().with_log(move |l| sink.borrow_mut().push(l.to_string()));
+    let words: String = (0..3000).map(|i| format!("item{i} zq{} ", (i * 7919) % 1000)).collect();
+    let body = format!(r#"{{"model":"m","messages":[{{"role":"user","content":"{words} Say ok."}}],"temperature":0,"max_tokens":24}}"#);
+    let req = parse_chat_request(body.as_bytes()).unwrap();
+    let prompt = Prompt::for_request(&req, prompts.tokens(&req).unwrap(), 16384, max_ctx).unwrap();
+    let n = prompt.ids.len();
+    assert!(n > 14_000 && n < 30_000, "the prompt is {n} tokens: several chunks of 4,096");
+
+    // the client leaves after two chunks
+    let mut gone = CancelAfterPolls { asked: Default::default(), after: 2 };
+    let sum = e.generate(&req, &prompt, &mut gone).unwrap();
+    let l1 = lines.borrow().last().cloned().unwrap();
+    eprintln!("{l1}");
+    assert_eq!((field(&l1, "outcome"), sum.completion_tokens), ("cancelled".to_string(), 0), "{l1}");
+    assert_eq!(num(&l1, "prefilled_tokens"), 2 * 4096, "it stopped at a chunk boundary, not at the end of the prompt: {l1}");
+    assert_eq!(e.cache().committed(), &prompt.ids[..2 * 4096], "the cache describes exactly what was fed");
+    assert_eq!(e.ctx().n_past(), 2 * 4096);
+    assert_eq!(e.ctx().logits_at(), None, "no logits: they belong to the last chunk's last token");
+    assert_eq!(sum.cached_tokens, 0, "everything the context holds was fed by this request");
+    assert_eq!((e.stats().cancelled_prefills, e.stats().rollbacks, e.stats().full_reprefills), (1, 0, 0), "a cancelled prefill counts apart, in /health's cancelled_prefills");
+
+    // the same prompt again: an append from where it stopped, no rollback, no re-prefill of what was fed
+    let mut c = Collect::default();
+    let sum = e.generate(&req, &prompt, &mut c).unwrap();
+    let l2 = lines.borrow().last().cloned().unwrap();
+    eprintln!("{l2}");
+    assert_eq!(field(&l2, "outcome"), "ok");
+    assert_eq!((num(&l2, "committed"), num(&l2, "lcp"), num(&l2, "prefilled_tokens")), (2 * 4096, 2 * 4096, n - 2 * 4096), "{l2}");
+    assert_eq!((field(&l2, "rollback"), field(&l2, "full_reprefill")), ("none".into(), "no".into()), "{l2}");
+    assert_eq!(sum.cached_tokens, 2 * 4096);
+
+    // and the reply is the one a cold prefill of the whole prompt gives
+    e.forget();
+    let mut cold = Collect::default();
+    e.generate(&req, &prompt, &mut cold).unwrap();
+    let l3 = lines.borrow().last().cloned().unwrap();
+    assert_eq!(num(&l3, "prefilled_tokens"), n, "{l3}");
+    assert_eq!((&c.reasoning, &c.content), (&cold.reasoning, &cold.content), "resuming a cancelled prefill must not change the greedy reply");
+}

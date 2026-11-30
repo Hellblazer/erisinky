@@ -52,7 +52,9 @@ pub struct GenSummary {
 pub struct EngineStats {
     /// Tokens the context holds now.
     pub committed_tokens: usize,
-    /// Requests the engine has served.
+    /// Every request that reached the engine: served, cancelled (in the prefill or in the decode) and failed alike. It is
+    /// the engine's own request number, so it is larger than the sum of the plan counters below, and a ratio over it
+    /// (`malformed_tool_calls` per request, say) uses that larger denominator.
     pub requests: usize,
     /// Checkpoint restores that left part of the prompt to prefill (`prefix::PrefixStats::rollbacks`).
     pub rollbacks: usize,
@@ -77,6 +79,12 @@ pub struct EngineStats {
     /// Tool-call blocks the output parser could not parse and passed through as content, since the process started
     /// (bead qa5c). The rate is this over `requests`.
     pub malformed_tool_calls: usize,
+    /// Requests whose client left during the prefill (bead ri8y). They are in `requests` (every request that reached the
+    /// engine) but in none of `rollbacks`, `exact_restores`, `full_reprefills`, `pins`, `pin_restores` or the cache's own
+    /// request and cold-start counts, which are what was served. A retry of the same prompt is then served as an append
+    /// from where the prefill stopped, so `full_reprefills` and the cold-start count do not count that conversation's
+    /// start a second time, or at all when the first attempt was the one cancelled.
+    pub cancelled_prefills: usize,
 }
 
 /// What a running job sees of its client. Both methods are cheap and never block.
@@ -507,6 +515,18 @@ pub trait EngineContext {
     fn reset(&mut self);
     /// Feed `toks` (at least one) at positions `from..from + toks.len()`. `from` is the context's current `n_past`.
     fn prefill(&mut self, toks: &[u32], from: usize) -> Result<(), CtxError>;
+    /// `prefill` that asks `cancelled` before each of the engine's prefill chunks and stops when it says true (bead
+    /// ri8y). Returns how many of `toks` were fed: all of them unless cancelled, and then a whole number of chunks
+    /// (0 when it was cancelled before the first). The context is left at `from + fed`: valid, with the K/V and the
+    /// recurrent state of that position and no logits unless all of `toks` were fed. The default checks once, before
+    /// the whole prefill, for a context that has no chunks of its own.
+    fn prefill_until(&mut self, toks: &[u32], from: usize, cancelled: &dyn Fn() -> bool) -> Result<usize, CtxError> {
+        if cancelled() {
+            return Ok(0);
+        }
+        self.prefill(toks, from)?;
+        Ok(toks.len())
+    }
     /// Copy the recurrent state and the logits at the current position.
     fn snapshot(&mut self) -> Result<Self::Snapshot, CtxError>;
     /// Put the recurrent state (and, when the snapshot has them, the logits) back as they were when `s` was taken.
@@ -604,6 +624,8 @@ pub struct FakeContext {
     snapshot_skew: usize,
     kv_per_token: usize,
     snap_size: usize,
+    /// Tokens per prefill chunk for `prefill_until` (`usize::MAX`: one chunk).
+    chunk: usize,
 }
 
 fn fold_token(h: u64, t: u32) -> u64 {
@@ -630,7 +652,15 @@ impl FakeContext {
             snapshot_skew: 0,
             kv_per_token: 10,
             snap_size: 100,
+            chunk: usize::MAX,
         }
+    }
+
+    /// Prefill in chunks of `n` tokens for `prefill_until`, which asks the cancel check before each; each chunk is one
+    /// `CtxCall::Prefill`.
+    pub fn with_prefill_chunk(mut self, n: usize) -> Self {
+        self.chunk = n.max(1);
+        self
     }
 
     /// The sizes the context reports, in bytes: K/V per token and one snapshot (default 10 and 100). A test sets them
@@ -760,6 +790,21 @@ impl EngineContext for FakeContext {
         }
         self.step(toks);
         Ok(())
+    }
+
+    fn prefill_until(&mut self, toks: &[u32], from: usize, cancelled: &dyn Fn() -> bool) -> Result<usize, CtxError> {
+        let mut fed = 0;
+        while fed < toks.len() {
+            if cancelled() {
+                // as the engine's: the logits belong to the last position of the last chunk, which was not fed
+                self.logits = None;
+                return Ok(fed);
+            }
+            let n = (toks.len() - fed).min(self.chunk);
+            self.prefill(&toks[fed..fed + n], from + fed)?;
+            fed += n;
+        }
+        Ok(fed)
     }
 
     fn snapshot(&mut self) -> Result<FakeSnapshot, CtxError> {
@@ -1157,22 +1202,26 @@ impl EngineContext for EngineCtx {
     }
 
     fn prefill(&mut self, toks: &[u32], from: usize) -> Result<(), CtxError> {
+        self.prefill_until(toks, from, &|| false).map(|_| ())
+    }
+
+    fn prefill_until(&mut self, toks: &[u32], from: usize, cancelled: &dyn Fn() -> bool) -> Result<usize, CtxError> {
         if toks.is_empty() {
             return Err(CtxError::new("prefill of no tokens"));
         }
         if from != self.n_past {
             return Err(CtxError::new(format!("prefill from {from} but the context is at {}", self.n_past)));
         }
-        // `Session::prefill` asserts this (and the build aborts on a panic); say no instead.
         if from + toks.len() >= self.eng.max_ctx {
             return Err(CtxError::new(format!("{} tokens from {from} do not fit a context of {}", toks.len(), self.eng.max_ctx)));
         }
         self.logits_at = None;
         let mut sess = Session::resume(&self.eng, self.tokenizer(), from);
-        sess.prefill(toks);
+        let (_, fed) = sess.prefill_until(toks, cancelled);
         self.n_past = sess.n_past;
-        self.logits_at = Some(self.n_past);
-        Ok(())
+        // the logits are those of the last position of the last chunk: there only when every token was fed
+        self.logits_at = (fed == toks.len()).then_some(self.n_past);
+        Ok(fed)
     }
 
     fn snapshot(&mut self) -> Result<RealSnapshot, CtxError> {
@@ -1354,6 +1403,18 @@ impl RealEngine {
         self.cache.clear_pin();
     }
 
+    /// The request line and the summary of a request whose client left before anything was generated, during the prefill
+    /// or just after it (`prefix.prefilled_tokens` is what was fed).
+    fn cancelled_in_prefill(&mut self, id: &str, prefix: &PrefixReport, prompt_secs: f64, n_prompt: usize) -> GenSummary {
+        let d = DecodeReport { prompt_secs, decode_tokens: 0, decode_secs: 0.0, peak_ctx: self.ctx.n_past, finish: FinishReason::Length, malformed_calls: 0 };
+        self.ok_line(id, Outcome::Cancelled, prefix, &d);
+        // `cached_tokens` is what the context already held and this request reused: the tokens it holds now less the ones
+        // this prefill fed. A prefill cancelled halfway holds fewer than the prompt, so `n_prompt - prefilled` would count
+        // tokens that were neither held nor fed.
+        let held = self.ctx.n_past;
+        GenSummary { finish: FinishReason::Length, prompt_tokens: n_prompt, completion_tokens: 0, cached_tokens: prefix.cached_after_cancel(held) }
+    }
+
     fn fail(&mut self, id: &str, prompt_tokens: usize, e: ApiError) -> ApiError {
         let line = RequestLine { ts_ms: now_ms(), id: Some(id), outcome: Outcome::Error, status: Some(e.status), prompt_tokens: Some(prompt_tokens), prefix: None, gen: None };
         (self.log)(&line.render());
@@ -1388,6 +1449,7 @@ impl EngineApi for RealEngine {
             pin_tokens: self.cache.pin_tokens(),
             pin_bytes: self.cache.pin_bytes(),
             malformed_tool_calls: self.malformed_total,
+            cancelled_prefills: s.cancelled_prefills,
         }
     }
 
@@ -1400,12 +1462,18 @@ impl EngineApi for RealEngine {
         // Prefix reuse. `fit` runs once the plan is chosen and before the engine is touched, with the position and
         // suffix the plan leaves; its last answer is the budget to generate under.
         let mut budget = 0usize;
-        let prepared = self.cache.prepare_guarded_headed(&mut self.ctx, &id, &prompt.ids, prompt.head, &mut |n_past, new| {
+        // The prefill asks the sink between chunks, so a client that leaves during a long one stops it there (bead ri8y).
+        let gone = || sink.cancelled();
+        let prepared = self.cache.prepare_cancellable(&mut self.ctx, &id, &prompt.ids, prompt.head, &mut |n_past, new| {
             budget = prompt.fit(n_past, new, max_ctx)?;
             Ok(())
-        });
+        }, &gone);
         let prefix = match prepared {
             Ok(r) => r,
+            Err(PrepareError::Cancelled(prefix)) => {
+                // The cache already holds the tokens fed so far and describes them; nothing is outstanding.
+                return Ok(self.cancelled_in_prefill(&id, &prefix, started.elapsed().as_secs_f64(), prompt.ids.len()));
+            }
             Err(PrepareError::Guard(e)) => return Err(self.fail(&id, prompt.ids.len(), e)),
             Err(PrepareError::Ctx(e)) => {
                 let e = server_error(500, format!("engine: {e}"));
@@ -1419,9 +1487,7 @@ impl EngineApi for RealEngine {
         // thing to keep.
         if sink.cancelled() {
             let _ = self.cache.finish(&[], self.ctx.n_past);
-            let d = DecodeReport { prompt_secs, decode_tokens: 0, decode_secs: 0.0, peak_ctx: self.ctx.n_past, finish: FinishReason::Length, malformed_calls: 0 };
-            self.ok_line(&id, Outcome::Cancelled, &prefix, &d);
-            return Ok(GenSummary { finish: FinishReason::Length, prompt_tokens: n_prompt, completion_tokens: 0, cached_tokens: n_prompt - prefix.prefilled_tokens });
+            return Ok(self.cancelled_in_prefill(&id, &prefix, prompt_secs, n_prompt));
         }
 
         let first = match self.ctx.first_token() {
