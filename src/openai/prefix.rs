@@ -30,12 +30,10 @@
 //! A snapshot is about 164 MiB at a full window plus the logits (about 0.8 MB); one is taken per request.
 //!
 //! # The context guard
-//! The engine checks `Prompt::fit(n_past, new_tokens, max_ctx)` before prefill, and it counts what the plan will feed:
-//! `n_past` is the position the context is at once the plan is applied (the checkpoint's position after a rollback, 0
-//! after `Cold` or `Full`, the committed length for `Same` and `Append`) and `new_tokens` the suffix after it. `prepare`
-//! calls it with those numbers after the plan is chosen and before the engine is touched, so a refusal leaves the
-//! context and the cache as they were. The suffix can be empty: the check still runs, since the first token has to fit,
-//! and `EngineContext::prefill` is never called with no tokens.
+//! `prepare` calls the engine's `fit(n_past, new_tokens)` (`guard.rs`) once the plan is chosen, with the position the
+//! plan leaves the context at and the suffix after it, and again after a plan is redone because the engine refused a
+//! restore. A refusal before the first engine call leaves the context and the cache as they were; one after a swap has
+//! already swapped. The suffix can be empty, and `EngineContext::prefill` is never called with no tokens.
 //!
 //! # Cancelling a prefill
 //! `prepare` asks its `cancelled` check before each prefill chunk. When it says true the call ends as
@@ -51,13 +49,8 @@
 //!   tokens each would prefill. A parked context is swapped in only when its cost is strictly below the live one's, so
 //!   the match is by token prefix and nothing else, and a tie keeps the live context and copies nothing. Among parked
 //!   contexts the cheapest wins, then the longer shared prefix, then the more recently parked.
-//! - A swap parks the live context (when it is worth it), exchanges the full-attention K/V block by block
-//!   (`EngineContext::exchange_kv`, so the two copies are never both whole in memory), and restores the parked
-//!   context's `tip`, which puts the conv state, the ring and the logits back for its end.
-//! - With no better parked context, a live one that is about to be overwritten (a full re-prefill, or another
-//!   conversation's tail after the pinned head) is parked first; a rollback or an append parks nothing. A context under
-//!   `MIN_PARK_TOKENS`, or whose entry exceeds the cap, is not parked.
-//! - The guard runs first, so a refusal parks and swaps nothing.
+//! - A live context that is about to be overwritten is parked first; a rollback or an append parks nothing. A context
+//!   under `MIN_PARK_TOKENS`, or whose entry exceeds the cap, is not parked.
 //!
 //! Weak and strong. A side request (a compression call, a forked agent, a recap) and a client that rewrites its early
 //! history leave contexts that must not push a live main conversation out of the store. A context set aside is weak
@@ -148,7 +141,7 @@ enum Route {
 /// Why `prepare` stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrepareError {
-    /// The context guard refused before the engine was touched.
+    /// The context guard refused the plan.
     Guard(ApiError),
     /// The client left during the prefill, which stopped at a chunk boundary: the context holds the tokens fed so far
     /// and the cache describes exactly that. The report is the request's.
@@ -403,9 +396,8 @@ impl<S: SnapshotInfo> PrefixCache<S> {
     /// `Err` but `Guard` the cache has already invalidated itself.
     ///
     /// `head` is the length in tokens of the request's head (`Prompt::head`; 0 for none): a prefill that crosses its end
-    /// snapshots there. `fit(n_past, new_tokens)` is the context guard (module doc): called once the plan is chosen,
-    /// with the position the context will be at and the suffix that will be prefilled after it, before any engine call;
-    /// an `Err` from it ends the call as `PrepareError::Guard` with everything untouched. `cancelled` is asked before
+    /// snapshots there. `fit(n_past, new_tokens)` is the context guard (module doc): an `Err` from it ends the call as
+    /// `PrepareError::Guard`, with everything untouched when it is the first check. `cancelled` is asked before
     /// each prefill chunk; when it says true the prefill stops there and the call ends as `PrepareError::Cancelled`.
     pub fn prepare<C: EngineContext<Snapshot = S>>(
         &mut self,
@@ -423,7 +415,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
             // The last request was never finished: the engine may be anywhere past its prompt.
             self.invalidate();
         }
-        // The guard runs first, with the numbers of the path that will be taken, so a refusal parks and swaps nothing.
+        // The first guard check runs with the numbers of the path that will be taken, before anything is parked or swapped.
         let route = self.route(req, common_prefix(&self.committed, req), head);
         match route {
             Route::Swap { at, .. } => fit(at, req.len() - at).map_err(PrepareError::Guard)?,
@@ -1449,7 +1441,8 @@ mod tests {
 #[cfg(test)]
 mod composed {
     use super::*;
-    use crate::openai::engine_api::{run_job, Decoded, GenSummary, JobSink};
+    use crate::openai::engine_api::{run_job, Decoded, GenSummary, JobEnd, JobSink};
+    use crate::openai::reqlog::Outcome;
     use crate::openai::guard::Prompt;
     use crate::openai::parse::{Delta, FinishReason};
     use crate::openai::request::parse_chat_request;
@@ -1482,6 +1475,10 @@ mod composed {
         }
 
         fn generate(&mut self, prompt: &Prompt, gen_tokens: usize) -> Result<GenSummary, ApiError> {
+            self.job(prompt, gen_tokens, &mut Sink).map(|end| end.summary)
+        }
+
+        fn job(&mut self, prompt: &Prompt, gen_tokens: usize, sink: &mut dyn JobSink) -> Result<JobEnd, ApiError> {
             self.jobs += 1;
             let id = self.jobs.to_string();
             let (calls, budgets, next_gen, max_ctx) = (&mut self.guard_calls, &mut self.budgets, &mut self.next_gen, self.max_ctx);
@@ -1496,7 +1493,7 @@ mod composed {
                 ctx.step(&tokens);
                 Decoded { sampled: tokens.len(), n_past: ctx.n_past(), tokens, finish: FinishReason::Stop, decode_secs: 0.0, cancelled: false, malformed_calls: 0 }
             };
-            run_job(&mut self.cache, &mut self.ctx, &id, prompt, &mut fit, &mut Sink, decode).map(|end| end.summary)
+            run_job(&mut self.cache, &mut self.ctx, &id, prompt, &mut fit, sink, decode)
         }
     }
 
@@ -1504,6 +1501,26 @@ mod composed {
     impl JobSink for Sink {
         fn cancelled(&self) -> bool {
             false
+        }
+        fn delta(&mut self, _: Delta) {}
+    }
+
+    /// A client that leaves at the check after the `after`th: `cancelled` answers false `after` times, then true.
+    struct LeavesAfter {
+        checks: std::cell::Cell<usize>,
+        after: usize,
+    }
+
+    impl LeavesAfter {
+        fn new(after: usize) -> Self {
+            LeavesAfter { checks: std::cell::Cell::new(0), after }
+        }
+    }
+
+    impl JobSink for LeavesAfter {
+        fn cancelled(&self) -> bool {
+            self.checks.set(self.checks.get() + 1);
+            self.checks.get() > self.after
         }
         fn delta(&mut self, _: Delta) {}
     }
@@ -1635,6 +1652,54 @@ mod composed {
         assert_eq!(c.guard_calls.last(), Some(&(0, 95)), "diverges at 0: a full re-prefill, so 0 and 95");
         run(&mut c, &seq(300, 95), Some(5), 1).expect("fits exactly");
         assert_eq!(c.cache.stats().full_reprefills, 1);
+    }
+
+    #[test]
+    fn a_client_that_leaves_between_prefill_chunks_ends_the_job_cancelled_with_what_was_fed_and_nothing_cached() {
+        let mut c = Composed::new(MAX_CTX);
+        c.ctx = FakeContext::new().with_prefill_chunk(10);
+        let ids = seq(0, 40);
+        // two chunks are fed (the check before each says no), then the check before the third says the client is gone
+        let end = c.job(&prompt(&ids, Some(10), 16384), 5, &mut LeavesAfter::new(2)).expect("a cancel is not an error");
+        assert_eq!(end.outcome, Outcome::Cancelled);
+        assert_eq!(end.prefix.prefilled_tokens, 20);
+        assert_eq!(
+            (end.summary.finish, end.summary.prompt_tokens, end.summary.completion_tokens, end.summary.cached_tokens),
+            (FinishReason::Length, 40, 0, 0),
+            "nothing was held before and the 20 fed are not cached"
+        );
+        assert_eq!(end.report.peak_ctx, 20);
+        assert_eq!(c.cache.committed(), &ids[..20], "the cache describes exactly what was fed");
+        assert_eq!(c.ctx.kv(), &ids[..20]);
+        assert!(c.budgets.is_empty(), "no generation ran");
+        assert_eq!(c.cache.stats().cancelled_prefills, 1);
+        // the retry appends from where the prefill stopped and pays only the rest
+        c.ctx.clear_calls();
+        let end = c.job(&prompt(&ids, Some(10), 16384), 5, &mut Sink).unwrap();
+        assert_eq!((end.prefix.committed, end.prefix.prefilled_tokens), (20, 20));
+        assert_eq!(end.summary.cached_tokens, 20);
+        assert_eq!(c.calls(), vec![CtxCall::Prefill { from: 20, len: 10 }, CtxCall::Prefill { from: 30, len: 10 }]);
+    }
+
+    #[test]
+    fn a_client_that_leaves_just_after_the_prefill_gets_no_generation_and_the_next_request_appends() {
+        let mut c = Composed::new(MAX_CTX);
+        let ids = seq(0, 40);
+        // one check before the (single-chunk) prefill says no, the check after it says the client is gone
+        let end = c.job(&prompt(&ids, Some(10), 16384), 5, &mut LeavesAfter::new(1)).expect("a cancel is not an error");
+        assert_eq!(end.outcome, Outcome::Cancelled);
+        assert_eq!((end.summary.completion_tokens, end.summary.cached_tokens), (0, 0));
+        assert_eq!(c.cache.committed(), &ids[..], "the context is the whole prompt and the cache keeps it");
+        assert!(c.budgets.is_empty(), "no generation ran");
+        // a request that goes on from that prompt is an append, which needs the prompt to have been finished
+        c.guard_calls.clear();
+        c.ctx.clear_calls();
+        let longer = cat(&[&ids, &seq(500, 10)]);
+        let end = c.job(&prompt(&longer, Some(10), 16384), 5, &mut Sink).unwrap();
+        assert_eq!((end.prefix.committed, end.prefix.prefilled_tokens, end.prefix.full_reprefill), (40, 10, false));
+        assert_eq!(c.guard_calls, vec![(40, 10)]);
+        assert_eq!(c.calls(), vec![CtxCall::Prefill { from: 40, len: 10 }], "no reset: not a cold start");
+        assert_eq!(c.cache.stats().cold_starts, 1, "only the first request was cold");
     }
 
     #[test]

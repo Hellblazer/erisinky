@@ -470,6 +470,7 @@ impl JobQueue {
     }
 
     /// Every job in the deque, a departed client's included.
+    #[cfg(test)]
     fn waiting(&self) -> usize {
         self.state.lock().unwrap().waiting.len()
     }
@@ -537,6 +538,7 @@ pub struct Server {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+    #[cfg(test)]
     parse_gate: Arc<Gate>,
     queue: Arc<JobQueue>,
 }
@@ -547,12 +549,14 @@ impl Server {
         self.addr
     }
 
-    /// The gate that caps concurrent parses. Exposed so a test can hold a permit.
+    /// The gate that caps concurrent parses, so a test can hold a permit.
+    #[cfg(test)]
     pub fn parse_gate(&self) -> Arc<Gate> {
         self.parse_gate.clone()
     }
 
     /// Jobs waiting behind the running one.
+    #[cfg(test)]
     pub fn queued(&self) -> usize {
         self.queue.waiting()
     }
@@ -616,7 +620,9 @@ where
     let engine_state = state.clone();
     let interval = cfg.heartbeat_interval.max(Duration::from_millis(1));
     std::thread::Builder::new().name("openai-engine".into()).spawn(move || engine_main(engine_queue, engine_state, interval, make_engine))?;
-    let ctx = Arc::new(Ctx { cfg, state, queue: queue.clone(), parse_gate: parse_gate.clone(), prompts });
+    #[cfg(test)]
+    let held_gate = parse_gate.clone();
+    let ctx = Arc::new(Ctx { cfg, state, queue: queue.clone(), parse_gate, prompts });
     let stop_flag = stop.clone();
     let join = std::thread::Builder::new().name("openai-accept".into()).spawn(move || {
         for conn in listener.incoming() {
@@ -644,7 +650,7 @@ where
             let _ = spawned;
         }
     })?;
-    Ok(Server { addr, stop, join: Some(join), parse_gate, queue })
+    Ok(Server { addr, stop, join: Some(join), #[cfg(test)] parse_gate: held_gate, queue })
 }
 
 // ------------------------------------------------------------------------------------------ responses

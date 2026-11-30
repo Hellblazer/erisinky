@@ -12,6 +12,12 @@
 //! A request with neither `max_tokens` nor `max_completion_tokens` has no budget of its own: it gets
 //! `min(default_max_tokens, room)` with `room = max_ctx - prompt`, and only a prompt with no room for one token is
 //! refused. A named `max_tokens` is never clamped. `Prompt::clamp` says which kind of budget the job has.
+//!
+//! The engine's check counts what it will feed, not the whole prompt: `n_past` is the position the context is at once
+//! prefix reuse has applied its plan (a checkpoint's position after a rollback, 0 after a cold start or a full
+//! re-prefill, the committed length for an append or an identical request) and `new_tokens` is the suffix after it. The
+//! suffix may be empty: the check still runs, since the first token has to fit. `fit` returns the budget to generate
+//! under.
 
 use super::request::{ApiError, ChatRequest};
 

@@ -11,8 +11,7 @@
 //! times: `insert` refuses an entry that would pass it, and the caller makes room first by evicting. An entry's place in
 //! the order is when its conversation last gave up the live slot; taking one out (a swap-in) is not a use of the rest.
 //!
-//! Weak entries (the rules are in `prefix.rs`) go first when room is needed, and a weak context is parked only if weak
-//! entries alone can make the room. Strong entries are the LRU and never age.
+//! Weak entries (rules in `prefix.rs`) go first when room is needed; strong entries are the LRU and never age.
 
 use super::engine_api::{KvCopy, SnapshotInfo};
 use std::collections::VecDeque;

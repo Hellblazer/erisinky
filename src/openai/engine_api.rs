@@ -5,11 +5,8 @@
 //! and asks it whether the client has gone before each prefill chunk and each token. The static routes (`/health`,
 //! `/v1/models`, `/props`) never reach this trait.
 //!
-//! The prompt arrives tokenized (`Prompt`). Just before prefill the engine calls `prompt.fit(n_past, new_tokens,
-//! max_ctx)` with its own state and returns the error when it fails: the server checked the prompt against the static
-//! context, but only the engine knows its own, and `Session::prefill` aborts the process (`panic = "abort"`) on a
-//! prompt that does not fit. `n_past` and `new_tokens` are what prefix reuse leaves, not the whole prompt, and the
-//! suffix may be empty. `fit` returns the budget to generate under.
+//! The prompt arrives tokenized (`Prompt`). Just before prefill the engine checks `Prompt::fit` against its own state
+//! (`guard.rs`) and returns the error when it fails.
 //!
 //! `Engine` and `Session` hold Metal objects and borrow each other, so they are built on the engine thread by the
 //! factory given to `server::spawn_with` and never cross threads; `EngineApi` has no `Send` bound.
