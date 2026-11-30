@@ -2,8 +2,7 @@
 //! effort must win, and `--token-log` must get one line per request.
 
 use crate::common::{gguf, text_of};
-use crate::rig::Collect;
-use inkling::engine::Engine;
+use crate::rig::{load_engine, Collect};
 use inkling::openai::engine_api::{EngineApi, RealEngine};
 use inkling::openai::guard::{Prompt, PromptTokens};
 use inkling::openai::launch::{wire, LaunchOptions};
@@ -27,7 +26,7 @@ fn the_effort_flag_reaches_the_tokenized_prompt_and_the_token_log_gets_a_line_pe
         park_bytes: 0,
         pin_head: true,
     });
-    let eng = Engine::load_with(&path, 4096, false);
+    let eng = load_engine(4096, true);
     let mut real = RealEngine::new(eng, w.tk.clone(), w.real).unwrap();
     let tk = w.tk.get().expect("the engine published the tokenizer");
 

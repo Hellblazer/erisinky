@@ -4,11 +4,9 @@
 //!
 //! The FakeContext-level half is in `src/openai/prefix.rs` (`a_restore_with_exactly_one_token_left_is_a_one_token_prefill`).
 //! This is the real-engine half, once per prefill path: the default (the fp16 tensor path where the GPU has it: M5
-//! quad layout, M1-M4 pair layout) and the fallback (`INK_NO_HGEMM`'s path, `Engine::load_opts(.., false)`).
+//! quad layout, M1-M4 pair layout) and the fallback (the in-process form of `INK_NO_HGEMM`).
 
-use crate::common::gguf;
-use crate::rig::engine_ctx;
-use inkling::engine::Engine;
+use crate::rig::{engine_ctx, load_engine};
 use inkling::openai::engine_api::{EngineContext, RealSnapshot};
 use inkling::openai::prefix::{LogitsSource, PrefixCache};
 use inkling::openai::testing::prepare_plain;
@@ -33,7 +31,7 @@ fn a_one_token_suffix_on_the_fallback_prefill_gives_a_cold_prefills_logits() {
 }
 
 fn one_token_suffix(allow_hgemm: bool) {
-    let eng = Engine::load_opts(&gguf(), 4096, false, allow_hgemm);
+    let eng = load_engine(4096, allow_hgemm);
     if !allow_hgemm { assert!(!eng.hgemm(), "load_opts(.., false) must leave the fp16 tensor prefill off"); }
     eprintln!("prefill path: {}", if eng.hgemm() { "fp16 tensor" } else { "fallback" });
     let mut ctx = engine_ctx(eng);

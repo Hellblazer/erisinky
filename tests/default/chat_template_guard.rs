@@ -1,4 +1,4 @@
-//! The chat-template guard of `serve-openai` (RDR-017 close critique S5), in the default suite: no engine, no Metal.
+//! The chat-template guard of `serve-openai` in the default suite: no engine, no Metal.
 //!
 //! * The pinned hash is checked against template T's own bytes (`tests/fixtures/g1a/chat-template-T.jinja`, extracted
 //!   from `inkling-2-mini-gguf@23c938b0`) and against the hash the G1a README records, so changing either the constant

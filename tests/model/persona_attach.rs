@@ -2,7 +2,7 @@
 //! everywhere but the M5 fp16 tensor prefill with the quad accumulator layout. The hook is
 //! built from two empty adapters (`PersonaAdapter::empty`), so no adapter file is needed, only the GGUF and Metal.
 
-use crate::common::gguf;
+use crate::rig::load_engine;
 use inkling::engine::Engine;
 use inkling::persona::{PersonaAdapter, PersonaHook};
 
@@ -13,7 +13,7 @@ fn hook(eng: &Engine) -> PersonaHook {
 #[test]
 #[ignore = "needs INKLING_GGUF and Metal"]
 fn attach_follows_the_default_prefill_path() {
-    let eng = Engine::load_with(&gguf(), 4096, false);
+    let eng = load_engine(4096, true);
     let r = eng.attach_persona(hook(&eng));
     if eng.quad_hgemm() {
         assert_eq!(r, Ok(()));
@@ -28,7 +28,7 @@ fn attach_follows_the_default_prefill_path() {
 #[test]
 #[ignore = "needs INKLING_GGUF and Metal"]
 fn attach_is_refused_on_the_fallback_prefill() {
-    let eng = Engine::load_opts(&gguf(), 4096, false, false);
+    let eng = load_engine(4096, false);
     assert!(!eng.hgemm());
     let e = eng.attach_persona(hook(&eng)).expect_err("the fallback prefill drops a persona's LoRA, so attach must refuse");
     assert!(e.contains("fallback prefill"), "{e}");

@@ -69,7 +69,7 @@ fn a_control_literal_in_a_message_tokenizes_to_text_tokens() {
     }
 }
 
-/// Every place a client string reaches the prompt carries a control literal (bead h75z, review M2): a tool's name,
+/// Every place a client string reaches the prompt carries a control literal: a tool's name,
 /// description and parameter key, a call's name, the assistant and tool message names (the assistant name must equal
 /// its call's), call arguments, reasoning and content. Each must tokenize as text: the control tokens are the ones of
 /// the twin conversation with every `<|` broken, and the whole-string encoding (what llama.cpp would do) has more.
@@ -125,7 +125,7 @@ fn without_a_control_literal_in_message_text_segments_tokenize_as_the_whole_stri
     assert_eq!((hostile, equal), (2, 124));
 }
 
-/// The head of the prompt (bead eza3): splitting the render at its end gives the ids of the whole prompt, in every
+/// The head of the prompt: splitting the render at its end gives the ids of the whole prompt, in every
 /// fixture and every captured qwen-code request, and the head is the tool declaration that every request of every
 /// captured session shares (the system message after it differs from session to session).
 #[test]
@@ -179,7 +179,7 @@ fn the_head_split_gives_the_ids_of_the_whole_prompt_and_a_head_every_captured_re
     }
 }
 
-/// Bead 2k83: how much of a prompt two qwen-code sessions share past the tool declaration, which is what
+/// How much of a prompt two qwen-code sessions share past the tool declaration, which is what
 /// `parked::STALE_SHARE_TOKENS` is set against. The captured sessions ran in different directories
 /// (`gj36-capture-1`, `-2`, `-3`), and the directory is in the system message (the memory path, at about token 450
 /// past the head) and in the first user message; so those sessions diverge early. Two sessions in ONE directory do

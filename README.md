@@ -204,10 +204,10 @@ cargo +1.95.0 ban                          # the clippy.toml bans (the raw comma
 
 # every ignored test: the lib, the bins and tests/model
 INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> \
-  cargo +1.95.0 test --release --locked --no-fail-fast -- --ignored --test-threads=1
+  cargo +1.95.0 test --release --locked --no-fail-fast -- --ignored --test-threads=1 --show-output
 ```
 
-`--test-threads=1` because an engine is about 16 GiB and two must never be alive at once. The tests that need the M5 fp16 tensor path skip on an M1-M4 with a line on stderr; `INKLING_REQUIRE_M5=1` makes the skip a failure.
+An engine is about 16 GiB and two must never be alive at once: the model tests take one lock, and `--test-threads=1` keeps the lib's own ignored tests out of their way. The tests that need the M5 fp16 tensor path skip on an M1-M4 (`--show-output` prints `skipped: ...`) and fail on an M5 that lacks it; `INKLING_REQUIRE_M5=1` makes a skip a failure anywhere, `=0` never.
 
 ---
 

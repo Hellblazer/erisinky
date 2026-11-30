@@ -9,17 +9,31 @@ use inkling::openai::request::{parse_chat_request, ChatRequest};
 use inkling::tokenizer::Tokenizer;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-/// True when `eng` has the M5 fp16 tensor path with the quad accumulator layout, which the batch, persona and 256K
-/// kernels need. Otherwise the test is skipped with a line on stderr, or fails when `INKLING_REQUIRE_M5` is set.
-pub fn has_quad(eng: &Engine) -> bool {
-    if eng.quad_hgemm() {
-        return true;
-    }
-    assert!(std::env::var_os("INKLING_REQUIRE_M5").is_none(), "INKLING_REQUIRE_M5 is set and this device has no M5 fp16 tensor path");
-    eprintln!("skipped: needs the M5 fp16 tensor path (quad layout), which this device lacks");
-    false
+static ENGINE: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static HELD: RefCell<Option<MutexGuard<'static, ()>>> = const { RefCell::new(None) };
+}
+
+/// Takes the process-wide engine lock for the rest of the test's thread, unless this thread has it: an engine is about
+/// 16 GiB, so no two tests may hold one at once, whatever `--test-threads` says. The lock is released when the thread
+/// ends, after the test's engine is dropped. Every load in this binary goes through `load_engine` or `Serve::load`;
+/// a test that starts the `inkling` binary (`weight_chunks`) calls this first.
+pub fn one_engine() {
+    HELD.with(|h| {
+        let mut h = h.borrow_mut();
+        if h.is_none() {
+            *h = Some(ENGINE.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+    });
+}
+
+/// The model with a `max_ctx` context, K/V in fp16. `allow_hgemm = false` keeps the fp16 tensor prefill off.
+pub fn load_engine(max_ctx: usize, allow_hgemm: bool) -> Engine {
+    one_engine();
+    Engine::load_opts(&crate::common::gguf(), max_ctx, false, allow_hgemm)
 }
 
 /// A context over `eng`, with the tokenizer of its GGUF published.
@@ -74,7 +88,7 @@ impl Serve {
     /// Loads the model with a `max_ctx` context. Requests that send no `seed` draw from seed 7, and the default
     /// effort is 0.2.
     pub fn load(max_ctx: usize, park_bytes: usize, pin_head: bool) -> Serve {
-        let eng = Engine::load_with(&crate::common::gguf(), max_ctx, false);
+        let eng = load_engine(max_ctx, true);
         let tk: SharedTokenizer = Arc::new(OnceLock::new());
         let prompts = ServerPrompts { tk: tk.clone(), default_effort: Some(0.2) };
         let lines = Rc::new(RefCell::new(Vec::<String>::new()));

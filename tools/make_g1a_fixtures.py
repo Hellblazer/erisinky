@@ -1176,9 +1176,10 @@ def main(argv):
         shutil.rmtree(scratch, ignore_errors=True)
     for d in diffs:
         print("CHECK FAILED:", d)
-    if not diffs:
-        print("CHECK OK: the committed fixtures are what the generator writes")
-    return 1 if rc or diffs else 0
+    if rc or diffs:
+        return 1
+    print("CHECK OK: the committed fixtures are what the generator writes")
+    return 0
 
 
 if __name__ == "__main__":

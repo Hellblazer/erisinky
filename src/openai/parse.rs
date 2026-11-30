@@ -929,7 +929,7 @@ mod tests {
     // ------------------------------------------------------------------- the real vocab (run with INKLING_GGUF set)
 
     #[test]
-    #[ignore = "needs INKLING_GGUF=<path to an Inkling-2-Mini gguf>"]
+    #[ignore = "needs INKLING_GGUF"]
     fn real_vocab_matches_inkling_ids() {
         let p = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
         let g = Gguf::open(&p).unwrap();

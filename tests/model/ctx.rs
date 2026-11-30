@@ -2,16 +2,14 @@
 //! `EngineCtx::restore` really calls it, and that a snapshot carries logits only when the live ones are those of its
 //! position.
 
-use crate::common::gguf;
-use crate::rig::engine_ctx;
-use inkling::engine::Engine;
+use crate::rig::{engine_ctx, load_engine};
 use inkling::openai::engine_api::{EngineContext, SnapshotInfo};
 use inkling::tokenizer::Tokenizer;
 
 #[test]
 #[ignore = "needs INKLING_GGUF and Metal"]
 fn restore_refuses_a_snapshot_whose_buffers_changed_size_and_snapshots_carry_logits_only_at_their_position() {
-    let mut c = engine_ctx(Engine::load_with(&gguf(), 4096, false));
+    let mut c = engine_ctx(load_engine(4096, true));
     let toks: Vec<u32> = (0..20).map(|i| 1000 + i).collect();
     c.prefill(&toks, 0).unwrap();
     assert_eq!(c.logits_at(), Some(20));
@@ -46,7 +44,7 @@ fn prefill_until_feeds_a_pending_token_uncancelled_and_counts_only_the_tokens_it
     use inkling::session::Session;
     use std::cell::Cell;
 
-    let mut eng = Engine::load_with(&gguf(), 4096, false);
+    let mut eng = load_engine(4096, true);
     eng.chunk = 4;
     let tk = Tokenizer::load(&eng.g);
     let head: Vec<u32> = (0..8).map(|i| 1000 + i).collect();

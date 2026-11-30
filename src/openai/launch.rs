@@ -279,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf>"]
+    #[ignore = "needs INKLING_GGUF"]
     fn the_real_gguf_template_is_t() {
         let p = std::env::var("INKLING_GGUF").expect("set INKLING_GGUF");
         assert_eq!(check_chat_template(&p), Ok(()), "G1a validated this GGUF's template; the pinned hash must match it");

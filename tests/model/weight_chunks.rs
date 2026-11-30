@@ -18,6 +18,7 @@
 //! M5-only tests.
 
 use crate::common::gguf;
+use crate::rig::one_engine;
 use std::process::Command;
 
 struct Out {
@@ -63,6 +64,7 @@ impl Drop for TempDir {
 #[test]
 #[ignore = "needs INKLING_GGUF and Metal"]
 fn weights_in_several_buffers_match_one_buffer_token_for_token() {
+    one_engine();
     let model = gguf();
     let dir = TempDir(std::env::temp_dir().join(format!("inkling-weight-chunks-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();

@@ -8,10 +8,10 @@
 //! would differ from the 64-candidate draw for some seed. A top-k of 1 differs from both, so the comparison is not
 //! vacuous.
 
-use crate::common::gguf;
-use crate::rig::has_quad;
+use crate::rig::load_engine;
 use inkling::batch::{self, BatchEngine, SampleCfg};
 use inkling::engine::Engine;
+use inkling::openai::testing::has_quad;
 use inkling::tokenizer::Tokenizer;
 
 fn draw(eng: &Engine, tk: &Tokenizer, top_k_flag: u64, seed: u64, shared: bool) -> Vec<Vec<u32>> {
@@ -32,7 +32,7 @@ fn draw(eng: &Engine, tk: &Tokenizer, top_k_flag: u64, seed: u64, shared: bool) 
 #[test]
 #[ignore = "needs INKLING_GGUF, Metal and the M5 fp16 tensor path"]
 fn top_k_zero_in_the_batch_modes_is_the_gpu_samplers_most_for_the_first_token_too() {
-    let eng = Engine::load_with(&gguf(), 4096, false);
+    let eng = load_engine(4096, true);
     // `SampleCfg::first_token_sampler`'s cut is also a unit test in batch.rs
     if !has_quad(&eng) {
         return;

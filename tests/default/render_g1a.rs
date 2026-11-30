@@ -1,6 +1,6 @@
 //! Every G1a fixture, request set and renderer-direct set, goes through the renderer, with structural checks on
 //! the template text (message text, which may quote a control literal, is left out of the counts). Token-level
-//! parity against the reference Jinja render is G1a's own harness (bead gj36.2.6, `tools/g1a_compare.sh`); this
+//! parity against the reference Jinja render is G1a's own harness (`tools/g1a_compare.sh`); this
 //! test only shows the renderer accepts the whole set, refuses what T refuses, and that its output has the shape
 //! T gives it.
 //!
@@ -199,7 +199,7 @@ fn unmatched_missing_and_named_tool_results_have_the_header_t_gives_them() {
     assert_eq!(tool_headers("syn-64-name-tool-wins-over-call-id"), ["explicit", "list_dir"]);
 }
 
-/// Bead h75z (review M1): T tests a name and an id for truthiness, so an empty string is the same as none.
+/// T tests a name and an id for truthiness, so an empty string is the same as none.
 /// Mutants that read `Some("")` as present (`own-name-mismatch-empty-name`, `own-toolcallid-empty-matches`) fail here.
 #[test]
 fn empty_string_names_and_ids_are_absent_as_in_t() {

@@ -6824,17 +6824,7 @@ mod checked_tests {
     use super::*;
     use crate::metal::induce::{failed_cb, run, LOCK, SRC};
     use crate::metal::inject;
-
-    /// True when `eng` has the M5 fp16 tensor path the pool needs. Otherwise the test is skipped with a line on stderr, or
-    /// fails when `INKLING_REQUIRE_M5` is set (the same rule as `has_quad` in `tests/model/rig.rs`).
-    fn has_quad(eng: &Engine) -> bool {
-        if eng.quad_hgemm() {
-            return true;
-        }
-        assert!(std::env::var_os("INKLING_REQUIRE_M5").is_none(), "INKLING_REQUIRE_M5 is set and this device has no M5 fp16 tensor path");
-        eprintln!("skipped: needs the M5 fp16 tensor path (quad layout), which this device lacks");
-        false
-    }
+    use crate::openai::testing::has_quad;
 
     #[test]
     fn a_new_session_is_not_poisoned_and_a_poisoned_one_is_refused() {
