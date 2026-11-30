@@ -1,5 +1,6 @@
 Multi-prompt G1b, 2026-11-30 (bead qwen-coprocessor-stack-rdm2)
-Build: erisinky 208b0d5 (PR 3 port + f32 tests + this tooling), laptop M4 Max (Apple9, pair accumulator layout),
+Build: erisinky 208b0d5 (PR 3 port + f32 tests + this tooling on main 84f1f55), and again after the rebase onto
+main 238fade with identical results and logit hashes; laptop M4 Max (Apple9, pair accumulator layout),
 GGUF Inkling-2-Mini-Q4_K_M (inkling-2-mini-gguf@23c938b0), reference llama.cpp b12649 (ref_logits, batch=1, 24 tokens).
 Command: GGUF=... REF_LOGITS=... tools/g1b_multi.sh OUTDIR
 Rule (fixed before the run): PASS iff default argmax >= fallback argmax on every prompt and default summed KL over
