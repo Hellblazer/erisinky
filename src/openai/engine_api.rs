@@ -2,14 +2,9 @@
 //!
 //! One engine thread owns the engine and runs the jobs one at a time, in arrival order. It calls
 //! `EngineApi::generate` once per job with a `JobSink`: the engine pushes the output parser's `Delta`s into the sink
-//! and asks it whether the client has gone before each prefill chunk and each token. The static routes (`/health`,
-//! `/v1/models`, `/props`) never reach this trait.
-//!
-//! The prompt arrives tokenized (`Prompt`). Just before prefill the engine checks `Prompt::fit` against its own state
-//! (`guard.rs`) and returns the error when it fails.
-//!
-//! `Engine` and `Session` hold Metal objects and borrow each other, so they are built on the engine thread by the
-//! factory given to `server::spawn_with` and never cross threads; `EngineApi` has no `Send` bound.
+//! and asks it whether the client has gone before each prefill chunk and each token. The static routes never reach this
+//! trait. `Engine` and `Session` hold Metal objects and borrow each other, so they are built on the engine thread by
+//! the factory given to `server::spawn_with` and never cross threads; `EngineApi` has no `Send` bound.
 
 use super::guard::{Prompt, PromptTokens};
 use super::parse::{Delta, FinishReason, OutputParser, Specials};
@@ -30,62 +25,53 @@ pub struct GenSummary {
     pub finish: FinishReason,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
-    /// Prompt tokens the context already held (`usage.prompt_tokens_details.cached_tokens`): `prompt_tokens` minus what
-    /// was fed.
+    /// Prompt tokens the context already held (`usage.prompt_tokens_details.cached_tokens`).
     pub cached_tokens: usize,
 }
 
-/// What the engine reports about itself between jobs, for `/health`. The server publishes it as one snapshot behind a
-/// mutex after every job, so `/health` reads numbers and never asks the engine thread.
+/// What the engine reports about itself between jobs, for `/health`: published as one snapshot after every job, so
+/// `/health` never asks the engine thread.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EngineStats {
-    /// Tokens the context holds now.
     pub committed_tokens: usize,
-    /// Every request that reached the engine: served, cancelled and failed alike. It is larger than the sum of the plan
-    /// counters below, and a ratio over it (`malformed_tool_calls` per request) uses that larger denominator.
+    /// Every request that reached the engine, served, cancelled or failed: more than the plan counters sum to.
     pub requests: usize,
-    /// Checkpoint restores that left part of the prompt to prefill (`PrefixStats::rollbacks`).
     pub rollbacks: usize,
-    /// Restores at the request's end, nothing prefilled (retries).
     pub exact_restores: usize,
-    /// Requests that had to prefill everything again for want of a usable checkpoint.
     pub full_reprefills: usize,
     /// Parked contexts: parked, swapped in, evicted and not parked.
     pub parks: usize,
     pub swaps: usize,
     pub evictions: usize,
     pub park_skips: usize,
-    /// Bytes the parked contexts hold now, and how many there are.
     pub parked_bytes: usize,
     pub parked_entries: usize,
-    /// The pinned head: snapshots taken, requests served from it, and the tokens and host bytes it holds now (0 when
-    /// there is none). Its bytes are not in `parked_bytes`.
+    /// The pinned head: snapshots taken, requests served from it, and the tokens and host bytes it holds now. Its bytes
+    /// are not in `parked_bytes`.
     pub pins: usize,
     pub pin_restores: usize,
     pub pin_tokens: usize,
     pub pin_bytes: usize,
-    /// Tool-call blocks the output parser could not parse and passed through as content, since the process started.
+    /// Tool-call blocks the output parser could not parse and passed through as content.
     pub malformed_tool_calls: usize,
-    /// Requests whose client left during the prefill. They are in `requests` but in none of the plan counters, which
-    /// are what was served.
+    /// Requests whose client left during the prefill: in `requests`, in no plan counter.
     pub cancelled_prefills: usize,
 }
 
 /// What a running job sees of its client. Both methods are cheap and never block.
 pub trait JobSink {
-    /// True once the client is gone (a write failed, or its socket closed) or the server is dropping the job. The
-    /// engine checks it before every prefill chunk and every token and stops at once; whatever it returns afterwards is
-    /// discarded. Each call also marks the engine alive for `/health`.
+    /// True once the client is gone or the server is dropping the job. The engine checks it before every prefill chunk
+    /// and every token and stops at once; whatever it returns afterwards is discarded. Each call also marks the engine
+    /// alive for `/health`.
     fn cancelled(&self) -> bool;
     /// Hand one parsed delta to the client's connection thread. Never blocks on the client.
     fn delta(&mut self, d: Delta);
 }
 
 pub trait EngineApi {
-    /// Run one chat request whose prompt is already tokenized. Check the fit again against the engine's own state before
-    /// prefill (module doc), stream every delta through `sink`, stop early when `sink.cancelled()`, and return how it
-    /// ended. An `Err` before any delta becomes the HTTP error; once the stream is open it becomes an SSE error frame.
-    /// Only the engine thread calls this, one job at a time.
+    /// Run one chat request whose prompt is already tokenized: check `Prompt::fit` against the engine's own state
+    /// before prefill, stream every delta through `sink`, stop early when `sink.cancelled()`, and return how it ended.
+    /// An `Err` before any delta becomes the HTTP error; once the stream is open it becomes an SSE error frame.
     fn generate(&mut self, req: &ChatRequest, prompt: &Prompt, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError>;
 
     /// The engine's own counters, read by the engine thread after each job. The default reports none.
@@ -94,8 +80,8 @@ pub trait EngineApi {
     }
 }
 
-/// A failed context operation. The prefix logic treats any of them as "the engine state is unknown" and starts the
-/// next request from an empty context, except a refused `restore`, which only loses that checkpoint.
+/// A failed context operation. The cache starts cold after one, except a refused `restore`, which only loses that
+/// checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CtxError(pub String);
 
@@ -111,14 +97,13 @@ impl std::fmt::Display for CtxError {
     }
 }
 
-/// What a snapshot says about itself.
 pub trait SnapshotInfo {
-    /// The number of tokens of context it describes.
+    /// The position it was taken at.
     fn pos(&self) -> usize;
-    /// True when it holds the next-token logits at that position, so a context restored from it can produce its first
-    /// token with nothing prefilled.
+    /// True when it holds the logits at that position, so a restored context can produce its first token with nothing
+    /// prefilled.
     fn has_logits(&self) -> bool;
-    /// What it counts against the parked-context cap, in bytes.
+    /// Bytes it counts against the parked cap.
     fn size(&self) -> usize;
 }
 
@@ -143,9 +128,7 @@ impl KvCopy {
     }
 }
 
-/// What prefix reuse asks of the engine. The state it manages is the full-attention K/V (indexed by position, so
-/// `truncate` rewinds it by itself) plus the recurrent state (conv state and the sliding-window ring), which no
-/// truncate can rewind: only `restore` of a snapshot taken at that exact position does.
+/// What prefix reuse asks of the engine.
 pub trait EngineContext {
     type Snapshot: SnapshotInfo;
     /// Forget everything: the next `prefill` starts at position 0.
@@ -153,10 +136,9 @@ pub trait EngineContext {
     /// Feed `toks` (at least one) at positions `from..from + toks.len()`. `from` is the context's current position. The
     /// next-token logits are those of the last token fed.
     fn prefill(&mut self, toks: &[u32], from: usize) -> Result<(), CtxError>;
-    /// `prefill` that asks `cancelled` before each of the engine's prefill chunks and stops when it says true. Returns
-    /// how many of `toks` were fed: all of them unless cancelled, and then a whole number of chunks. The context is left
-    /// at `from + fed`, valid, with no logits unless all of `toks` were fed. The default checks once, before the whole
-    /// prefill, for a context that has no chunks of its own.
+    /// `prefill` that asks `cancelled` before each prefill chunk and stops when it says true. Returns how many of
+    /// `toks` were fed: all unless cancelled, then a whole number of chunks. The context is left at `from + fed`,
+    /// valid, with no logits unless all were fed. The default checks once, before the whole prefill.
     fn prefill_until(&mut self, toks: &[u32], from: usize, cancelled: &dyn Fn() -> bool) -> Result<usize, CtxError> {
         if cancelled() {
             return Ok(0);
@@ -175,24 +157,19 @@ pub trait EngineContext {
     /// The greedy next token of the context as it stands. Err when its logits are not those of its position, for
     /// instance after a `truncate` that no snapshot with logits stands behind.
     fn first_token(&self) -> Result<u32, CtxError>;
-    /// Bytes `export_kv(n)` would hold, without making it.
     fn kv_size(&self, n: usize) -> usize;
-    /// Bytes one `snapshot` holds.
     fn snapshot_size(&self) -> usize;
-    /// Copy the full-attention K/V rows `0..n` (`n` at most the context's position). The recurrent state is not part of
-    /// it: a context is parked with a snapshot beside the copy.
+    /// Copy the full-attention K/V rows `0..n`.
     fn export_kv(&mut self, n: usize) -> Result<KvCopy, CtxError>;
     /// Swap the full-attention K/V with a parked context's: write `kv`'s rows in as positions `0..kv.n()` and leave a
-    /// copy of the rows `0..live_n` that were there in its place (0 keeps nothing, and `kv` then comes back empty).
-    /// `kv` must hold rows. The context's position becomes `kv.n()`. The recurrent state and the logits are NOT touched
-    /// and no longer describe the position: the caller must `restore` the snapshot taken at `kv.n()` before anything is
-    /// prefilled or sampled. All or nothing. Done block by block so the two copies are never both whole in memory.
+    /// copy of the rows `0..live_n` that were there in its place (0 keeps nothing, and `kv` then comes back empty). The
+    /// position becomes `kv.n()`. The recurrent state and the logits are NOT touched and no longer describe it: the
+    /// caller must `restore` the snapshot taken at `kv.n()` before anything is prefilled or sampled. All or nothing.
     fn exchange_kv(&mut self, kv: &mut KvCopy, live_n: usize) -> Result<(), CtxError>;
 }
 
-/// The tokenizer, shared between the connection threads (which render and tokenize prompts) and the engine thread. The
-/// engine factory fills it once the model is loaded, before `StaticState::set_loaded(true)`; the chat route refuses
-/// requests until then.
+/// The tokenizer, shared between the connection threads (which tokenize prompts) and the engine thread. The factory
+/// fills it once the model is loaded, before `StaticState::set_loaded(true)`; the chat route refuses requests until then.
 pub type SharedTokenizer = Arc<OnceLock<Tokenizer>>;
 
 // `Tokenizer` is plain data, so one is shared by every connection thread. This fails the build if a field stops being
@@ -249,7 +226,7 @@ impl Sampling {
 
     /// Temperature 0 (or under `sampler::GREEDY_BELOW`, where the softmax would overflow) decodes the argmax.
     pub fn greedy(&self) -> bool {
-        !(self.temp >= crate::sampler::GREEDY_BELOW)
+        self.temp.is_nan() || self.temp < crate::sampler::GREEDY_BELOW
     }
 }
 
@@ -284,8 +261,8 @@ pub fn argmax(v: &[f32]) -> u32 {
 
 /// Can a snapshot of `snap` (conv state, ring) byte lengths, with `logits` stored floats, be written back into an
 /// engine whose live buffers are `live` and whose vocabulary is `n_vocab`? `Engine::restore` copies the snapshot's
-/// length without looking at the target, and the ring is reallocated when the K/V cache grows, so a stale snapshot would
-/// write past the new buffer. Both lengths are compared, and a mismatch writes nothing.
+/// length without looking at the target, and the ring is reallocated when the K/V cache grows, so a stale snapshot
+/// would write past the new buffer. A mismatch writes nothing.
 pub fn check_restore(snap: (usize, usize), live: (usize, usize), logits: Option<usize>, n_vocab: usize) -> Result<(), CtxError> {
     if snap.0 != live.0 {
         return Err(CtxError::new(format!("snapshot conv state is {} bytes, the engine's is {}", snap.0, live.0)));
@@ -304,19 +281,15 @@ pub fn token_line(ids: &[u32]) -> String {
     ids.iter().map(u32::to_string).collect::<Vec<_>>().join(" ")
 }
 
-/// Append one request's generated ids to `path` as a line (see `token_log_ids`). The file is opened in append mode, so
-/// lines of earlier runs stay.
+/// Append one request's generated ids to `path` as a line (see `token_log_ids`).
 pub fn append_token_log(path: &str, ids: &[u32]) -> std::io::Result<()> {
     use std::io::Write;
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(f, "{}", token_line(ids))
 }
 
-/// The ids a token log line holds for a finished turn: every sampled token the output saw, in order, without the
-/// end-of-sampling token, in `serve-openai` and in `run --token-log` alike. `Session::generate` consumes that token
-/// before `on_token`, so `run`'s log never has it; the context may hold it (a greedy step already in flight feeds it) or
-/// not (a sampled one is never fed), and the line leaves it out either way, which makes it the same ids a client's next
-/// request carries back for this turn. `tokens` is `TurnTap::finish`'s record.
+/// The ids a token log line holds for a finished turn: the sampled tokens in order, without the end-of-sampling token,
+/// in `serve-openai` and `run --token-log` alike. `tokens` is `TurnTap::finish`'s record.
 pub fn token_log_ids(tokens: &[u32], stopped_on_eos: bool) -> &[u32] {
     if stopped_on_eos {
         &tokens[..tokens.len().saturating_sub(1)]
@@ -325,7 +298,6 @@ pub fn token_log_ids(tokens: &[u32], stopped_on_eos: bool) -> &[u32] {
     }
 }
 
-/// What a finished generation reports, for `RequestLine`.
 #[derive(Debug, Clone, Copy)]
 pub struct DecodeReport {
     pub prompt_secs: f64,
@@ -338,8 +310,8 @@ pub struct DecodeReport {
 }
 
 /// Sits between `Session::generate`'s `on_token` and the sink: records the ids, feeds the output parser, checks for a
-/// cancel before each token, and works out how the generation ended. `Session::generate` stops on the end-of-sampling
-/// token before it calls `on_token` for it, so `finish` adds that token from the count `generate` returns.
+/// cancel before each token, and works out how the generation ended. `generate` stops on the end-of-sampling token
+/// before calling `on_token` for it, so `finish` adds that token from the count `generate` returns.
 pub struct TurnTap<'a> {
     parser: OutputParser,
     sink: &'a mut dyn JobSink,
@@ -355,9 +327,8 @@ impl<'a> TurnTap<'a> {
         TurnTap { parser: OutputParser::new(sp), sink, decode, eos: sp.eos, tokens: Vec::new(), calls: 0, cancelled: false }
     }
 
-    /// The `on_token` closure body. The token is recorded first, whatever the answer, because the engine has already
-    /// sampled it and, in greedy mode, goes on to feed it: the context holds it, so the record must too. Returns false
-    /// when the client is gone, which stops `generate` at once.
+    /// The `on_token` closure body. The token is recorded first, whatever the answer: in greedy mode the engine goes on
+    /// to feed it. False when the client is gone, which stops `generate`.
     pub fn on_token(&mut self, t: u32) -> bool {
         self.calls += 1;
         self.tokens.push(t);
@@ -372,8 +343,7 @@ impl<'a> TurnTap<'a> {
         true
     }
 
-    /// True when `Session::generate`, which sampled `generated` tokens, stopped on the end-of-sampling token: it counted
-    /// one `on_token` never saw. The token is then the last of `finish`'s record.
+    /// True when `Session::generate` stopped on the end-of-sampling token, which it counted but `on_token` never saw.
     pub fn stopped_on_eos(&self, generated: usize) -> bool {
         generated > self.calls
     }
@@ -383,9 +353,9 @@ impl<'a> TurnTap<'a> {
         self.cancelled
     }
 
-    /// `generated` is what `Session::generate` returned: how many tokens it sampled. Returns every sampled token in
-    /// order, why the turn ended (`Stop` or `ToolCalls` after the end token, `Length` for the budget, the context room
-    /// or a cancel) and how many tool-call blocks of the reply were malformed.
+    /// `generated` is how many tokens `Session::generate` sampled. Returns every sampled token in order, why the turn
+    /// ended (`Stop` or `ToolCalls` after the end token, `Length` for the budget, the context room or a cancel) and how
+    /// many tool-call blocks of the reply were malformed.
     pub fn finish(mut self, generated: usize) -> (Vec<u32>, FinishReason, usize) {
         if generated > self.calls {
             self.tokens.push(self.eos);
@@ -401,7 +371,6 @@ impl<'a> TurnTap<'a> {
     }
 }
 
-/// What the decode step of a job reports to `run_job`.
 pub struct Decoded {
     /// How many tokens `Session::generate` sampled, the end-of-sampling token included.
     pub sampled: usize,
@@ -427,12 +396,10 @@ pub struct JobEnd {
 /// One job on a prefix cache and a context: prefix reuse under the context guard, the cancel checks, then `decode`, then
 /// the cache's `finish`. `RealEngine` and the tests share it.
 ///
-/// `fit(n_past, new_tokens)` is the guard (`Prompt::fit`), called once the plan is chosen and before the context is
-/// touched; its answer is the budget `decode` gets. `decode(ctx, first, budget, sink)` runs the generation from the
-/// context's first token and leaves the context at the position it reports. A client that left during the prefill gets
-/// no generation: the job ends as `Outcome::Cancelled` with the context holding what was fed, which the next request
-/// that starts with those tokens appends to. Errors are the guard's refusal (a 400) and an engine failure (a 500, after
-/// which the cache is empty).
+/// `fit` is `Prompt::fit` and its answer is the budget `decode(ctx, first, budget, sink)` gets; `decode` leaves the
+/// context at the position it reports. A client that left during the prefill gets no generation
+/// (`Outcome::Cancelled`). Errors are the guard's refusal (a 400) and an engine failure (a 500, after which the cache
+/// is empty).
 pub fn run_job<C: EngineContext>(
     cache: &mut PrefixCache<C::Snapshot>,
     ctx: &mut C,
@@ -490,8 +457,7 @@ pub fn run_job<C: EngineContext>(
 fn cancelled_in_prefill<S: SnapshotInfo>(cache: &PrefixCache<S>, prefix: PrefixReport, prompt_secs: f64, n_prompt: usize) -> JobEnd {
     let held = cache.committed().len();
     let report = DecodeReport { prompt_secs, decode_tokens: 0, decode_secs: 0.0, peak_ctx: held, finish: FinishReason::Length, malformed_calls: 0 };
-    // What the context already held and this request reused: a prefill cancelled halfway holds fewer tokens than the
-    // prompt, so `n_prompt - prefilled` would count tokens that were neither held nor fed.
+    // Not `n_prompt - prefilled`: a prefill cancelled halfway holds fewer tokens than the prompt.
     let summary = GenSummary { finish: FinishReason::Length, prompt_tokens: n_prompt, completion_tokens: 0, cached_tokens: prefix.cached_after_cancel(held) };
     JobEnd { summary, outcome: Outcome::Cancelled, prefix, report }
 }
@@ -518,9 +484,9 @@ impl SnapshotInfo for RealSnapshot {
 /// `Engine` + `Session` behind `EngineContext`. Dense fp16 K/V only: the caller loads the engine with
 /// `Engine::load_with(path, ctx, false)`.
 ///
-/// `n_past` is the number of tokens whose K/V the engine holds. `logits_at` is the position the engine's live logits
-/// belong to (`None` after `reset` or a `truncate` without a matching snapshot): `first_token` answers only when it
-/// equals `n_past`. A `Session` is built per call with `Session::resume`, so its pending token never outlives a job.
+/// `n_past` is the number of tokens whose K/V the engine holds. `logits_at` is the position the live logits belong to
+/// (`None` after `reset` or a `truncate` without a matching snapshot): `first_token` answers only when it equals
+/// `n_past`. A `Session` is built per call with `Session::resume`, so its pending token never outlives a job.
 pub struct EngineCtx {
     eng: Engine,
     tk: SharedTokenizer,
@@ -541,7 +507,6 @@ impl EngineCtx {
         self.n_past
     }
 
-    /// The position the engine's live logits belong to, `None` when they belong to none the context can name.
     pub fn logits_at(&self) -> Option<usize> {
         self.logits_at
     }
@@ -559,7 +524,6 @@ impl EngineCtx {
         (N_SLOT - n_swa) * 2 * NKV
     }
 
-    /// The rows `0..n` of every block, copied out of the cache.
     fn copy_rows(&self, n: usize) -> KvCopy {
         let (blocks, row, cap) = (self.kv_blocks(), HD * self.eng.kvb, self.eng.full_cap.get());
         let buf = self.eng.kv_full.borrow();
@@ -607,7 +571,6 @@ impl EngineContext for EngineCtx {
         let mut sess = Session::resume(&self.eng, self.tokenizer(), from);
         let done = sess.prefill_until(toks, cancelled);
         self.n_past = sess.n_past;
-        // The logits are those of the last position of the last chunk: there only when every token was fed.
         self.logits_at = done.next.map(|_| self.n_past);
         Ok(done.fed)
     }
@@ -718,7 +681,6 @@ pub struct RealEngine {
     cache: PrefixCache<RealSnapshot>,
     opts: RealOptions,
     next_id: u64,
-    /// Malformed tool-call blocks over every request served (`EngineStats::malformed_tool_calls`).
     malformed_total: usize,
     log: Box<dyn FnMut(&str)>,
 }
@@ -747,7 +709,6 @@ impl RealEngine {
         })
     }
 
-    /// Where the request lines go (the default is stderr).
     pub fn with_log(mut self, log: impl FnMut(&str) + 'static) -> Self {
         self.log = Box::new(log);
         self
@@ -761,8 +722,7 @@ impl RealEngine {
         &self.cache
     }
 
-    /// Forget what the context holds: the next request is a cold start. For tests that compare a reused prefix with a
-    /// fresh prefill on the same engine.
+    /// Forget what the context holds: the next request is a cold start.
     pub fn forget(&mut self) {
         self.cache.invalidate();
         self.cache.clear_parked();
@@ -817,8 +777,7 @@ impl EngineApi for RealEngine {
             let mut sess = Session::resume(eng, tk, ctx.n_past);
             let bytes = |t: u32| tk.decode_bytes(t);
             let mut tap = TurnTap::new(self.specials, sink, &bytes);
-            // `first` is the greedy token; sampled mode draws its own first token from the live logits inside
-            // `generate`. `max_tokens` counts thinking tokens, and `generate` always emits one token, so the floor is 1.
+            // `generate` always emits one token, so the floor is 1.
             let sampled = sess.generate(first, budget.max(1), &mut sampler, |t| tap.on_token(t));
             let (n_past, decode_secs) = (sess.n_past, sess.stats.gen_time.as_secs_f64());
             let cancelled = tap.was_cancelled();

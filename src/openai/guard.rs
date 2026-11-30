@@ -2,22 +2,12 @@
 //! `n <= max_ctx`, and the release profile aborts on a panic, so a request that does not fit must be refused. The guard
 //! runs twice: on the connection thread before any response byte (`check_fit(0, prompt_len, max_tokens, n_ctx)`; a
 //! failure is a plain `400 context_length_exceeded` and the job is never queued), and on the engine thread right before
-//! prefill (`Prompt::fit(n_past, new_tokens, max_ctx)` with the engine's real state; the `Err` ends the job as a 400 body
-//! or, once the stream is open, an SSE error frame).
+//! prefill (`Prompt::fit(n_past, new_tokens, max_ctx)`; the `Err` ends the job as a 400 body or, once the stream is
+//! open, an SSE error frame).
 //!
-//! A request fits when `n_past + new_tokens + max(max_tokens, 1) <= max_ctx`: the prompt plus `max_tokens` may fill the
-//! context exactly and one more token is refused (OpenAI's rule). The floor of 1 is deliberate: prefill returns one
-//! sampled token even for `max_tokens = 0`, and `... + 1 <= max_ctx` is what keeps both asserts out of reach.
-//!
-//! A request with neither `max_tokens` nor `max_completion_tokens` has no budget of its own: it gets
-//! `min(default_max_tokens, room)` with `room = max_ctx - prompt`, and only a prompt with no room for one token is
-//! refused. A named `max_tokens` is never clamped. `Prompt::clamp` says which kind of budget the job has.
-//!
-//! The engine's check counts what it will feed, not the whole prompt: `n_past` is the position the context is at once
-//! prefix reuse has applied its plan (a checkpoint's position after a rollback, 0 after a cold start or a full
-//! re-prefill, the committed length for an append or an identical request) and `new_tokens` is the suffix after it. The
-//! suffix may be empty: the check still runs, since the first token has to fit. `fit` returns the budget to generate
-//! under.
+//! A request fits when `n_past + new_tokens + max(max_tokens, 1) <= max_ctx`: the prompt plus `max_tokens` may fill
+//! the context exactly and one more token is refused (OpenAI's rule). The floor of 1 is deliberate: prefill returns one
+//! sampled token even for `max_tokens = 0`.
 
 use super::request::{ApiError, ChatRequest};
 
@@ -28,11 +18,11 @@ pub struct Prompt {
     pub ids: Vec<u32>,
     /// The request's `max_tokens` when it named one; otherwise `min(server default, room left after the prompt)`.
     pub max_tokens: usize,
-    /// True when the client named no budget: the engine may lower `max_tokens` to the room it has itself (`fit`).
-    /// False when the client named one: it is checked as it stands and never lowered.
+    /// True when the client named no budget: `fit` lowers `max_tokens` to the room left and refuses only a prompt with
+    /// no room for one token. A named budget is checked as it stands and never lowered.
     pub clamp: bool,
-    /// How many of the first `ids` are the head of the prompt, the tool declaration every conversation of a client that
-    /// sends the same tools shares; 0 when the prompt has none. The prefix cache pins a snapshot at its end.
+    /// How many of the first `ids` are the head of the prompt, the tool declaration every conversation of a client
+    /// shares; 0 for none. The prefix cache pins a snapshot at its end.
     pub head: usize,
 }
 
@@ -55,10 +45,9 @@ impl Prompt {
         self
     }
 
-    /// The engine's check, right before prefill: `n_past` tokens are in the context and `new_tokens` more are about to
-    /// be fed (what prefix reuse leaves, not the whole prompt; may be 0). Returns the budget to generate under: a
-    /// client-named budget unchanged or refused (`check_fit`), a defaulted one lowered to the room left and refused only
-    /// when there is none.
+    /// The engine's check, right before prefill: the context is at `n_past` once prefix reuse has applied its plan and
+    /// `new_tokens`, the suffix after it, are about to be fed. The suffix may be empty; the first token still has to
+    /// fit. Returns the budget to generate under.
     pub fn fit(&self, n_past: usize, new_tokens: usize, max_ctx: usize) -> Result<usize, ApiError> {
         if !self.clamp {
             return check_fit(n_past, new_tokens, self.max_tokens, max_ctx).map(|()| self.max_tokens);
