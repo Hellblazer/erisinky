@@ -32,6 +32,8 @@ commands:
   bench             greedy prefill + decode benchmark
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
+  binv --ref P      batch invariance: prefill P.tokens split at each INK_SPLITS point (default 0,1,5,16,23,100,1001; points at or past the
+                    prompt length are skipped with a note) and require identical final logits
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
 
 options:
@@ -395,13 +397,34 @@ fn check(o: &Opts) {
     }
 }
 
+/// binv's default split points (INK_SPLITS overrides)
+const DEFAULT_SPLITS: &str = "0,1,5,16,23,100,1001";
+
+/// The split points binv can run on a prompt of `len` tokens: `spec` is a comma-separated list. A split at k prefills
+/// `toks[..k]` and then `toks[k..]`, so k must be below `len` (the second prefill needs at least one token); the others are
+/// skipped, each with a note. Garbage in the list, or nothing left to run, is an error.
+fn plan_splits(spec: &str, len: usize) -> Result<(Vec<usize>, Vec<String>), String> {
+    let mut run = Vec::new();
+    let mut notes = Vec::new();
+    for v in spec.split(',') {
+        let k: usize = v.trim().parse().map_err(|_| format!("INK_SPLITS={spec:?}: {v:?} is not a token count (a comma-separated list such as 0,1,5,16)"))?;
+        if k < len { run.push(k); } else { notes.push(format!("split {k} skipped: the prompt has only {len} tokens, so nothing would follow the split")); }
+    }
+    if run.is_empty() { return Err(format!("INK_SPLITS={spec:?} leaves no split to run on a {len}-token prompt")); }
+    Ok((run, notes))
+}
+
 /// dev: batch invariance. Prefill the same tokens split at different points and hash the final logits: the hashes must be
 /// equal, since a split moves every later token to a different batch, tile slot and set of neighbours.
 fn binv(o: &Opts) {
+    let toks: Vec<u32> = std::fs::read_to_string(format!("{}.tokens", o.reference)).unwrap_or_else(|e| {
+        eprintln!("[inkling] error: binv --ref P reads P.tokens (a prefix, as check does; got {:?}): {e}", o.reference); std::process::exit(2)
+    }).lines().map(|l| l.trim().parse().unwrap()).collect();
+    let spec = std::env::var("INK_SPLITS").unwrap_or(DEFAULT_SPLITS.into());
+    let (splits, notes) = plan_splits(&spec, toks.len()).unwrap_or_else(|e| { eprintln!("[inkling] error: {e}"); std::process::exit(2) });
+    for n in &notes { eprintln!("[inkling] note: {n}"); }
     let eng = Engine::load(&o.model, o.ctx);
     let tk = Tokenizer::load(&eng.g);
-    let toks: Vec<u32> = std::fs::read_to_string(&o.reference).expect("--ref FILE.tokens").lines().map(|l| l.trim().parse().unwrap()).collect();
-    let splits: Vec<usize> = std::env::var("INK_SPLITS").unwrap_or("0,1,5,16,23,100,1001".into()).split(',').map(|v| v.parse().unwrap()).collect();
     let mut first = None;
     let mut base: Vec<f32> = Vec::new();
     let mut ok = true;
@@ -1278,6 +1301,30 @@ mod tests {
         let mut v = vec!["serve-openai"];
         v.extend_from_slice(args);
         parse_args(&v).map(|(c, o)| { assert_eq!(c, "serve-openai"); o })
+    }
+
+    #[test]
+    fn plan_splits_skips_points_the_prompt_is_too_short_for() {
+        // the default list on a 61-token prompt: 100 and 1001 are past the end
+        let (run, notes) = plan_splits(DEFAULT_SPLITS, 61).unwrap();
+        assert_eq!(run, vec![0, 1, 5, 16, 23]);
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].contains("split 100") && notes[0].contains("61 tokens"), "{notes:?}");
+        // a split at exactly the length leaves an empty second prefill: skipped, one below it runs
+        let (run, notes) = plan_splits("0,60,61", 61).unwrap();
+        assert_eq!((run, notes.len()), (vec![0, 60], 1));
+        // a long prompt skips nothing
+        let (run, notes) = plan_splits(DEFAULT_SPLITS, 2403).unwrap();
+        assert_eq!((run.len(), notes.len()), (7, 0));
+    }
+
+    #[test]
+    fn plan_splits_reports_garbage_and_an_empty_plan_as_errors() {
+        assert!(plan_splits("0,x,5", 100).unwrap_err().contains("INK_SPLITS"));
+        assert!(plan_splits("", 100).is_err());
+        assert!(plan_splits("-1", 100).is_err());
+        assert!(plan_splits("5,6", 3).unwrap_err().contains("no split to run"));
+        assert!(plan_splits("0", 0).is_err(), "an empty prompt has no split");
     }
 
     #[test]
