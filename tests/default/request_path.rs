@@ -3,20 +3,11 @@
 //! Every G1a fixture and every captured qwen-code request body must render, and the text must equal what the
 //! G1a reference mapper (`common::reference_*`, no request parser) gives the renderer for the same JSON.
 
-mod common;
-
-use common::{body_of, g1a_direct_fixtures, g1a_fixtures, reference_input, CAPTURES};
+use crate::common::{body_of, g1a_direct_fixtures, g1a_fixtures, reference_input, with_model, CAPTURES};
 use inkling::json::{parse_json, JVal};
 use inkling::openai::convert::{effort, render_input};
 use inkling::openai::render::{render_chat, segments_text};
 use inkling::openai::request::parse_chat_request;
-
-/// The G1a fixtures keep only `messages`, `tools` and `reasoning_effort` (their README); a request needs a
-/// `model`, so one is spliced in as the first member.
-fn with_model(body: &str) -> String {
-    let rest = body.trim_start().strip_prefix('{').expect("fixture is an object");
-    format!("{{\"model\": \"inkling\", {rest}")
-}
 
 /// One body through both paths; returns the rendered text, or the refusal message when both refuse.
 fn check_body(name: &str, body: &str) -> Result<String, String> {

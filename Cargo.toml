@@ -18,6 +18,16 @@ test-inject = []
 # Test doubles (`openai::testing`) and `Specials::INKLING`, for the integration tests.
 testing = []
 
+# Two test binaries, so the crate is linked (fat LTO) twice and not once per file: `default` (no model) and `model` (every test
+# that loads the GGUF; all ignored). See tests/default/main.rs and tests/model/main.rs.
+[[test]]
+name = "default"
+path = "tests/default/main.rs"
+
+[[test]]
+name = "model"
+path = "tests/model/main.rs"
+
 [dev-dependencies]
 inkling = { path = ".", features = ["testing"] }
 

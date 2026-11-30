@@ -1,11 +1,7 @@
 //! Weights split across several Metal buffers give the same output as one buffer. The real
 //! trigger is a device whose `maxBufferLength` is smaller than the model (13.3 GiB on a 24 GB M5 Pro against 16.3 GiB);
 //! `INK_WEIGHT_CHUNK_GIB` lowers the limit on any device, so a laptop with a larger limit can exercise the same code.
-//! Needs the GGUF and the Metal GPU, so it is ignored:
-//!
-//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo +1.95.0 test --release --locked --test weight_chunks -- --ignored --test-threads=1 --nocapture
-//!
-//! It runs the built `inkling` binary, one process at a time (an engine holds the 16.3 GiB model; this is a single test
+//! The test runs the built `inkling` binary, one process at a time (an engine holds the 16.3 GiB model; this is a single test
 //! function so that the harness cannot run two of them at once), unsplit and then at two chunk limits, and compares the 256
 //! greedy tokens of `inkling run --greedy -n 256 --token-log`, unsplit against split. A run that did not split (the override
 //! ignored, or a limit larger than the file) fails the test, as does a comparison over fewer than 200 tokens, so it cannot
@@ -19,10 +15,9 @@
 //! different number of buffers and the same tokens. `INK_TEST_BASE_CHUNK_GIB=13` makes the default run split on any
 //! device, which is how that branch is run on a laptop with room for the whole file. The batch, 256K and multistream
 //! paths are not run split: `bench-batch` and the 256K pool need the M5 tensor path, so their chunked runs would be
-//! `m5_` tests.
+//! M5-only tests.
 
-mod common;
-
+use crate::common::gguf;
 use std::process::Command;
 
 struct Out {
@@ -66,9 +61,9 @@ impl Drop for TempDir {
 }
 
 #[test]
-#[ignore = "needs the Inkling-2-Mini GGUF (INKLING_GGUF=<path>) and the Metal GPU; run with --ignored"]
+#[ignore = "needs INKLING_GGUF and Metal"]
 fn weights_in_several_buffers_match_one_buffer_token_for_token() {
-    let model = common::gguf();
+    let model = gguf();
     let dir = TempDir(std::env::temp_dir().join(format!("inkling-weight-chunks-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
 

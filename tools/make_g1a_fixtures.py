@@ -18,8 +18,8 @@ appears.
 
 Usage: python3 tools/make_g1a_fixtures.py [--check]
 
---check regenerates into a scratch directory and exits non-zero if any file under
-tests/fixtures/g1a or tests/fixtures/g1a-direct (README.md included) differs from what is
+--check regenerates into a scratch directory, starting from the hand-written files (HAND_FILES) only, and exits
+non-zero if any file under tests/fixtures/g1a or tests/fixtures/g1a-direct (README.md included) differs from what is
 committed, or is missing or extra. It changes nothing in the tree.
 """
 import copy
@@ -44,6 +44,11 @@ RUNS = {
 }
 CORE_TOOLS = ("read_file", "edit", "run_shell_command")
 FORBIDDEN = ["SanHell", "hal.hildebrand", "hellblazer@", "sk-", "Bearer", "qwentescence"]
+# The README is prose about this repo, so it also names no path on a machine; the fixtures quote captured sessions, which do.
+README_FORBIDDEN = FORBIDDEN + ["/Volumes/", "/Users/", "/home/"]
+# Files in tests/fixtures/g1a that the generator does not write: the README's hand-written tail is read back, and T is the
+# template extracted from the GGUF. --check starts from these two and treats any other file there as extra.
+HAND_FILES = ["README.md", "chat-template-T.jinja"]
 EFFORTS = ["none", "low", "medium", "high", "xhigh"]
 
 CATEGORIES = [
@@ -1120,7 +1125,7 @@ def generate():
     tail_at = old.read_text(encoding="utf-8").find("\n## Reference render and token compare") if old.exists() else -1
     tail = old.read_text(encoding="utf-8")[tail_at:] if tail_at >= 0 else ""
     readme = "\n".join(L) + tail
-    for bad in FORBIDDEN:   # the hand-written tail too: it once carried this machine's paths
+    for bad in README_FORBIDDEN:   # the hand-written tail too
         if bad in readme:
             problems.append(f"README.md: contains {bad!r}")
     (OUT / "README.md").write_text(readme, encoding="utf-8")
@@ -1161,7 +1166,9 @@ def main(argv):
     scratch = Path(tempfile.mkdtemp(prefix="g1a-check-"))
     try:
         OUT, OUT_DIRECT = scratch / OUT.name, scratch / OUT_DIRECT.name
-        shutil.copytree(committed[0], OUT)   # the README's hand-written tail is input, as in a normal run
+        OUT.mkdir()
+        for name in HAND_FILES:
+            shutil.copy(committed[0] / name, OUT / name)
         rc = generate()
         diffs = differences(committed, (OUT, OUT_DIRECT))
     finally:

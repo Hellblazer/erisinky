@@ -5,13 +5,11 @@
 //! T gives it.
 //!
 //! The mapping (fixture JSON -> `render::Message`) is `common::reference_*`; the request
-//! parser's typed structs have to reproduce it (`tests/openai_request_path.rs`).
+//! parser's typed structs have to reproduce it (`request_path.rs`).
 //!
 //! Set `G1A_DUMP_DIR` to also write each rendered text to `<dir>/<fixture>.txt`.
 
-mod common;
-
-use common::{g1a_direct_fixtures, g1a_fixtures, reference_effort as effort, reference_message as message, reference_tool as tool};
+use crate::common::{g1a_direct_fixtures, g1a_fixtures, reference_effort as effort, reference_message as message, reference_tool as tool};
 use inkling::json::JVal;
 use inkling::openai::render::{render_chat, render_segments, segments_text, Content, Message, Role, Segment, ToolSpec};
 use std::fs;

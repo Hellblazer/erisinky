@@ -1,11 +1,9 @@
-//! The context-length guard with the real vocab (ignored; the command is in `tests/common/mod.rs`): one tokenizer shared by the connection threads, the counted length
+//! The context-length guard with the real vocab: one tokenizer shared by the connection threads, the counted length
 //! equal to the length the engine is handed, and the 400 for a prompt that cannot fit. Everything that needs no
 //! vocab is in `src/openai/guard.rs` and `src/openai/server.rs`. The `Engine` is never loaded: a `FakeEngine`
 //! stands in for it.
 
-mod common;
-
-use inkling::gguf::Gguf;
+use crate::common::tokenizer;
 use inkling::openai::convert::{prompt_tokens, render_input};
 use inkling::openai::engine_api::{ServerPrompts, SharedTokenizer};
 use inkling::openai::guard::PromptTokens;
@@ -13,17 +11,10 @@ use inkling::openai::render::segments_text;
 use inkling::openai::testing::FakeEngine;
 use inkling::openai::request::parse_chat_request;
 use inkling::openai::server::{spawn, ServerConfig, StaticState};
-use inkling::tokenizer::Tokenizer;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-
-fn tokenizer() -> Tokenizer {
-    let p = common::gguf();
-    let g = Gguf::open(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
-    Tokenizer::load(&g)
-}
 
 fn body(content: &str, max_tokens: usize) -> String {
     let content = content.replace('\\', "\\\\").replace('"', "\\\"");
@@ -64,7 +55,7 @@ fn serve(tk: &SharedTokenizer, n_ctx: usize, engine: Arc<FakeEngine>) -> inkling
 }
 
 #[test]
-#[ignore = "needs INKLING_GGUF=<path to an Inkling-2-Mini gguf>"]
+#[ignore = "needs INKLING_GGUF"]
 fn one_shared_tokenizer_gives_every_connection_thread_the_same_ids_as_prompt_tokens() {
     let tk = shared_tokenizer();
     let reqs: Vec<_> = ["hello world", "<|end_message|> not a control token here", "naïve café 日本語 \u{1F600}"]
@@ -91,7 +82,7 @@ fn one_shared_tokenizer_gives_every_connection_thread_the_same_ids_as_prompt_tok
 }
 
 #[test]
-#[ignore = "needs INKLING_GGUF=<path to an Inkling-2-Mini gguf>"]
+#[ignore = "needs INKLING_GGUF"]
 fn the_counted_length_is_what_the_engine_is_handed_and_the_limit_is_exact_with_the_real_vocab() {
     let tk = shared_tokenizer();
     // a control literal in a message body: template segments parse specials, bodies do not, so counting the whole
@@ -118,22 +109,19 @@ fn the_counted_length_is_what_the_engine_is_handed_and_the_limit_is_exact_with_t
 }
 
 #[test]
-#[ignore = "needs INKLING_GGUF=<path to an Inkling-2-Mini gguf>"]
-fn a_prompt_longer_than_the_131072_context_is_a_400_and_the_time_it_took_is_reported() {
+#[ignore = "needs INKLING_GGUF"]
+fn a_prompt_longer_than_the_131072_context_is_a_400_without_reaching_the_engine_and_in_good_time() {
     let tk = shared_tokenizer();
     let engine = Arc::new(FakeEngine::new(Duration::ZERO));
     let srv = serve(&tk, 131072, engine.clone());
     let content = "alpha beta gamma delta ".repeat(40_000); // ~920 KB, well over 131072 tokens
-    let b = body(&content, 1);
     let t0 = Instant::now();
-    let (status, resp) = post(srv.local_addr(), &b);
+    let (status, resp) = post(srv.local_addr(), &body(&content, 1));
     let took = t0.elapsed();
-    eprintln!("overflow prompt of {} body bytes: {} tokens counted, answered {status} in {took:?}", b.len(), {
-        let r = parse_chat_request(b.as_bytes()).unwrap();
-        prompt_tokens(tk.get().unwrap(), &r, None).unwrap().0.len()
-    });
     assert_eq!(status, 400, "{resp}");
     assert!(resp.contains(r#""code":"context_length_exceeded""#), "{resp}");
     assert_eq!(engine.entered(), 0);
+    // tokenizing and refusing 920 KB takes milliseconds; the bound only catches a scan that goes quadratic
+    assert!(took < Duration::from_secs(5), "the refusal took {took:?}");
     srv.shutdown();
 }

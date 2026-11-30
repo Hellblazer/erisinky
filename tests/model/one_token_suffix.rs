@@ -1,25 +1,17 @@
-//! A request whose new suffix is exactly one token, on the serve path (bead und7, upstream PR #2): the logits after
-//! `PrefixCache::prepare` must be the logits of a cold prefill of the same tokens, bit for bit. A one-token prefill
-//! batch used to run the decode mix kernel on batch-layout jobs and gave wrong, run-to-run varying logits.
+//! A request whose new suffix is exactly one token, on the serve path: the logits after `PrefixCache::prepare` must be
+//! the logits of a cold prefill of the same tokens, bit for bit. A one-token prefill batch used to run the decode mix
+//! kernel on batch-layout jobs and gave wrong, run-to-run varying logits.
 //!
 //! The FakeContext-level half is in `src/openai/prefix.rs` (`a_restore_with_exactly_one_token_left_is_a_one_token_prefill`).
 //! This is the real-engine half, once per prefill path: the default (the fp16 tensor path where the GPU has it: M5
-//! quad layout, M1-M4 pair layout) and the fallback (`INK_NO_HGEMM`'s path, `Engine::load_opts(.., false)`). It needs
-//! the GGUF and Metal, so it is ignored:
-//!
-//!     INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf> cargo test --release --locked --test openai_one_token_suffix -- --ignored --test-threads=1
-//!
-//! One engine is about 16 GiB: `pgrep -fl 'inkling '` must show nothing else, and the two tests run one at a time
-//! (`--test-threads=1`).
+//! quad layout, M1-M4 pair layout) and the fallback (`INK_NO_HGEMM`'s path, `Engine::load_opts(.., false)`).
 
-mod common;
-
+use crate::common::gguf;
+use crate::rig::engine_ctx;
 use inkling::engine::Engine;
-use inkling::openai::engine_api::{EngineContext, EngineCtx, RealSnapshot, SharedTokenizer};
-use inkling::openai::testing::prepare_plain;
+use inkling::openai::engine_api::{EngineContext, RealSnapshot};
 use inkling::openai::prefix::{LogitsSource, PrefixCache};
-use inkling::tokenizer::Tokenizer;
-use std::sync::{Arc, OnceLock};
+use inkling::openai::testing::prepare_plain;
 
 const N: usize = 300;
 
@@ -29,25 +21,22 @@ fn bits(v: &[f32]) -> (u64, usize) {
 }
 
 #[test]
-#[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf> and Metal"]
+#[ignore = "needs INKLING_GGUF and Metal"]
 fn a_one_token_suffix_after_an_append_or_a_restore_gives_a_cold_prefills_logits() {
     one_token_suffix(true);
 }
 
 #[test]
-#[ignore = "needs INKLING_GGUF=<path to the Inkling-2-Mini gguf> and Metal"]
+#[ignore = "needs INKLING_GGUF and Metal"]
 fn a_one_token_suffix_on_the_fallback_prefill_gives_a_cold_prefills_logits() {
     one_token_suffix(false);
 }
 
 fn one_token_suffix(allow_hgemm: bool) {
-    let path = common::gguf();
-    let eng = Engine::load_opts(&path, 4096, false, allow_hgemm);
+    let eng = Engine::load_opts(&gguf(), 4096, false, allow_hgemm);
     if !allow_hgemm { assert!(!eng.hgemm(), "load_opts(.., false) must leave the fp16 tensor prefill off"); }
     eprintln!("prefill path: {}", if eng.hgemm() { "fp16 tensor" } else { "fallback" });
-    let tk: SharedTokenizer = Arc::new(OnceLock::new());
-    let _ = tk.set(Tokenizer::load(&eng.g));
-    let mut ctx = EngineCtx::new(eng, tk);
+    let mut ctx = engine_ctx(eng);
     let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/ref/long.tokens")).unwrap();
     let toks: Vec<u32> = file.lines().take(N).map(|l| l.trim().parse().unwrap()).collect();
     assert_eq!(toks.len(), N);

@@ -10,7 +10,7 @@
 //! * `request` (default; `tests/fixtures/g1a`): the Rust side renders through the path the server uses:
 //!   `parse_chat_request` -> `convert::render_input`, not the
 //!   test-only mapper. The G1a fixtures keep only `messages`, `tools` and `reasoning_effort` (no `model`), so
-//!   `"model":"inkling"` is spliced in as the first member, as `tests/openai_request_path.rs` does.
+//!   `"model":"inkling"` is spliced in as the first member, as `tests/default/request_path.rs` does.
 //! * `direct` (`tests/fixtures/g1a-direct`): the constructs the request layer refuses (image and audio parts,
 //!   string and untyped parts, numeric effort, a call with no id, falsy argument forms). The fixture JSON goes
 //!   through `tests/common`'s reference mapper straight to `render_segments`, with no request parser.
@@ -42,6 +42,8 @@
 #[path = "../tests/common/mod.rs"]
 mod common;
 
+use common::{text_of, with_model};
+
 use inkling::gguf::Gguf;
 use inkling::json::{parse_json, JVal};
 use inkling::openai::render::render_segments;
@@ -54,16 +56,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const WINDOW: usize = 6;
-
-fn with_model(body: &str) -> String {
-    let rest = body.trim_start().strip_prefix('{').expect("fixture is a JSON object");
-    format!("{{\"model\": \"inkling\", {rest}")
-}
-
-fn text_of(tk: &Tokenizer, ids: &[u32]) -> String {
-    let bytes: Vec<u8> = ids.iter().flat_map(|&i| tk.decode_bytes(i)).collect();
-    String::from_utf8_lossy(&bytes).into_owned()
-}
 
 fn window(tk: &Tokenizer, ids: &[u32], at: usize) -> String {
     let lo = at.saturating_sub(WINDOW);
