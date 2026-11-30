@@ -85,6 +85,8 @@ struct Opts {
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
     host: String, model_name: String, token_log: Option<String>, park_bytes: usize, pin_head: bool, kv8: bool, kv_disk: bool, ctx_set: bool, ctx_arg: usize, effort_set: bool,
+    /// `--effort` and `--host` as `serve-openai` validated them at parse time (`serve_openai_opts`)
+    serve_effort: f64, serve_host: std::net::IpAddr,
     /// flags only `run`, `chat` and the like act on, in the order given; `serve-openai` refuses them
     run_only: Vec<String>,
 }
@@ -131,7 +133,7 @@ fn parse_from(args: impl IntoIterator<Item = String>, home: &str) -> Result<Pars
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
                        policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64,
                        host: "127.0.0.1".into(), model_name: "inkling-2-mini".into(), token_log: None, park_bytes: SERVE_OPENAI_PARK_BYTES, pin_head: true, kv8: false, kv_disk: false,
-                       ctx_set: false, ctx_arg: 0, effort_set: false, run_only: Vec::new() };
+                       ctx_set: false, ctx_arg: 0, effort_set: false, serve_effort: 0.9, serve_host: std::net::Ipv4Addr::LOCALHOST.into(), run_only: Vec::new() };
     while let Some(a) = args.next() {
         let mut v = || args.next().ok_or_else(|| format!("missing value for {a}"));
         fn num<T: std::str::FromStr>(a: &str, s: String) -> Result<T, String> { s.parse().map_err(|_| format!("{a}: cannot read {s:?} as a number")) }
@@ -209,8 +211,8 @@ fn serve_openai_opts(o: &mut Opts) -> Result<(), String> {
         return Err(format!("serve-openai: --ctx {} is outside 64..={} (the dense fp16 K/V cache has 32-bit offsets; the value is rounded up to a multiple of 64)", o.ctx_arg, engine::max_dense_ctx()));
     }
     if !o.effort_set { o.effort = SERVE_OPENAI_EFFORT.into(); }
-    convert::parse_effort_flag(&o.effort)?;
-    o.host.parse::<std::net::IpAddr>().map_err(|_| format!("--host {:?}: not an IP address", o.host))?;
+    o.serve_effort = convert::parse_effort_flag(&o.effort)?;
+    o.serve_host = o.host.parse().map_err(|_| format!("--host {:?}: not an IP address", o.host))?;
     if o.model_name.is_empty() { return Err("--model-name must not be empty".into()); }
     Ok(())
 }
@@ -1291,9 +1293,9 @@ fn run_serve_openai(o: &Opts) {
     if let Err(e) = check_model_file(&o.model) { eprintln!("[inkling] error: {e}"); std::process::exit(1) }
     if let Err(e) = check_chat_template(&o.model) { eprintln!("[inkling] error: {e}"); std::process::exit(1) }
     let w = wire(&LaunchOptions {
-        model: o.model.clone(), model_name: o.model_name.clone(), ctx: o.ctx, effort: o.effort.clone(), host: o.host.clone(),
+        model: o.model.clone(), model_name: o.model_name.clone(), ctx: o.ctx, effort: o.serve_effort, host: o.serve_host,
         port: o.port, token_log: o.token_log.clone(), seed: o.seed, park_bytes: o.park_bytes, pin_head: o.pin_head,
-    }).unwrap_or_else(|e| { eprintln!("[inkling] error: {e}"); std::process::exit(2) });
+    });
     let (model, ctx, loaded, tk, real_opts) = (o.model.clone(), o.ctx, w.state.clone(), w.tk.clone(), w.real);
     let server = openai_server::spawn_with(w.cfg, w.state, w.prompts, move || {
         let t0 = std::time::Instant::now();

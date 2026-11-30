@@ -3,7 +3,6 @@
 //! listener config (`--host`, `--port`). It lives here, not in `main.rs`, so a test can check that each flag reaches
 //! the part that acts on it; `main.rs` only loads the model and starts the threads.
 
-use super::convert;
 use super::engine_api::{RealOptions, ServerPrompts, SharedTokenizer};
 use super::render;
 use super::server::{ServerConfig, StaticState};
@@ -16,8 +15,9 @@ pub struct LaunchOptions {
     pub model: String,
     pub model_name: String,
     pub ctx: usize,
-    pub effort: String,
-    pub host: String,
+    /// The `--effort` default as a number (`convert::parse_effort_flag`).
+    pub effort: f64,
+    pub host: IpAddr,
     pub port: u16,
     pub token_log: Option<String>,
     pub seed: u64,
@@ -69,7 +69,7 @@ pub fn check_template_hash(template: Option<&str>, expected: &str) -> Result<(),
             "the GGUF has no string `tokenizer.chat_template`; serve-openai renders only the chat template G1a validated (template T, sha256 {expected})"
         ));
     };
-    let got = crate::sha256::sha256_hex(t.as_bytes());
+    let got = super::sha256::sha256_hex(t.as_bytes());
     if got == expected {
         return Ok(());
     }
@@ -97,17 +97,15 @@ fn check_chat_template_against(path: &str, expected: &str) -> Result<(), String>
     check_template_hash(t, expected).map_err(|e| format!("model {path}: {e}"))
 }
 
-/// Build the wiring. Errors are the flag mistakes `main.rs` already reports at parse time, repeated here so the
-/// function is safe on its own.
-pub fn wire(o: &LaunchOptions) -> Result<Wiring, String> {
-    let effort = convert::parse_effort_flag(&o.effort)?;
-    let host: IpAddr = o.host.parse().map_err(|_| format!("--host {:?}: not an IP address", o.host))?;
+/// Build the wiring from flags that `main.rs` has already validated and parsed.
+pub fn wire(o: &LaunchOptions) -> Wiring {
+    let effort = o.effort;
     let tk: SharedTokenizer = Arc::new(OnceLock::new());
     let state = Arc::new(StaticState::new(&o.model_name, o.ctx, &render::format_effort(effort)));
     let prompts = Arc::new(ServerPrompts { tk: tk.clone(), default_effort: Some(effort) });
-    let cfg = ServerConfig { bind: SocketAddr::new(host, o.port), ..ServerConfig::default() };
+    let cfg = ServerConfig { bind: SocketAddr::new(o.host, o.port), ..ServerConfig::default() };
     let real = RealOptions { token_log: o.token_log.clone(), seed: o.seed, park_bytes: o.park_bytes, pin_head: o.pin_head };
-    Ok(Wiring { cfg, state, prompts, tk, real, effort })
+    Wiring { cfg, state, prompts, tk, real, effort }
 }
 
 /// The line printed once the listener is bound. It shows the address the socket really has, so `--port 0` (a free port
@@ -126,6 +124,7 @@ pub fn host_warning(ip: IpAddr) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::openai::convert;
     use crate::openai::request::parse_chat_request;
 
     fn opts() -> LaunchOptions {
@@ -133,8 +132,8 @@ mod tests {
             model: "/m.gguf".into(),
             model_name: "inkling-2-mini".into(),
             ctx: 131072,
-            effort: "0.9".into(),
-            host: "127.0.0.1".into(),
+            effort: 0.9,
+            host: "127.0.0.1".parse().unwrap(),
             port: 8765,
             token_log: None,
             seed: 5,
@@ -156,21 +155,21 @@ mod tests {
 
     #[test]
     fn the_effort_flag_is_the_default_effort_line_of_the_prompt() {
-        let w = wire(&LaunchOptions { effort: "0.1".into(), ..opts() }).unwrap();
+        let w = wire(&LaunchOptions { effort: 0.1, ..opts() });
         let text = prompt_text(&w, &req(""));
         assert!(text.contains("Thinking effort level: 0.1"), "{text}");
         assert!(!text.contains("Thinking effort level: 0.9"), "{text}");
         // a named level reaches the prompt as its number
-        let w = wire(&LaunchOptions { effort: "low".into(), ..opts() }).unwrap();
+        let w = wire(&LaunchOptions { effort: convert::parse_effort_flag("low").unwrap(), ..opts() });
         assert!(prompt_text(&w, &req("")).contains("Thinking effort level: 0.2"));
         // with no flag the server default is 0.9 (main.rs)
-        let w = wire(&opts()).unwrap();
+        let w = wire(&opts());
         assert!(prompt_text(&w, &req("")).contains("Thinking effort level: 0.9"));
     }
 
     #[test]
     fn a_requests_own_effort_wins_over_the_flag() {
-        let w = wire(&LaunchOptions { effort: "0.1".into(), ..opts() }).unwrap();
+        let w = wire(&LaunchOptions { effort: 0.1, ..opts() });
         let text = prompt_text(&w, &req(r#","reasoning_effort":"high""#));
         assert!(text.contains("Thinking effort level: 0.9"), "{text}");
         assert!(!text.contains("Thinking effort level: 0.1"), "{text}");
@@ -178,24 +177,18 @@ mod tests {
 
     #[test]
     fn the_flags_reach_the_state_the_engine_options_and_the_listener() {
-        let w = wire(&LaunchOptions { token_log: Some("/t.log".into()), host: "0.0.0.0".into(), port: 9100, model_name: "x".into(), ctx: 65024, effort: "low".into(), ..opts() }).unwrap();
+        let w = wire(&LaunchOptions { token_log: Some("/t.log".into()), host: "0.0.0.0".parse().unwrap(), port: 9100, model_name: "x".into(), ctx: 65024, effort: 0.2, ..opts() });
         assert_eq!(w.real.token_log.as_deref(), Some("/t.log"));
         assert_eq!(w.real.seed, 5);
         assert_eq!(w.real.park_bytes, 4 << 30);
         assert!(w.real.pin_head);
-        assert!(!wire(&LaunchOptions { pin_head: false, ..opts() }).unwrap().real.pin_head);
-        assert_eq!(wire(&LaunchOptions { park_bytes: 0, ..opts() }).unwrap().real.park_bytes, 0, "0 is how parking is turned off");
+        assert!(!wire(&LaunchOptions { pin_head: false, ..opts() }).real.pin_head);
+        assert_eq!(wire(&LaunchOptions { park_bytes: 0, ..opts() }).real.park_bytes, 0, "0 is how parking is turned off");
         assert_eq!(w.cfg.bind, "0.0.0.0:9100".parse().unwrap());
         assert_eq!((w.state.model.as_str(), w.state.n_ctx, w.state.effort.as_str()), ("x", 65024, "0.2"));
         assert_eq!(w.effort, 0.2);
-        assert_eq!(wire(&opts()).unwrap().real.token_log, None);
+        assert_eq!(wire(&opts()).real.token_log, None);
         assert!(w.tk.get().is_none(), "the tokenizer is filled by the engine factory, not by wiring");
-    }
-
-    #[test]
-    fn a_bad_flag_is_an_error_not_a_panic() {
-        assert!(wire(&LaunchOptions { effort: "extreme".into(), ..opts() }).err().unwrap().contains("--effort"));
-        assert!(wire(&LaunchOptions { host: "localhost".into(), ..opts() }).err().unwrap().contains("--host"));
     }
 
     #[test]
@@ -253,10 +246,10 @@ mod tests {
 
     #[test]
     fn the_template_hash_is_checked_and_a_refusal_names_both_hashes() {
-        let h = crate::sha256::sha256_hex(b"template");
+        let h = crate::openai::sha256::sha256_hex(b"template");
         assert_eq!(check_template_hash(Some("template"), &h), Ok(()));
         let e = check_template_hash(Some("template2"), &h).unwrap_err();
-        assert!(e.contains(&crate::sha256::sha256_hex(b"template2")) && e.contains(&h) && e.contains("G1a validated") && e.contains("template T"), "{e}");
+        assert!(e.contains(&crate::openai::sha256::sha256_hex(b"template2")) && e.contains(&h) && e.contains("G1a validated") && e.contains("template T"), "{e}");
         let e = check_template_hash(None, &h).unwrap_err();
         assert!(e.contains("no string `tokenizer.chat_template`") && e.contains(&h), "{e}");
         // one character off is refused
@@ -268,7 +261,7 @@ mod tests {
     fn a_gguf_whose_chat_template_is_not_t_is_refused_before_load() {
         let t = "{{ bos_token }}some template";
         let ok = synthetic_gguf("ok", &[("tokenizer.chat_template", 8, str_val(t))]);
-        let want = crate::sha256::sha256_hex(t.as_bytes());
+        let want = crate::openai::sha256::sha256_hex(t.as_bytes());
         assert_eq!(check_chat_template_against(&ok, &want), Ok(()));
         // the same file against T's real hash: refused, with both hashes in the message
         let e = check_chat_template(&ok).unwrap_err();

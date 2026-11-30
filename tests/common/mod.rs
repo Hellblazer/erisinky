@@ -17,6 +17,8 @@
 //! (`parse_chat_request` -> `convert::render_input`) is compared against.
 #![allow(dead_code)]
 
+pub mod logit_compare;
+
 use inkling::multistream::{parse_json, JVal};
 use inkling::openai::render::{Content, Effort, Message, Part, Role, ToolCall, ToolSpec};
 use std::fs;

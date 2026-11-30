@@ -33,15 +33,14 @@ fn the_effort_flag_reaches_the_tokenized_prompt_and_the_token_log_gets_a_line_pe
         model: path.clone(),
         model_name: "inkling-2-mini".into(),
         ctx: 4096,
-        effort: "0.1".into(),
-        host: "127.0.0.1".into(),
+        effort: 0.1,
+        host: "127.0.0.1".parse().unwrap(),
         port: 0,
         token_log: Some(log.to_str().unwrap().to_string()),
         seed: 3,
         park_bytes: 0,
         pin_head: true,
-    })
-    .unwrap();
+    });
     let eng = Engine::load_with(&path, 4096, false);
     let mut real = RealEngine::new(eng, w.tk.clone(), w.real).unwrap();
     let tk = w.tk.get().expect("the engine published the tokenizer");

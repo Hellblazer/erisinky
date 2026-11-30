@@ -71,7 +71,7 @@ mod common;
 use inkling::engine::{Engine, EXT, HD, NKV, N_SLOT};
 use inkling::openai::convert::prompt_tokens;
 use inkling::openai::engine_api::{argmax, CtxError, EngineContext, EngineCtx, KvCopy, RealSnapshot, SharedTokenizer};
-use inkling::openai::logit_compare::{argmax_capped, compare, Comparison, G1C_MAX_DISAGREE, G1C_MAX_WORST_KL};
+use common::logit_compare::{argmax_capped, compare, Comparison, G1C_MAX_DISAGREE, G1C_MAX_WORST_KL};
 use inkling::openai::parked::MIN_PARK_TOKENS;
 use inkling::openai::prefix::{common_prefix, PrefixCache, PrefixReport, PrefixStats, PrepareError};
 use inkling::openai::render::{Content, Role};
@@ -855,7 +855,7 @@ fn main() -> ExitCode {
     let (_, la) = positions(ctx.engine(), fin.len(), o.n, Some(&toks));
     eprintln!("[g1c] A: {} forced steps in {:.1}s", o.n, t0.elapsed().as_secs_f64());
     // the logits A starts from are the ones its last prefill left; its first greedy token must be B's first token
-    println!("A's position-0 argmax {} / B's first token {}", argmax(&la[0].iter().map(|&x| inkling::openai::logit_compare::softcap(x, cap)).collect::<Vec<_>>()), toks[0]);
+    println!("A's position-0 argmax {} / B's first token {}", argmax(&la[0].iter().map(|&x| common::logit_compare::softcap(x, cap)).collect::<Vec<_>>()), toks[0]);
 
     println!("--- B' (reference) vs A, KL(B||A), {} positions", o.n);
     let c = compare(&lb, &la, cap);

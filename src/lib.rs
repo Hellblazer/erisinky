@@ -12,7 +12,6 @@ pub mod openai;
 pub mod persona;
 pub mod sampler;
 pub mod session;
-pub mod sha256;
 pub mod tokenizer;
 pub mod unicode_tables;
 pub mod wchunk;
