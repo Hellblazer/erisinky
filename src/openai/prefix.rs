@@ -30,18 +30,16 @@
 //! A snapshot is about 164 MiB at a full window plus the logits (about 0.8 MB); one is taken per request.
 //!
 //! # The context guard
-//! The engine checks `Prompt::fit(n_past, new_tokens, max_ctx)` before prefill. It counts what the plan will feed, not
-//! the whole prompt: `n_past` is the position the context is at once the plan is applied (the checkpoint's position
-//! after a rollback, 0 after `Cold` or `Full`, the committed length for `Same` and `Append`) and `new_tokens` is the
-//! suffix after it. `prepare` calls it with exactly those numbers after the plan is chosen and before the engine is
-//! touched, so a refusal leaves the context and the cache as they were. The suffix can be empty (`Same`, an exact
-//! retry): the check still runs, since the first token has to fit, and `EngineContext::prefill` is never called with no
-//! tokens. A restore the engine refuses re-plans with a longer suffix, and the check runs again.
+//! The engine checks `Prompt::fit(n_past, new_tokens, max_ctx)` before prefill, and it counts what the plan will feed:
+//! `n_past` is the position the context is at once the plan is applied (the checkpoint's position after a rollback, 0
+//! after `Cold` or `Full`, the committed length for `Same` and `Append`) and `new_tokens` the suffix after it. `prepare`
+//! calls it with those numbers after the plan is chosen and before the engine is touched, so a refusal leaves the
+//! context and the cache as they were. The suffix can be empty: the check still runs, since the first token has to fit,
+//! and `EngineContext::prefill` is never called with no tokens.
 //!
 //! # Cancelling a prefill
-//! `prepare` asks its `cancelled` check before each prefill chunk (`EngineContext::prefill_until`). When it says true the
-//! call ends as `PrepareError::Cancelled`, with the context at the last completed chunk: `committed` is exactly that
-//! list, there are no logits and no snapshot, and the checkpoints that stood stay. Nothing is outstanding, so there is no
+//! `prepare` asks its `cancelled` check before each prefill chunk. When it says true the call ends as
+//! `PrepareError::Cancelled`, with the context at the last completed chunk, no logits and no snapshot. There is no
 //! `finish`, and the next request that starts with those tokens is an append from there.
 //!
 //! # Parked contexts
@@ -56,51 +54,42 @@
 //! - A swap parks the live context (when it is worth it), exchanges the full-attention K/V block by block
 //!   (`EngineContext::exchange_kv`, so the two copies are never both whole in memory), and restores the parked
 //!   context's `tip`, which puts the conv state, the ring and the logits back for its end.
-//! - When no parked context is better and the live one is about to be overwritten (a full re-prefill, or another
-//!   conversation's tail after the pinned head), it is parked first. A rollback or an append is the same conversation
-//!   going on and parks nothing. A context under `MIN_PARK_TOKENS`, or whose entry exceeds the cap, is not parked.
-//! - The guard runs first, with the numbers of the path that will be taken, so a refusal parks and swaps nothing.
+//! - With no better parked context, a live one that is about to be overwritten (a full re-prefill, or another
+//!   conversation's tail after the pinned head) is parked first; a rollback or an append parks nothing. A context under
+//!   `MIN_PARK_TOKENS`, or whose entry exceeds the cap, is not parked.
+//! - The guard runs first, so a refusal parks and swaps nothing.
 //!
 //! Weak and strong. A side request (a compression call, a forked agent, a recap) and a client that rewrites its early
 //! history leave contexts that must not push a live main conversation out of the store. A context set aside is weak
-//! unless it was swapped in from the store at least once (it has been seen to alternate), or starts with the pinned head
-//! (the main client's tool declaration), and it is weak in any case when it was served once, or when it shares more than
-//! `STALE_SHARE_TOKENS` beyond the head with the request that replaces it (probably its own pre-rewrite copy). Room is
-//! made weak entries first, oldest first; a strong context then evicts the oldest strong one, but a weak one never does:
-//! when weak entries cannot make its room it is not parked (`park_skip ... reason=would_evict`).
+//! unless it was swapped in from the store at least once (it has been seen to alternate) or starts with the pinned head,
+//! and weak in any case when it was served once, or when it shares more than `STALE_SHARE_TOKENS` beyond the head with
+//! the request that replaces it (probably its own pre-rewrite copy). Room is made weak entries first, oldest first; a
+//! weak context never evicts a strong one, and is not parked (`park_skip ... reason=would_evict`) when weak entries
+//! cannot make its room.
 //!
-//! The cap is on what the store holds, K/V and snapshots, and is never exceeded: room is made before the copy is, and
-//! an insert past the cap is refused. Outside the cap: the live context's two checkpoints and, during a swap, its `tip`.
+//! The cap is on what the store holds, K/V and snapshots, and is never exceeded: room is made before the copy is. Outside
+//! the cap: the live context's two checkpoints and, during a swap, its `tip`.
 //!
-//! Events go to the cache's sink, one line each, in the order the actions happen (`req` is the request that caused it):
-//! `park req=N tokens=T bytes=B total_bytes=B entries=E ms=M weak=<0|1>`,
-//! `swap req=N tokens=T lcp=L prefill=P bytes=B total_bytes=B entries=E ms=M` (after the `park` of the context it set
-//! aside, and only once the swap succeeded),
-//! `evict req=N tokens=T bytes=B total_bytes=B entries=E weak=<0|1>`,
-//! `park_skip req=N tokens=T bytes=B cap=C reason=<short|too_big|would_evict|no_logits|snapshot_failed|export_failed>`.
+//! Events go to the cache's sink, one line each: `park`, `swap`, `evict` and `park_skip` (with a `reason`), then `pin` and
+//! `pin_drop`. Their fields are in the `format!` that writes them.
 //!
 //! # The pinned head
 //! Each new session of a client with a large tool declaration would re-prefill the whole prompt although the declaration
 //! matches the live context, because the conv state at its end is in no checkpoint (they sit at prompt ends) and cannot
-//! be rewound to. With `with_pin(true)` the cache keeps one snapshot, taken at the end of the head:
-//! - The head is the request's tool declaration (`Prompt::head`, an exact segment boundary from
-//!   `render::render_segments_head`), not the system message, which carries per-session text. The pin's own tokens are
-//!   what is compared, never the request's idea of its head.
+//! be rewound to. With `with_pin(true)` the cache keeps one snapshot, taken at the end of the head (`Prompt::head`, the
+//! tool declaration, an exact segment boundary from `render::render_segments_head`; not the system message, which
+//! carries per-session text):
 //! - It is taken by the prefill that crosses the head's end when the pin does not already hold those tokens, in two calls
-//!   with a snapshot between them. A head under `MIN_PIN_TOKENS` is not pinned. A different head replaces the pin; if
-//!   the engine cannot make the new snapshot, or it is at another position, the old pin stays.
-//! - It is used as one more checkpoint, at `h = pin.tokens.len()`, in the plan of every context for a request that
-//!   starts with the pinned tokens: `restore(pin)`, `truncate(h)`, prefill from `h`. `plan` takes a checkpoint only at
-//!   or before the lcp, which makes that safe: the pin holds the recurrent state and logits at `h` and no K/V, so it can
-//!   serve only a context whose first `h` tokens are the request's.
+//!   with a snapshot between them. A head under `MIN_PIN_TOKENS` is not pinned. A different head replaces the pin; if the
+//!   new snapshot cannot be made, or is at another position, the old pin stays.
+//! - It is one more checkpoint, at `h = pin.tokens.len()`, in the plan of every context for a request that starts with
+//!   the pinned tokens: `restore(pin)`, `truncate(h)`, prefill from `h`. The pin's own tokens are compared, never the
+//!   request's idea of its head. `plan` takes a checkpoint only at or before the lcp, which keeps this safe: the pin has
+//!   no K/V, so it can serve only a context whose first `h` tokens are the request's.
 //! - The restore overwrites the live context's rows past `h`, so the live context is parked first
 //!   (`Route::ParkThenStay`). It is a new conversation, not a rollback: `PrefixReport::rollback` is `None` and
-//!   `PrefixStats::pin_restores` counts it. An engine that refuses the restore drops the pin and the request is served
-//!   by a full prefill, which takes a new one.
-//! - It costs one snapshot plus 4 bytes a head token, held outside the parked-context cap (`pin_bytes`).
-//!
-//! Pin events: `pin req=N tokens=T bytes=B replaced=T0 ms=M` (`replaced` is the tokens of the pin it displaced, 0 for
-//! none) and `pin_drop req=N tokens=T reason=restore_refused`.
+//!   `PrefixStats::pin_restores` counts it. A refused restore drops the pin and the request is served by a full prefill.
+//! - It is held outside the parked-context cap (`pin_bytes`).
 //!
 //! The pure decisions (`common_prefix`, `plan`) need no engine; `PrefixCache` drives an `EngineContext`.
 
@@ -109,12 +98,10 @@ use super::parked::{Checkpoint, Parked, ParkedLru, MIN_PARK_TOKENS, STALE_SHARE_
 use super::request::ApiError;
 use std::time::Instant;
 
-/// A head shorter than this is not pinned: re-prefilling it costs about three seconds and a snapshot about 164 MiB. The
-/// same floor as `MIN_PARK_TOKENS`.
+/// A head shorter than this is not pinned: a snapshot costs more than re-prefilling it. The same floor as `MIN_PARK_TOKENS`.
 pub const MIN_PIN_TOKENS: usize = 2048;
 
-/// The pinned head: a snapshot (conv state, window ring, logits) taken at the end of the head of a prompt, with the
-/// head's tokens. It serves every conversation that starts with the same tokens.
+/// The pinned head: a snapshot taken at the end of a prompt's head, with the head's tokens.
 struct Pin<S> {
     tokens: Vec<u32>,
     snap: S,
@@ -150,24 +137,21 @@ fn infos<S: SnapshotInfo>(cks: &[Checkpoint<S>]) -> Vec<CkInfo> {
 enum Route {
     /// Carry on with the live context.
     Stay,
-    /// The live context is about to be overwritten, by a full re-prefill or by another conversation's tail after the
-    /// pinned head: park it first, if it is worth it. `at` is where the plan then starts prefilling (0 for a full
-    /// re-prefill, the head's end for a restore of the pin).
+    /// The live context is about to be overwritten (a full re-prefill, or another conversation's tail after the pinned
+    /// head): park it first, if it is worth it. `at` is where the plan then starts prefilling.
     ParkThenStay { at: usize, stale: bool },
-    /// Swap the parked context at this index (oldest is 0) in for the live one, which is parked if it is worth it.
-    /// `at` is where the swapped-in context's plan starts prefilling. The live context is never stale here: the request
-    /// belongs to a parked conversation, so it is not a rewrite of the live one.
+    /// Swap the parked context at this index (oldest is 0) in for the live one, which is parked if it is worth it. The
+    /// live context is never stale here: the request belongs to a parked conversation.
     Swap { idx: usize, at: usize },
 }
 
 /// Why `prepare` stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrepareError {
-    /// The context guard refused before the engine was touched. The cache and the context are as they were.
+    /// The context guard refused before the engine was touched.
     Guard(ApiError),
-    /// The client left during the prefill, which stopped at a chunk boundary. The context holds the tokens fed so far
-    /// (`PrefixReport::prefilled_tokens` of them), valid and with no logits, and the cache describes exactly that: the
-    /// next request that starts with them appends the rest. The report is the request's.
+    /// The client left during the prefill, which stopped at a chunk boundary: the context holds the tokens fed so far
+    /// and the cache describes exactly that. The report is the request's.
     Cancelled(PrefixReport),
     /// The engine failed. The cache has invalidated itself.
     Ctx(CtxError),
@@ -239,31 +223,26 @@ pub struct PrefixReport {
     pub prefilled_tokens: usize,
     /// Tokens the context held before this request (the committed list).
     pub committed: usize,
-    /// Longest common prefix of the request and the committed list: where this request first differs from what the
-    /// context held. Equal to `committed` for an append; a rollback or full re-prefill means it is less. With the
-    /// previous request's `prompt_tokens` it tells a changed prompt (`lcp` below it) from a re-tokenized generation
-    /// (`lcp` at or past it).
+    /// Longest common prefix of the request and the committed list. Equal to `committed` for an append; less for a
+    /// rollback or a full re-prefill.
     pub lcp: usize,
-    /// Tokens of context given up, `committed - pos`, when a checkpoint was restored and the request still had
-    /// tokens to prefill. `None` otherwise, an end-of-request restore included (`restore_exact`).
+    /// Tokens of context given up, `committed - pos`, when a checkpoint was restored and tokens were left to prefill.
     pub rollback: Option<usize>,
-    /// The request's end is a checkpoint with logits: restored, nothing prefilled (a retry of the same prompt).
-    /// Not a rollback: the generation after the checkpoint is given up, the prompt is unchanged. It is counted in
-    /// `PrefixStats::exact_restores`, so exact retries do not inflate the rollback rate.
+    /// The request's end is a checkpoint with logits: restored, nothing prefilled (a retry of the same prompt). Not a
+    /// rollback, and counted in `PrefixStats::exact_restores`.
     pub restore_exact: bool,
     pub full_reprefill: bool,
     /// A parked context was swapped in for this request: `committed` and `lcp` are the swapped-in context's.
     pub swapped: bool,
-    /// The context was brought back to the end of the pinned head: a new conversation that starts with the head another
-    /// one left behind prefills only what follows it. Not a rollback (`rollback` is `None`) and not a full re-prefill.
+    /// The context was brought back to the end of the pinned head and only what follows it was prefilled. Not a rollback
+    /// and not a full re-prefill.
     pub pin_restored: bool,
     pub logits: LogitsSource,
 }
 
 impl PrefixReport {
-    /// `usage.prompt_tokens_details.cached_tokens` of a request whose prefill was cancelled: the tokens the context held
-    /// that this request reused (`held` is the context's position afterwards) less the tokens it fed itself, which are
-    /// not cached.
+    /// `cached_tokens` of a request whose prefill was cancelled: the tokens the context held and this request reused
+    /// (`held` is the context's position afterwards, less what it fed itself).
     pub fn cached_after_cancel(&self, held: usize) -> usize {
         held.saturating_sub(self.prefilled_tokens).min(self.prompt_tokens)
     }
@@ -274,7 +253,7 @@ impl PrefixReport {
 pub struct PrefixStats {
     pub requests: usize,
     pub cold_starts: usize,
-    /// Checkpoint restores that still left tokens to prefill. A restore at the request's end is `exact_restores`.
+    /// Checkpoint restores that still left tokens to prefill.
     pub rollbacks: usize,
     /// Restores at the request's end (`PrefixReport::restore_exact`).
     pub exact_restores: usize,
@@ -287,13 +266,12 @@ pub struct PrefixStats {
     pub evictions: usize,
     /// Live contexts that were not parked: too short, too big for the cap, or without usable state.
     pub park_skips: usize,
-    /// Requests whose client left during the prefill: not counted in `requests` or any plan counter above, which are what
-    /// was served. A retry is an append from where the prefill stopped, so `cold_starts` and `full_reprefills` never
-    /// count a cancelled start.
+    /// Requests whose client left during the prefill: not counted in `requests` or any plan counter, which are what was
+    /// served.
     pub cancelled_prefills: usize,
-    /// Head snapshots taken: the first one and every replacement when a request's head differs.
+    /// Head snapshots taken, replacements included.
     pub pins: usize,
-    /// Requests served from the pinned head: restored to its end, the tail prefilled.
+    /// Requests served from the pinned head.
     pub pin_restores: usize,
 }
 
@@ -312,8 +290,8 @@ pub struct PrefixCache<S> {
     pin_on: bool,
     /// The snapshot at the end of the shared head; outside the parked-context cap.
     pin: Option<Pin<S>>,
-    /// Requests served on the live context's conversation: 1 after a cold start, a full re-prefill or a pinned-head
-    /// restore, +1 for each same, append or rollback. Carried through a park and a swap.
+    /// Requests served on the live context's conversation: 1 after a cold start, a full re-prefill or a pin restore, +1
+    /// for each same, append or rollback. Carried through a park and a swap.
     live_turns: usize,
     /// Whether the live context was swapped in from the store at some point of its life (`parked::Parked::resumed`).
     live_resumed: bool,
@@ -347,8 +325,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         self.pin.as_ref().map_or(0, |p| p.tokens.len())
     }
 
-    /// Host bytes the pin holds (its snapshot and its token list), 0 when there is none. Not part of `parked_bytes`:
-    /// it is a fixed one-entry overhead outside the parked-context cap.
+    /// Host bytes the pin holds, 0 when there is none. Not part of `parked_bytes`.
     pub fn pin_bytes(&self) -> usize {
         self.pin.as_ref().map_or(0, Pin::bytes)
     }
@@ -406,7 +383,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         &self.committed
     }
 
-    /// Positions of the checkpoints held, ascending: the one before the current prompt (if any), then the current.
+    /// Positions of the checkpoints held, ascending.
     pub fn checkpoints(&self) -> Vec<usize> {
         self.cks.iter().map(|c| c.pos).collect()
     }
@@ -586,8 +563,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         }
     }
 
-    /// Whether the live context starts with the pinned head, so it belongs to the main client and not to a side agent with
-    /// tools of its own.
+    /// Whether the live context starts with the pinned head, so it belongs to the main client.
     fn live_shares_pin(&self) -> bool {
         self.pin.as_ref().is_some_and(|p| self.committed.len() >= p.tokens.len() && self.committed[..p.tokens.len()] == p.tokens[..])
     }
@@ -678,9 +654,8 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         }
     }
 
-    /// Park the live context without swapping anything in (it is about to be overwritten by a full prefill): snapshot at
-    /// its end, a copy of its K/V, and its checkpoints, moved. Makes room first so the cap is never passed. The live
-    /// context itself is not changed.
+    /// Park the live context without swapping anything in: a snapshot at its end, a copy of its K/V, and its checkpoints,
+    /// moved. Makes room first so the cap is never passed. The live context itself is not changed.
     fn park_live<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, req_id: &str, stale: bool) {
         let t0 = Instant::now();
         let Some(est) = self.parkable(ctx, req_id) else { return };
@@ -755,10 +730,9 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         Ok(())
     }
 
-    /// Lifecycle steps 1 and 2: drop what the request makes untrue, restore, prefill. Returns the position the
-    /// prefill started at (the request length when there was none), the plan that was followed, whether the restore
-    /// was the pinned head's, and how many tokens from the start were fed (fewer than the rest of the request only when
-    /// `cancelled` stopped the prefill).
+    /// Lifecycle steps 1 and 2: drop what the request makes untrue, restore, prefill. Returns where the prefill started,
+    /// the plan that was followed, whether the restore was the pin's, and how many tokens were fed (fewer than the rest
+    /// of the request only when `cancelled` stopped the prefill).
     fn apply<C: EngineContext<Snapshot = S>>(
         &mut self,
         ctx: &mut C,
@@ -816,11 +790,9 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         }
     }
 
-    /// Prefill `req[start..]`. When that crosses the end of the request's head, and the pin does not already hold this
-    /// head, it is done in two calls with a snapshot between them: the pin (module doc, "The pinned head"). A
-    /// snapshot the engine cannot make leaves the pin as it was and the prefill goes on.
-    /// Returns how many tokens of `req[start..]` were fed: all of them unless `cancelled` stopped the prefill at a chunk
-    /// boundary. A prefill cancelled before the head's end takes no pin.
+    /// Prefill `req[start..]`, in two calls with a pin snapshot between them when it crosses the end of a head the pin
+    /// does not hold. A snapshot the engine cannot make leaves the pin as it was and the prefill goes on. Returns how
+    /// many tokens were fed; a prefill cancelled before the head's end takes no pin.
     fn prefill_from<C: EngineContext<Snapshot = S>>(
         &mut self,
         ctx: &mut C,
@@ -871,9 +843,8 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         self.cks = prev.into_iter().chain(cur).collect();
     }
 
-    /// Lifecycle step 4. `generated` are the tokens sampled, `n_past` the context length after it. Tokens the
-    /// engine sampled but never fed (a pending token) are not in the context, so `n_past` can be less than
-    /// `prompt + generated.len()`.
+    /// Lifecycle step 4. `generated` are the tokens sampled, `n_past` the context length after it: a pending token the
+    /// engine sampled but never fed is not in the context, so `n_past` can be less than `prompt + generated.len()`.
     pub fn finish(&mut self, generated: &[u32], n_past: usize) -> Result<(), CtxError> {
         let Some(p) = self.prompt_len.take() else {
             self.invalidate();

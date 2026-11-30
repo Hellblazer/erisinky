@@ -1,27 +1,17 @@
 //! The context-length guard. `Session::prefill` asserts `n_past + len < max_ctx` and `Engine::reserve` asserts
-//! `n <= max_ctx`; the release profile is `panic = "abort"`, so a request that does not fit would kill the server. The
-//! guard runs twice:
+//! `n <= max_ctx`, and the release profile aborts on a panic, so a request that does not fit must be refused. The guard
+//! runs twice: on the connection thread before any response byte (`check_fit(0, prompt_len, max_tokens, n_ctx)`; a
+//! failure is a plain `400 context_length_exceeded` and the job is never queued), and on the engine thread right before
+//! prefill (`Prompt::fit(n_past, new_tokens, max_ctx)` with the engine's real state; the `Err` ends the job as a 400 body
+//! or, once the stream is open, an SSE error frame).
 //!
-//! 1. On the connection thread, before any response byte: the prompt is rendered and tokenized there (`PromptTokens`,
-//!    so the counted length is the length the engine will prefill) and `check_fit(0, prompt_len, max_tokens, n_ctx)`
-//!    decides. A failure is a plain `400 context_length_exceeded`, and the job is never queued.
-//! 2. On the engine thread, immediately before prefill: `check_fit(n_past, new_tokens, max_tokens, max_ctx)` with the
-//!    engine's real state (what prefix reuse keeps in the context, and its real `max_ctx`). The engine returns the
-//!    `Err` from `generate`; the server turns it into an SSE error frame (the stream is already open) or a 400 body.
+//! A request fits when `n_past + new_tokens + max(max_tokens, 1) <= max_ctx`: the prompt plus `max_tokens` may fill the
+//! context exactly and one more token is refused (OpenAI's rule). The floor of 1 is deliberate: prefill returns one
+//! sampled token even for `max_tokens = 0`, and `... + 1 <= max_ctx` is what keeps both asserts out of reach.
 //!
-//! The boundary: a request fits when `n_past + new_tokens + max(max_tokens, 1) <= max_ctx`, so the prompt plus
-//! `max_tokens` may fill the context exactly and one more token is refused (OpenAI's rule). That keeps both asserts out
-//! of reach: prefill needs `n_past + new_tokens < max_ctx`, which `... + 1 <= max_ctx` implies even for `max_tokens = 0`
-//! (the prompt of such a request still gets one sampled token out of prefill, so the floor of 1 is deliberate), and
-//! decoding `max_tokens` tokens reserves at most `prompt + max_tokens <= max_ctx`.
-//!
-//! # The budget when the client names none
-//! A request with neither `max_tokens` nor `max_completion_tokens` has no budget of its own. Its budget is
-//! `min(default_max_tokens, room)`, where `room = max_ctx - prompt`, so a long prompt is served with whatever room
-//! remains instead of being refused for a budget the client never asked for. Only a prompt that leaves no room for even
-//! one token (`prompt + 1 > max_ctx`) is a 400. A `max_tokens` the client did name is never clamped. The clamp is
-//! applied twice, like the check (`Prompt::for_request`, then `Prompt::fit`); `Prompt::clamp` carries which kind of
-//! budget the job has.
+//! A request with neither `max_tokens` nor `max_completion_tokens` has no budget of its own: it gets
+//! `min(default_max_tokens, room)` with `room = max_ctx - prompt`, and only a prompt with no room for one token is
+//! refused. A named `max_tokens` is never clamped. `Prompt::clamp` says which kind of budget the job has.
 
 use super::request::{ApiError, ChatRequest};
 
