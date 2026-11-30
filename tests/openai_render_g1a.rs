@@ -146,9 +146,9 @@ fn every_g1a_fixture_renders_with_the_shape_of_t() {
 #[test]
 fn every_renderer_direct_fixture_renders_or_is_refused_as_t_does() {
     let all = g1a_direct_fixtures();
-    assert_eq!(all.len(), 24, "renderer-direct set");
+    assert_eq!(all.len(), 26, "renderer-direct set");
     let c = check_set("g1a-direct", all);
-    assert_eq!(c, Census { rendered: 14, refused: 10, with_tools: 6, tools_by_json: 6 });
+    assert_eq!(c, Census { rendered: 16, refused: 10, with_tools: 8, tools_by_json: 8 });
 }
 
 #[test]

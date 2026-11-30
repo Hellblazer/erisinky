@@ -196,7 +196,7 @@ Computed from the files by the generator. `synthetic` counts the `syn-*` files a
 
 Notes: `cjk_*`/`emoji_*` are computed on decoded strings, so a `\uXXXX` escape counts like the literal. `emoji_*` means a code point above U+FFFF (a surrogate pair in UTF-16). `syn-06-emoji-args-escaped` is written with `ensure_ascii`, so the file itself holds `\ud83d\ude80` escapes, and its arguments string carries them a second time. `tool_error` matches a tool result that starts with `Error` or has an `Error:` line other than the shell tool's `Error: (none)`. `cjk_content`/`emoji_content` skip the system message, which quotes a CJK example. `repeated_id` means two calls in one conversation share a `tool_call_id`.
 
-## Renderer-direct set (24, `tests/fixtures/g1a-direct/`)
+## Renderer-direct set (26, `tests/fixtures/g1a-direct/`)
 
 T constructs no HTTP body reaches, because the request layer refuses them: image and audio parts, bare-string and untyped parts, numeric `reasoning_effort`, `arguments` given as an object or as a falsy value, and a call with no id. They go through `tests/common`'s reference mapper straight to `render_segments` (`g1a_tokens --mode direct`, `g1a_compare.sh --mode direct`). A name containing `refused` is a conversation T raises on: the reference is T's message and the Rust side must refuse with the same one.
 
@@ -226,6 +226,8 @@ T constructs no HTTP body reaches, because the request layer refuses them: image
 | `dir-22-refused-args-array.json` | hand-written | arguments given as a non-empty array: T raises 'tool call arguments must be an object' | refused |
 | `dir-23-refused-args-number.json` | hand-written | arguments given as the number 5 | refused |
 | `dir-24-refused-args-blank-string.json` | hand-written | arguments given as a blank, non-empty string: T raises (a string is refused before it is parsed) | refused |
+| `dir-25-args-null-call-without-id.json` | hand-written | a call with no id and null arguments, and its result with no tool_call_id: {} arguments, an empty result header | args_falsy, call_no_id |
+| `dir-26-args-false-call-with-null-id.json` | hand-written | false arguments on a call with a null id, 0 on a call with an id, and a result named explicitly with no tool_call_id | args_falsy, call_no_id |
 
 | Category | Meaning | Fixtures |
 |---|---|---|
@@ -234,8 +236,8 @@ T constructs no HTTP body reaches, because the request layer refuses them: image
 | `untyped_part` | a part with no type, or a text part with no or a non-string text | 5 |
 | `effort_numeric` | reasoning_effort given as a number | 8 |
 | `args_object` | tool-call arguments given as an object, not a JSON string | 2 |
-| `args_falsy` | tool-call arguments that are null, 0, false, [] or an empty string | 1 |
-| `call_no_id` | a tool call with no id | 1 |
+| `args_falsy` | tool-call arguments that are null, 0, false, [] or an empty string | 3 |
+| `call_no_id` | a tool call with no id | 3 |
 | `refused` | T refuses the conversation (raise_exception); the reference is its message | 10 |
 
 ## Reference render and token compare
