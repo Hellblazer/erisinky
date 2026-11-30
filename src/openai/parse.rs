@@ -880,7 +880,7 @@ mod tests {
     fn capture_turns_parse_to_the_captured_messages() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen-code-0.15.6/thinking/run-1.jsonl");
         let text = std::fs::read_to_string(path).unwrap();
-        let last = parse_json(text.lines().filter(|l| !l.trim().is_empty()).last().unwrap()).unwrap();
+        let last = parse_json(text.lines().rfind(|l| !l.trim().is_empty()).unwrap()).unwrap();
         let msgs = last.get("body").unwrap().get("messages").unwrap().as_arr().unwrap();
         let (mut turns, mut with_reasoning, mut with_content, mut with_calls) = (0, 0, 0, 0);
         for m in msgs {

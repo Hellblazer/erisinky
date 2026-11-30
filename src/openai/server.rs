@@ -1367,7 +1367,7 @@ mod tests {
         assert_eq!(body.len(), MAX_BODY_BYTES);
         // Junk after the declared body must stay unread, or the 8 MiB bound would be exceeded by what follows it.
         let mut raw = post_chat_raw(&body);
-        raw.extend(std::iter::repeat(b'z').take(4096));
+        raw.extend(std::iter::repeat_n(b'z', 4096));
         let r = exchange(srv.local_addr(), &raw, Duration::from_secs(10));
         assert_eq!(r.status, 200, "{}", r.head);
         srv.shutdown();
@@ -1437,7 +1437,7 @@ mod tests {
         // The head, the declared body and 1 MiB of junk go out in one write and the socket stays open. A server that
         // read to EOF would never finish; one that kept the junk would fail to parse the body.
         let mut raw = post_chat_raw(VALID_BODY);
-        raw.extend(std::iter::repeat(b'z').take(1 << 20));
+        raw.extend(std::iter::repeat_n(b'z', 1 << 20));
         let _ = s.write_all(&raw);
         let r = read_reply(s, start, Duration::from_secs(2));
         assert_eq!(r.status, 200, "{}", r.head);
@@ -2108,10 +2108,12 @@ mod tests {
         assert_eq!(engine.started_order(), ["A"], "B must never run after shutdown");
     }
 
+    type Seen = Arc<Mutex<Vec<(thread::ThreadId, Option<String>)>>>;
+
     /// An engine that is not `Send`: it holds an `Rc`. It can only exist if it is built on the engine thread.
     struct LocalEngine {
         calls: std::rc::Rc<std::cell::Cell<usize>>,
-        seen: Arc<Mutex<Vec<(thread::ThreadId, Option<String>)>>>,
+        seen: Seen,
     }
 
     impl EngineApi for LocalEngine {

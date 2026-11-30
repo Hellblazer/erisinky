@@ -199,6 +199,7 @@ fn effort_message(effort: Option<&Effort>) -> Result<String, RenderError> {
         Some(Effort::Value(n)) => *n,
     };
     // `num < 0.0 or num > 0.99` is false for NaN, so T lets a NaN through and prints it (`nan`); so does this.
+    #[allow(clippy::manual_range_contains)] // `contains` would refuse NaN
     if num < 0.0 || num > 0.99 {
         return err("reasoning_effort must be in [0.0, 0.99]");
     }
