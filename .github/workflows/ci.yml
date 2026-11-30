@@ -55,7 +55,9 @@ jobs:
           done
           if [ -z "$cargo_bin" ]; then
             echo "::error::no cargo on the pool host (user=$(id -un) HOME=$HOME)"
-            ls -ld "$HOME/.cargo" "$HOME/.rustup" /Users/ghlab/.cargo /Users/ghlab/.rustup 2>&1 || true
+            find "$HOME" -maxdepth 1 2>&1 | head -40 || true
+            env | grep -iE '^(RUSTUP|CARGO|PATH)' || true
+            find /opt/homebrew/bin /usr/local/bin -maxdepth 1 \( -name '*rust*' -o -name '*cargo*' \) 2>&1 || true
             exit 1
           fi
           export PATH="$cargo_bin:$PATH"
