@@ -44,7 +44,7 @@
 //!   not a rollback (`rollback=none`) and not a full re-prefill. `no` otherwise, `-` where there is no prefix step.
 //! - `malformed_calls=N`: how many tool-call blocks (`<|content_invoke_tool_json|>`) of this reply did not parse and
 //!   were passed through as content (the parser logs a `WARN openai output: malformed tool call` for each). Zero on
-//!   a healthy reply; `/health` `malformed_tool_calls` is the running total. `-` where there was no generation.
+//!   a healthy reply (a block cut inside its JSON by `max_tokens` counts too); `/health` `malformed_tool_calls` is the running total. `-` where there was no generation.
 //!
 //! A field a line cannot know is `-` (a refused request has no `lcp`; an error before generation has no
 //! `decode_s`). The keys are never left out, so a parser reads one shape.

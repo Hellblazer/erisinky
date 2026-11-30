@@ -151,7 +151,9 @@ impl OutputParser {
     }
 
     /// How many tool-call blocks (`<|content_invoke_tool_json|>`) were malformed: not JSON, not an object, or no
-    /// object `args`. Each was passed through as content with a WARN. The server counts them (`/health`
+    /// object `args`. Each was passed through as content with a WARN. A block that the token budget (`max_tokens`) or
+    /// the context cut inside its JSON is counted too: the parser cannot tell a model that wrote bad JSON from one
+    /// that was stopped, so a client that sets a small `max_tokens` raises the count. The server counts them (`/health`
     /// `malformed_tool_calls`) and each request line carries its own count (`malformed_calls`).
     pub fn malformed_calls(&self) -> usize {
         self.malformed_calls
