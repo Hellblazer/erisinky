@@ -5,22 +5,26 @@ name: Release
 # /build/phlegethon and /cargo, symbols stripped at link (-Wl,-S), the pinned target dir, --locked.
 #
 # A v* tag push (the release cut, done by a person) attaches the binary, SHA256SUMS and build-facts.json to a
-# DRAFT release; publishing it is a separate, manual step. A manual run builds the same files and keeps them as
-# a workflow artifact only.
+# DRAFT release; publishing it is a separate, manual step. A manual run, on any ref, builds the same files and
+# keeps them as a workflow artifact only.
 #
-# No tests run here: the tree was tested on its PR. No hosted fallback: a hosted runner's toolchain cannot match
-# the manifest, so with the pool off (PHLEGETHON_CI_POOL=off) the run fails by name.
+# No tests run here; a release publishes what was reviewed and tested before the tag. No hosted fallback: a
+# hosted runner's toolchain cannot match the manifest, so with the pool off (PHLEGETHON_CI_POOL=off) the run
+# fails by name.
 #
-# The stack serves only a binary whose sha256 is in its manifest. A hellmini build that does not match an
-# existing phlegethon@ entry is a new artifact: it needs its own entry (provenance.py add-source-build with
-# build-facts.json) before anything serves it.
+# The stack serves only a binary whose sha256 is in its manifest. build-facts.json records this build's
+# toolchain; it is not fed to provenance.py on another host (add-source-build wants the build worktree itself).
+# A binary from here matches the laptop only when the laptop builds the same commit with the same SDK, ld and
+# CLT; the run summary prints those three next to the manifest's. A mismatch is a new artifact that needs its
+# own manifest entry before anything serves it.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
 
+# One release build at a time, whatever the ref: every run uses the same pinned target dir on the host.
 concurrency:
-  group: release-${{ github.ref }}
+  group: phlegethon-release-build
   cancel-in-progress: false
 
 permissions:
@@ -31,8 +35,7 @@ env:
   CARGO_TERM_COLOR: never
   # build-facts.sh from the stack, pinned to a commit.
   STACK_REF: fbf919c2826eb46ed1b5675acd9aebbc648e0aa5
-  # The manifest's pinned target dir. /tmp is shared by every job on the host; the concurrency group
-  # serialises releases, and the dir is emptied before the build.
+  # The manifest's pinned target dir, shared by every run on the host; emptied before and after the build.
   TARGET_DIR: /tmp/phlegethon-build/target
 
 jobs:
@@ -56,6 +59,33 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Everything the later steps need, checked before a 10-minute LTO build rather than after it.
+      - name: Pre-flight
+        shell: bash
+        run: |
+          set -u
+          [ "$RUNNER_ENVIRONMENT" = self-hosted ] || { echo "::error::release builds run on the pool only"; exit 1; }
+          missing=0
+          for b in git gh shasum python3 hostname /usr/bin/xcrun /usr/bin/ld /usr/sbin/pkgutil /usr/sbin/scutil /usr/bin/stat; do
+            command -v "$b" >/dev/null 2>&1 || { echo "::error::host missing: $b"; missing=1; }
+          done
+          pkgutil --pkg-info=com.apple.pkg.CLTools_Executables >/dev/null 2>&1 \
+            || { echo "::error::no Command Line Tools package (build-facts.sh reads its version)"; missing=1; }
+          cargo_bin="$HOME/.cargo/bin"
+          [ -x "$cargo_bin/cargo" ] || { echo "::error::no cargo in $cargo_bin (user=$(id -un))"; missing=1; }
+          # Captured first: grep -q on a live pipe can SIGPIPE rustup and fail the step under pipefail.
+          toolchains=$("$cargo_bin/rustup" toolchain list 2>/dev/null || true)
+          printf '%s\n' "$toolchains" | grep "^$RUST_TOOLCHAIN" >/dev/null \
+            || { echo "::error::toolchain $RUST_TOOLCHAIN not installed on the pool host"; missing=1; }
+          for f in "${CARGO_HOME:-$HOME/.cargo}/config.toml" "${CARGO_HOME:-$HOME/.cargo}/config"; do
+            if [ -f "$f" ] && grep -q rustflags "$f"; then echo "::error::$f mentions rustflags; build-facts.sh refuses it"; missing=1; fi
+          done
+          mkdir -p "$(dirname "$TARGET_DIR")" && [ -w "$(dirname "$TARGET_DIR")" ] \
+            || { echo "::error::$(dirname "$TARGET_DIR") is not writable by $(id -un)"; missing=1; }
+          [ "$missing" = 0 ] || exit 1
+          echo "$cargo_bin" >> "$GITHUB_PATH"
+          { echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN"; echo "CARGO_BUILD_JOBS=6"; } >> "$GITHUB_ENV"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           path: phlegethon
@@ -69,22 +99,6 @@ jobs:
           sparse-checkout: scripts/phlegethon/build-facts.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
-
-      - name: Pool toolchain present
-        shell: bash
-        run: |
-          set -eu
-          [ "$RUNNER_ENVIRONMENT" = self-hosted ] || { echo "::error::release builds run on the pool only"; exit 1; }
-          cargo_bin=""
-          for d in "$HOME/.cargo/bin" /Users/ghlab/.cargo/bin; do
-            if [ -x "$d/cargo" ]; then cargo_bin="$d"; break; fi
-          done
-          [ -n "$cargo_bin" ] || { echo "::error::no cargo on the pool host (user=$(id -un) HOME=$HOME)"; exit 1; }
-          echo "$cargo_bin" >> "$GITHUB_PATH"
-          echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >> "$GITHUB_ENV"
-          echo "CARGO_BUILD_JOBS=6" >> "$GITHUB_ENV"
-          "$cargo_bin/rustup" toolchain list | grep -q "^$RUST_TOOLCHAIN" \
-            || { echo "::error::toolchain $RUST_TOOLCHAIN not installed on the pool host"; exit 1; }
 
       - name: Build
         shell: bash
@@ -110,25 +124,38 @@ jobs:
           /bin/bash "$GITHUB_WORKSPACE/stack/scripts/phlegethon/build-facts.sh" \
             --worktree . --target-dir "$TARGET_DIR" > "$out/build-facts.json"
           cp "$TARGET_DIR/release/phlegethon" "$out/phlegethon"
-          rm -rf "$TARGET_DIR"
           cd "$out"
           shasum -a 256 phlegethon > SHA256SUMS
-          {
-            echo "### phlegethon ${PHLEGETHON_COMMIT:0:12}"
-            echo '```'
-            cat SHA256SUMS
-            echo '```'
-            echo "Not served until a manifest entry phlegethon@${PHLEGETHON_COMMIT:0:12} carries this sha256."
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'EOF'
+          import json
+          facts = json.load(open("build-facts.json"))
+          summed = open("SHA256SUMS").read().split()[0]
+          assert facts["binary"]["sha256"] == summed, (facts["binary"]["sha256"], summed)
+          s = open(__import__("os").environ["GITHUB_STEP_SUMMARY"], "a")
+          s.write(f"### phlegethon {facts['commit'][:12]}\n\n")
+          s.write(f"sha256 `{summed}`\n\n")
+          s.write("| fact | this build | manifest phlegethon@dd2ebf9c3525 |\n|---|---|---|\n")
+          s.write(f"| macos_sdk | {facts['macos_sdk']} | 27.2 |\n")
+          s.write(f"| clt_pkg_version | {facts['clt_pkg_version']} | 27.2.0.0.1792721180 |\n")
+          s.write(f"| ld_v | {facts['ld_v'].splitlines()[0]} | @(#)PROGRAM:ld PROJECT:ld-27106.1 |\n\n")
+          s.write("Not served until a manifest entry carries this sha256.\n")
+          EOF
+
+      - name: Clean target dir
+        if: always()
+        shell: bash
+        run: rm -rf "$TARGET_DIR"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: phlegethon-${{ github.sha }}
           path: ${{ runner.temp }}/out/
           if-no-files-found: error
+          overwrite: true
 
+      # Tag pushes only: a manual run on a tag ref builds the artifact and stops here.
       - name: Draft release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -136,7 +163,13 @@ jobs:
         run: |
           set -eu
           cd "$RUNNER_TEMP/out"
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-            --title "phlegethon $TAG" \
-            --notes "Built on hellmini (lab-mac-m) from ${PHLEGETHON_COMMIT}. SHA256SUMS and build-facts.json describe the build; the stack serves the binary only once its sha256 is in models/MANIFEST.json." \
-            phlegethon SHA256SUMS build-facts.json
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ] \
+              || { echo "::error::release $TAG is already published; not replacing its files"; exit 1; }
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber phlegethon SHA256SUMS build-facts.json
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+              --title "phlegethon $TAG" \
+              --notes "Built on hellmini (lab-mac-m) from ${PHLEGETHON_COMMIT}. SHA256SUMS and build-facts.json describe the build; the stack serves the binary only once its sha256 is in models/MANIFEST.json." \
+              phlegethon SHA256SUMS build-facts.json
+          fi
