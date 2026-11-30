@@ -14,6 +14,48 @@ pub fn top_k_from_flag(k: u64) -> usize {
     if k == 0 { usize::MAX } else { usize::try_from(k).unwrap_or(usize::MAX) }
 }
 
+/// Below this many candidates `sort_desc` uses the comparison sort: the counting passes cost more than they save.
+const RADIX_MIN: usize = 4096;
+
+/// Sort `v` by value, largest first, exactly as `v.sort_by(|a, b| b.0.total_cmp(&a.0))` does (the sort is stable, so
+/// equal values keep their order in `v`), but in three counting passes over an order-preserving integer key instead
+/// of `n log n` comparisons. With the top-k cut off every token of a 200k vocabulary is a candidate, and the
+/// comparison sort alone took about a fifth of a decode step (bead v1fg). `v` must hold no NaN. `scratch` is only a
+/// buffer of the same length.
+fn sort_desc(v: &mut Vec<(f32, u32)>, scratch: &mut Vec<(f32, u32)>) {
+    if v.len() < RADIX_MIN {
+        v.sort_by(|a, b| b.0.total_cmp(&a.0));
+        return;
+    }
+    // `total_cmp` order as an unsigned key (flip all bits of a negative, the sign bit of a positive), reversed for
+    // largest-first. A stable LSD radix sort on it keeps the original order of equal keys.
+    let key = |x: f32| {
+        let b = x.to_bits();
+        !(b ^ (((b as i32) >> 31) as u32 | 0x8000_0000))
+    };
+    scratch.clear();
+    scratch.resize(v.len(), (0.0, 0));
+    for (shift, bits) in [(0u32, 11u32), (11, 11), (22, 10)] {
+        let mask = (1usize << bits) - 1;
+        let mut start = [0usize; 1 << 11];
+        for &(x, _) in v.iter() {
+            start[(key(x) >> shift) as usize & mask] += 1;
+        }
+        let mut sum = 0;
+        for s in start.iter_mut().take(mask + 1) {
+            let n = *s;
+            *s = sum;
+            sum += n;
+        }
+        for &e in v.iter() {
+            let d = (key(e.0) >> shift) as usize & mask;
+            scratch[start[d]] = e;
+            start[d] += 1;
+        }
+        std::mem::swap(v, scratch);
+    }
+}
+
 pub struct Sampler {
     pub temp: f32,
     pub top_k: usize,
@@ -21,11 +63,12 @@ pub struct Sampler {
     pub softcap: f32,
     state: u64,
     cand: Vec<(f32, u32)>,
+    scratch: Vec<(f32, u32)>,
 }
 
 impl Sampler {
     pub fn new(temp: f32, top_k: usize, top_p: f32, softcap: f32, seed: u64) -> Sampler {
-        Sampler { temp, top_k: top_k.max(1), top_p, softcap, state: seed ^ 0x9E37_79B9_7F4A_7C15, cand: Vec::with_capacity(256) }
+        Sampler { temp, top_k: top_k.max(1), top_p, softcap, state: seed ^ 0x9E37_79B9_7F4A_7C15, cand: Vec::with_capacity(256), scratch: Vec::new() }
     }
 
     /// True for a temperature of 0, a negative one, NaN, or anything under `GREEDY_BELOW`.
@@ -69,7 +112,7 @@ impl Sampler {
             }
         }
         if self.cand.is_empty() { return 0; }
-        self.cand.sort_by(|a, b| b.0.total_cmp(&a.0));
+        sort_desc(&mut self.cand, &mut self.scratch);
         let c = self.softcap;
         let t = self.temp.max(GREEDY_BELOW);
         let scaled: Vec<f32> = self.cand.iter().map(|&(x, _)| ((if c > 0.0 { c * (x / c).tanh() } else { x }) / t).clamp(-FINITE, FINITE)).collect();
@@ -172,6 +215,91 @@ mod tests {
         assert_eq!(seen.len(), 5, "{seen:?}");
         let mut one = Sampler::new(1.0, top_k_from_flag(1), 1.0, 0.0, 5);
         assert_eq!(draws(&mut one, &[1.0, 3.0, 2.0], 50), vec![1; 50]);
+    }
+
+    #[test]
+    fn the_counting_sort_is_the_stable_comparison_sort() {
+        // random values with many duplicates, both zeros, extremes and infinities, at sizes either side of RADIX_MIN
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for n in [0usize, 1, 5, RADIX_MIN - 1, RADIX_MIN, 20_000, 200_000] {
+            let mut v: Vec<(f32, u32)> = (0..n as u32)
+                .map(|i| {
+                    let r = next();
+                    let x = match r % 11 {
+                        0 => 0.0,
+                        1 => -0.0,
+                        2 => f32::MAX,
+                        3 => f32::MIN,
+                        4 => f32::INFINITY,
+                        5 => f32::NEG_INFINITY,
+                        6 => ((r >> 8) % 7) as f32 - 3.0, // heavy duplicates
+                        _ => ((r >> 16) as i32 as f32) / 1000.0,
+                    };
+                    (x, i)
+                })
+                .collect();
+            let mut want = v.clone();
+            want.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut scratch = Vec::new();
+            sort_desc(&mut v, &mut scratch);
+            assert_eq!(v.len(), want.len());
+            assert!(v.iter().zip(&want).all(|(a, b)| a.0.to_bits() == b.0.to_bits() && a.1 == b.1), "n={n}: differs from sort_by");
+        }
+    }
+
+    #[test]
+    fn a_top_k_off_draw_is_the_draw_of_the_comparison_sort() {
+        // the whole sampler over a 50k vocabulary agrees with a reference that sorts with sort_by
+        let logits: Vec<f32> = (0..50_000u32).map(|i| (((i.wrapping_mul(2_654_435_761)) >> 8) % 4000) as f32 / 100.0 - 20.0).collect();
+        for (top_p, softcap) in [(0.95f32, 0.0f32), (1.0, 30.0), (0.3, 0.0)] {
+            let mut a = Sampler::new(0.9, usize::MAX, top_p, softcap, 7);
+            let mut b = Sampler::new(0.9, usize::MAX, top_p, softcap, 7);
+            b.cand = Vec::new();
+            for _ in 0..40 {
+                assert_eq!(a.sample(&logits), reference_sample(&mut b, &logits), "top_p {top_p}");
+            }
+        }
+    }
+
+    /// The sampler as it was before `sort_desc`: the same steps with `sort_by`.
+    fn reference_sample(s: &mut Sampler, logits: &[f32]) -> u32 {
+        let mut cand: Vec<(f32, u32)> = logits.iter().enumerate().filter(|(_, x)| !x.is_nan()).map(|(i, &x)| (x.clamp(f32::MIN, f32::MAX), i as u32)).collect();
+        cand.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let c = s.softcap;
+        let t = s.temp.max(GREEDY_BELOW);
+        let scaled: Vec<f32> = cand.iter().map(|&(x, _)| ((if c > 0.0 { c * (x / c).tanh() } else { x }) / t).clamp(-FINITE, FINITE)).collect();
+        let m = scaled[0];
+        let mut p: Vec<f32> = scaled.iter().map(|&x| (x - m).exp()).collect();
+        let sum: f32 = p.iter().sum();
+        for v in p.iter_mut() { *v /= sum; }
+        let mut cum = 0.0;
+        let mut n = p.len();
+        for (i, &v) in p.iter().enumerate() { cum += v; if cum >= s.top_p { n = i + 1; break; } }
+        let total: f32 = p[..n].iter().sum();
+        let mut r = s.next_f32() * total;
+        for i in 0..n { r -= p[i]; if r <= 0.0 { return cand[i].1; } }
+        cand[n - 1].1
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --release sampler::tests::timing -- --ignored --nocapture"]
+    fn timing_of_a_top_k_off_draw_over_a_200k_vocabulary() {
+        // distinct, unordered values, as a model's logits are
+        let logits: Vec<f32> = (0..200_000u32).map(|i| (i.wrapping_mul(2_654_435_761) ^ (i >> 3).wrapping_mul(40_503)) as f32 / u32::MAX as f32 * 40.0 - 20.0).collect();
+        let mut s = Sampler::new(1.0, usize::MAX, 0.95, 30.0, 3);
+        let t = std::time::Instant::now();
+        for _ in 0..50 { s.sample(&logits); }
+        let radix = t.elapsed() / 50;
+        let t = std::time::Instant::now();
+        for _ in 0..50 { reference_sample(&mut s, &logits); }
+        let cmp = t.elapsed() / 50;
+        println!("per draw over 200k: counting sort {radix:?}, sort_by {cmp:?}");
     }
 
     #[test]

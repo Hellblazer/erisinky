@@ -62,6 +62,10 @@ impl Gpu {
     /// above it, so this is not a prediction of failure; a failing command buffer is still caught by `wait_ok`.
     /// `INK_STRICT_WORKING_SET=1` makes it fatal instead. Call after allocations settle (not between a grow and the
     /// release of the buffer it replaces), e.g. after load and after a K/V or prefill-arena grow.
+    /// Strict mode sees only the settled state: during a K/V grow the old and the new buffer are both live for a moment, and
+    /// that transient peak (steady state plus the old buffer) is never compared against the budget, so a run can pass strict
+    /// mode and still overshoot briefly. That overshoot cannot corrupt output (nothing is in flight during a grow; an allocation
+    /// failure is a panic and a failed command buffer is caught by `wait_ok`), but strict mode is not a bound on peak memory.
     pub fn check_working_set(&self) {
         let used = self.dev.currentAllocatedSize() as usize;
         let Some(msg) = working_set_report(used, self.working_set_bytes(), self.ws.override_bytes.is_some()) else { return };
@@ -563,6 +567,78 @@ mod checked_tests {
         let (sig, err) = run_child(NAME);
         assert_eq!(sig, Some(6), "the unchecked wait did not abort; stderr: {err}");
         assert!(err.contains("[inkling] Metal command buffer failed"), "aborted for another reason: {err}");
+    }
+
+    /// Run `child` in a subprocess of this test binary and require that it aborts (SIGABRT) with `needle` on stderr. The
+    /// release profile is panic=abort, so the abort paths cannot be caught in-process. In the child `child` must reach its
+    /// aborting call; if it returns, the child exits cleanly and the parent fails the test (a swallowed failure is the bug).
+    fn assert_aborts(name: &str, child: impl FnOnce(), needle: &str) {
+        if in_child(name) { child(); return; }
+        if std::env::var("INK_ABORT_CHILD").is_ok() { return; }   // some other test's child
+        let (sig, err) = run_child(name);
+        assert_eq!(sig, Some(6), "{name} did not abort (a failure was swallowed); stderr: {err}");
+        assert!(err.contains(needle), "{name} aborted for another reason: {err}");
+    }
+
+    /// l6ql/jktv: `wait_ok` on a failed command buffer aborts with the failure text. Making `wait_ok` ignore the error fails this.
+    #[test]
+    fn wait_ok_aborts_on_a_failed_buffer() {
+        assert_aborts("metal::checked_tests::wait_ok_aborts_on_a_failed_buffer", || {
+            let (g, out) = gpu();
+            failed_cb(&g, &out).wait_ok();
+        }, "[inkling] Metal command buffer failed");
+    }
+
+    /// jktv: `CmdLog::check_ok` on a log holding a failed buffer aborts. Making `check_ok` ignore the failure fails this.
+    #[test]
+    fn check_ok_aborts_on_a_failed_buffer_in_the_log() {
+        assert_aborts("metal::checked_tests::check_ok_aborts_on_a_failed_buffer_in_the_log", || {
+            let (g, out) = gpu();
+            let log = CmdLog::default();
+            log.push(&failed_cb(&g, &out));
+            log.check_ok();
+        }, "[inkling] Metal command buffer failed");
+    }
+
+    /// jktv: the clean counterpart, so the two abort tests above cannot pass on an abort that always happens.
+    #[test]
+    fn check_ok_and_wait_ok_do_not_abort_on_clean_buffers() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, out) = gpu();
+        let log = CmdLog::default();
+        let (a, _k1) = run(&g, &out, false);
+        log.push(&a);
+        let (b, _k2) = run(&g, &out, false);
+        b.wait_ok();
+        log.check_ok();
+        assert!(log.is_empty(), "a finished clean buffer must leave the log");
+    }
+
+    /// jktv: under `INK_STRICT_WORKING_SET=1` (here the policy field, set to what the variable parses to) a working set over
+    /// budget is fatal, with the strict-mode text. Removing the `fatal` in `check_working_set` fails this.
+    #[test]
+    fn strict_working_set_over_budget_aborts() {
+        assert_aborts("metal::checked_tests::strict_working_set_over_budget_aborts", || {
+            let (mut g, _out) = gpu();
+            g.ws = WorkingSetPolicy::from_vars(Some("0.001"), Some("1")).unwrap();
+            let _big = g.buffer(8 << 20);          // 8 MiB against a 1 MiB budget
+            g.check_working_set();
+        }, "refusing to continue (INK_STRICT_WORKING_SET=1)");
+    }
+
+    /// jktv: the same over-budget state without strict only warns (no abort), and under budget is silent.
+    #[test]
+    fn non_strict_working_set_over_budget_does_not_abort() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut g, _out) = gpu();
+        g.ws = WorkingSetPolicy::from_vars(Some("0.001"), None).unwrap();
+        let _big = g.buffer(8 << 20);
+        g.check_working_set();
+        assert!(g.ws_warned.get(), "an over-budget non-strict check must warn");
+        let (mut g2, _o2) = gpu();
+        g2.ws = WorkingSetPolicy::from_vars(Some("1000"), Some("1")).unwrap();
+        g2.check_working_set();                      // strict but far under budget: no abort
+        assert!(!g2.ws_warned.get());
     }
 
     #[test]

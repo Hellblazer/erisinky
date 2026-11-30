@@ -263,7 +263,8 @@ impl StaticState {
         *self.gauges.engine.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The body of `GET /health` once the model is loaded. `queue_depth` is the jobs waiting behind the running one.
+    /// The body of `GET /health` once the model is loaded. The counters come from one snapshot under a mutex that is held
+    /// for a copy only, never across engine work, so this never waits on the engine. `queue_depth` is the jobs waiting behind the running one.
     /// `engine_heartbeat_age_ms` is the time since the engine thread last showed life (an idle thread every
     /// `heartbeat_interval`, a running job on every delta): it grows during a prefill and when the engine hangs, and
     /// `engine_busy` says whether a job is running. The counters are the prefix cache's (`prefix::PrefixStats`), the park counters and the store's bytes and entries (gj36.3.1) among them, and the pinned head's counters, tokens and

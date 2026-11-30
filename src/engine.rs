@@ -684,9 +684,11 @@ impl Engine {
     /// full-attention rows); `headroom` adds slack for the tokens about to be generated so growth stays rare.
     pub fn reserve(&self, n: usize, headroom: bool) {
         assert!(n <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
-        let grow = |buf: &std::cell::RefCell<Buf>, capc: &std::cell::Cell<usize>, need: usize, limit: usize, nslots: usize| {
+        // returns whether the buffer was reallocated: the working-set check below runs only after a grow, since `reserve` is also
+        // called per token (`gen_reserve`) and nothing changed then
+        let grow = |buf: &std::cell::RefCell<Buf>, capc: &std::cell::Cell<usize>, need: usize, limit: usize, nslots: usize| -> bool {
             let old = capc.get();
-            if need <= old { return; }
+            if need <= old { return false; }
             // slack for the tokens about to be generated: INK_HEADROOM=a,b -> need/a (at least b positions)
             let (hd, hm) = std::env::var("INK_HEADROOM").ok().and_then(|v| v.split_once(',').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))).unwrap_or((16, 0));
             let want = if headroom { need + (need / hd).max(hm) } else { need };
@@ -700,13 +702,14 @@ impl Engine {
             }
             *buf.borrow_mut() = nb;
             capc.set(cap);
+            true
         };
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         let n_full = N_SLOT - n_swa;
         assert!(n <= dense_ctx_limit(n_full), "single-stream dense KV cache ({n} tok) exceeds 32-bit offsets; use 64-bit Kv256kPool for 256K+");
-        grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
-        grow(&self.kv_full, &self.full_cap, n, self.max_ctx, n_full);
-        self.gpu.check_working_set();
+        let grew_swa = grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
+        let grew_full = grow(&self.kv_full, &self.full_cap, n, self.max_ctx, n_full);
+        if grew_swa || grew_full { self.gpu.check_working_set(); }
     }
     /// Allocate (or enlarge) the batch arena for a prefill of `t` tokens. Nothing may be in flight on the GPU.
     pub fn ensure_batch(&self, t: usize) {
@@ -1920,7 +1923,10 @@ impl Engine {
     fn mix_t(&self, e: &Enc, cls: u32, jobs: &[MixJob], t: usize) { self.mix_impl(e, cls, jobs, t, true); }
     fn mix_impl(&self, e: &Enc, cls: u32, jobs: &[MixJob], t: usize, batch: bool) {
         if self.skip.get() & (1 << cls) != 0 { return; }
-        if batch && std::env::var("INK_OLD_MIXB").is_err() {
+        // INK_OLD_MIXB (dev A/B) sends prefill jobs to the decode-layout `k_mix` instead of the batch kernels. `k_mix` does not
+        // write the fp16 outputs the tensor path reads, so it is honoured only with INK_NO_HGEMM (or INK_NO_TENSOR) set, where
+        // no job carries them; otherwise it is ignored.
+        if batch && !(std::env::var("INK_OLD_MIXB").is_ok() && !self.hgemm) {
             // independent jobs run concurrently (no barrier between them)
             for j in jobs {
                 let j = MixJob { ntok: t as u32, ..*j };
