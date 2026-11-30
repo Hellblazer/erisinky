@@ -222,10 +222,9 @@ fn path_b(ctx: &mut EngineCtx, ids: &[u32], n: usize, forced: Option<&[u32]>) ->
     Ok(positions(ctx.engine(), ids.len(), n, forced))
 }
 
-/// Overwrite every K/V byte the engine holds (the full-attention rows and the sliding-window ring) with a pattern that is
-/// finite as fp16 and is nobody's data. The ring gets 0x5A5A (about 200), the rows 0x3C3C (about 1.06): with 0x5A5A in the
-/// rows, `--swap-control-exchange` (half the swapped-in rows left as the poison) gave NaN logits, which the sampler aborts
-/// on, so the control ended the process instead of being seen. Nothing may be in flight.
+/// Overwrite every K/V byte the engine holds with a pattern that is finite as fp16 and is nobody's data: 0x5A5A (about
+/// 200) in the sliding-window ring, 0x3C3C (about 1.06) in the full-attention rows. A half-poisoned exchange with 0x5A5A in
+/// the rows makes the logits NaN, which the sampler aborts on. Nothing may be in flight.
 fn poison_kv(eng: &Engine) {
     for (b, byte) in [(&eng.kv_swa, 0x5A), (&eng.kv_full, 0x3C)] {
         let b = b.borrow();
