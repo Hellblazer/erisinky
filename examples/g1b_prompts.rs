@@ -10,7 +10,7 @@
 //!
 //! * agentic: G1a fixture `tests/fixtures/g1a/p0-run1-req08.json` (the last request of
 //!   `tests/fixtures/qwen-code-0.15.6/run-1.jsonl`) rendered through the server path, as G1a's request mode does
-//!   (`parse_chat_request` -> `render_prompt_segments`, tokenized by `tokenize_segments`), then cut to its tail:
+//!   (`parse_chat_request` -> `render_input`, tokenized by `tokenize_segments`), then cut to its tail:
 //!   the longest suffix that starts at a `<|message_...|>` control token and is at most `MAX_TOK` tokens. The
 //!   whole request (63 tool declarations) is about 42K tokens, so the head would be tool declarations only.
 //! * source: `src/tokenizer.rs` from the top, cut at the last line end that keeps it at most `MAX_TOK` tokens; raw
@@ -24,7 +24,7 @@
 //! Only the GGUF header is read; `Engine::load` is never called.
 
 use inkling::gguf::Gguf;
-use inkling::openai::convert::render_prompt_segments;
+use inkling::openai::convert::render_input;
 use inkling::openai::render::{segments_text, tokenize_segments};
 use inkling::openai::request::parse_chat_request;
 use inkling::tokenizer::Tokenizer;
@@ -59,7 +59,7 @@ fn json_str(s: &str) -> String {
 /// The request body rendered through the server path: (prompt text, token count).
 fn render(tk: &Tokenizer, body: &str) -> (String, Vec<u32>) {
     let req = parse_chat_request(body.as_bytes()).unwrap_or_else(|e| panic!("parse: {e}"));
-    let segs = render_prompt_segments(&req).unwrap_or_else(|e| panic!("render: {}", e.message));
+    let (segs, _) = render_input(&req, None).unwrap_or_else(|e| panic!("render: {}", e.message));
     (segments_text(&segs), tokenize_segments(tk, &segs))
 }
 

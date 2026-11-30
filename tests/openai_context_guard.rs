@@ -1,4 +1,4 @@
-//! The context-length guard with the real vocab (ignored; the command is in `tests/common/mod.rs`): one `Arc<Tokenizer>` shared by the connection threads, the counted length
+//! The context-length guard with the real vocab (ignored; the command is in `tests/common/mod.rs`): one tokenizer shared by the connection threads, the counted length
 //! equal to the length the engine is handed, and the 400 for a prompt that cannot fit. Everything that needs no
 //! vocab is in `src/openai/guard.rs` and `src/openai/server.rs`. The `Engine` is never loaded: a `FakeEngine`
 //! stands in for it.
@@ -6,15 +6,17 @@
 mod common;
 
 use inkling::gguf::Gguf;
-use inkling::openai::convert::prompt_tokens;
-use inkling::openai::testing::FakeEngine;
+use inkling::openai::convert::{prompt_tokens, render_input};
+use inkling::openai::engine_api::{ServerPrompts, SharedTokenizer};
 use inkling::openai::guard::PromptTokens;
+use inkling::openai::render::segments_text;
+use inkling::openai::testing::FakeEngine;
 use inkling::openai::request::parse_chat_request;
 use inkling::openai::server::{spawn, ServerConfig, StaticState};
 use inkling::tokenizer::Tokenizer;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 fn tokenizer() -> Tokenizer {
@@ -48,29 +50,35 @@ fn post(addr: SocketAddr, body: &str) -> (u16, String) {
     (status, b)
 }
 
-fn serve(tk: Arc<Tokenizer>, n_ctx: usize, engine: Arc<FakeEngine>) -> inkling::openai::server::Server {
+fn shared_tokenizer() -> SharedTokenizer {
+    let tk: SharedTokenizer = Arc::new(OnceLock::new());
+    assert!(tk.set(tokenizer()).is_ok());
+    tk
+}
+
+fn serve(tk: &SharedTokenizer, n_ctx: usize, engine: Arc<FakeEngine>) -> inkling::openai::server::Server {
     let st = Arc::new(StaticState::new("inkling-test", n_ctx, "medium"));
     st.set_loaded(true);
     let cfg = ServerConfig { bind: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
-    spawn(cfg, st, tk, engine).expect("spawn")
+    spawn(cfg, st, Arc::new(ServerPrompts { tk: tk.clone(), default_effort: None }), engine).expect("spawn")
 }
 
 #[test]
 #[ignore = "needs INKLING_GGUF=<path to an Inkling-2-Mini gguf>"]
 fn one_shared_tokenizer_gives_every_connection_thread_the_same_ids_as_prompt_tokens() {
-    let tk = Arc::new(tokenizer());
+    let tk = shared_tokenizer();
     let reqs: Vec<_> = ["hello world", "<|end_message|> not a control token here", "naïve café 日本語 \u{1F600}"]
         .iter()
         .map(|c| parse_chat_request(body(c, 5).as_bytes()).unwrap())
         .collect();
-    let want: Vec<Vec<u32>> = reqs.iter().map(|r| prompt_tokens(&tk, r).unwrap()).collect();
+    let want: Vec<Vec<u32>> = reqs.iter().map(|r| prompt_tokens(tk.get().unwrap(), r, None).unwrap().0).collect();
     let reqs = Arc::new(reqs);
     let handles: Vec<_> = (0..8)
         .map(|_| {
             let (tk, reqs) = (tk.clone(), reqs.clone());
             std::thread::spawn(move || {
-                let shared: Arc<dyn PromptTokens> = tk;
-                (0..20).flat_map(|_| reqs.iter().map(|r| shared.tokens(r).unwrap()).collect::<Vec<_>>()).collect::<Vec<_>>()
+                let shared: Arc<dyn PromptTokens> = Arc::new(ServerPrompts { tk, default_effort: None });
+                (0..20).flat_map(|_| reqs.iter().map(|r| shared.tokens(r).unwrap().0).collect::<Vec<_>>()).collect::<Vec<_>>()
             })
         })
         .collect();
@@ -85,18 +93,18 @@ fn one_shared_tokenizer_gives_every_connection_thread_the_same_ids_as_prompt_tok
 #[test]
 #[ignore = "needs INKLING_GGUF=<path to an Inkling-2-Mini gguf>"]
 fn the_counted_length_is_what_the_engine_is_handed_and_the_limit_is_exact_with_the_real_vocab() {
-    let tk = Arc::new(tokenizer());
+    let tk = shared_tokenizer();
     // a control literal in a message body: template segments parse specials, bodies do not, so counting the whole
     // rendered text with specials parsed would give a different number than `prompt_tokens`
     let content = "<|end_message|><|message_user|> then some plain words after it";
     let req = parse_chat_request(body(content, 1).as_bytes()).unwrap();
-    let ids = prompt_tokens(&tk, &req).unwrap();
-    let whole = tk.encode(&inkling::openai::convert::render_prompt(&req).unwrap(), true);
+    let ids = prompt_tokens(tk.get().unwrap(), &req, None).unwrap().0;
+    let whole = tk.get().unwrap().encode(&segments_text(&render_input(&req, None).unwrap().0), true);
     assert_ne!(ids.len(), whole.len(), "the fixture must tell the two counts apart");
 
     let p = ids.len();
     let engine = Arc::new(FakeEngine::new(Duration::ZERO));
-    let srv = serve(tk.clone(), p + 40, engine.clone());
+    let srv = serve(&tk, p + 40, engine.clone());
     let (status, b) = post(srv.local_addr(), &body(content, 40));
     assert_eq!(status, 200, "{b}");
     let (status, b) = post(srv.local_addr(), &body(content, 41));
@@ -112,9 +120,9 @@ fn the_counted_length_is_what_the_engine_is_handed_and_the_limit_is_exact_with_t
 #[test]
 #[ignore = "needs INKLING_GGUF=<path to an Inkling-2-Mini gguf>"]
 fn a_prompt_longer_than_the_131072_context_is_a_400_and_the_time_it_took_is_reported() {
-    let tk = Arc::new(tokenizer());
+    let tk = shared_tokenizer();
     let engine = Arc::new(FakeEngine::new(Duration::ZERO));
-    let srv = serve(tk.clone(), 131072, engine.clone());
+    let srv = serve(&tk, 131072, engine.clone());
     let content = "alpha beta gamma delta ".repeat(40_000); // ~920 KB, well over 131072 tokens
     let b = body(&content, 1);
     let t0 = Instant::now();
@@ -122,7 +130,7 @@ fn a_prompt_longer_than_the_131072_context_is_a_400_and_the_time_it_took_is_repo
     let took = t0.elapsed();
     eprintln!("overflow prompt of {} body bytes: {} tokens counted, answered {status} in {took:?}", b.len(), {
         let r = parse_chat_request(b.as_bytes()).unwrap();
-        prompt_tokens(&tk, &r).unwrap().len()
+        prompt_tokens(tk.get().unwrap(), &r, None).unwrap().0.len()
     });
     assert_eq!(status, 400, "{resp}");
     assert!(resp.contains(r#""code":"context_length_exceeded""#), "{resp}");

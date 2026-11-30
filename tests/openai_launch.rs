@@ -50,16 +50,16 @@ fn the_effort_flag_reaches_the_tokenized_prompt_and_the_token_log_gets_a_line_pe
     let req = |extra: &str| parse_chat_request(format!(r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"temperature":0,"max_tokens":8{extra}}}"#).as_bytes()).unwrap();
 
     let r = req("");
-    let ids = w.prompts.tokens(&r).unwrap();
+    let ids = w.prompts.tokens(&r).unwrap().0;
     assert!(text_of(&ids).contains("Thinking effort level: 0.1"), "{}", text_of(&ids));
 
     let own = req(r#","reasoning_effort":"high""#);
-    let ids_own = w.prompts.tokens(&own).unwrap();
+    let ids_own = w.prompts.tokens(&own).unwrap().0;
     let t = text_of(&ids_own);
     assert!(t.contains("Thinking effort level: 0.9") && !t.contains("Thinking effort level: 0.1"), "{t}");
 
     for r in [&r, &own] {
-        let ids = w.prompts.tokens(r).unwrap();
+        let ids = w.prompts.tokens(r).unwrap().0;
         let prompt = Prompt::for_request(r, ids, 16384, 4096).unwrap();
         real.generate(r, &prompt, &mut Quiet).unwrap();
     }

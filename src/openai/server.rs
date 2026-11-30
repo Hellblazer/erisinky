@@ -945,7 +945,7 @@ fn chat(stream: &mut TcpStream, head: &mut Head, ctx: &Ctx) {
             return write_error(stream, 503, "server_error", "too many requests are being parsed; retry", &[("Retry-After", "1")]);
         };
         parse_chat_request(&body).and_then(|req| {
-            let (ids, head) = ctx.prompts.tokens_with_head(&req)?;
+            let (ids, head) = ctx.prompts.tokens(&req)?;
             Ok((req, ids, head))
         })
     };
@@ -1133,8 +1133,7 @@ mod tests {
     use super::*;
     use crate::multistream::{parse_json, JVal};
     use crate::openai::engine_api::{EngineApi, EngineStats, GenSummary, JobSink};
-    use crate::openai::testing::{FakeEngine, FakeScript};
-    use crate::openai::guard::ByteTokens;
+    use crate::openai::testing::{ByteTokens, FakeEngine, FakeScript};
     use crate::openai::parse::{Delta, FinishReason, ToolCall};
     use crate::openai::request::{ApiError, ChatRequest};
     use crate::openai::request::MAX_BODY_BYTES;
@@ -2246,7 +2245,7 @@ mod tests {
     /// What `ByteTokens` counts for `guarded_body`: the same number whatever the stream flag or `max_tokens`.
     fn guarded_len() -> usize {
         let req = parse_chat_request(guarded_body(false, None).as_bytes()).unwrap();
-        ByteTokens.tokens(&req).unwrap().len()
+        ByteTokens.tokens(&req).unwrap().0.len()
     }
 
     fn start_ctx(n_ctx: usize, cfg: ServerConfig, engine: Arc<FakeEngine>) -> Server {
@@ -2450,7 +2449,7 @@ mod tests {
     }
 
     impl PromptTokens for SlowTokens {
-        fn tokens(&self, req: &ChatRequest) -> Result<Vec<u32>, ApiError> {
+        fn tokens(&self, req: &ChatRequest) -> Result<(Vec<u32>, usize), ApiError> {
             self.entered.fetch_add(1, Ordering::SeqCst);
             let (lock, cv) = &*self.open;
             let mut open = lock.lock().unwrap();

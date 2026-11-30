@@ -38,7 +38,6 @@
 //! context). `Prompt::clamp` carries which of the two kinds of budget the job has.
 
 use super::request::{ApiError, ChatRequest};
-use crate::tokenizer::Tokenizer;
 
 /// What a job carries to the engine thread: the prompt already tokenized on the connection thread, and the output
 /// budget the guard checked it against. `max_tokens` counts thinking tokens.
@@ -95,52 +94,11 @@ impl Prompt {
     }
 }
 
-/// Renders and tokenizes a request exactly as the engine will prefill it. The server calls it from many
-/// connection threads at once through an `Arc`, so an implementation is read-only.
+/// Renders and tokenizes a request exactly as the engine will prefill it, and says how many of the leading ids are the
+/// head of the prompt (`Prompt::head`; 0 when the source cannot tell). The server calls it from many connection threads
+/// at once through an `Arc`, so an implementation is read-only.
 pub trait PromptTokens: Send + Sync {
-    fn tokens(&self, req: &ChatRequest) -> Result<Vec<u32>, ApiError>;
-
-    /// `tokens`, and how many of the leading ids are the head of the prompt (`Prompt::head`). The default knows no
-    /// head: 0.
-    fn tokens_with_head(&self, req: &ChatRequest) -> Result<(Vec<u32>, usize), ApiError> {
-        self.tokens(req).map(|ids| (ids, 0))
-    }
-}
-
-/// The real tokenizer: `convert::prompt_tokens`, template segments with control tokens parsed and message bodies
-/// as plain text (Decision 11).
-impl PromptTokens for Tokenizer {
-    fn tokens(&self, req: &ChatRequest) -> Result<Vec<u32>, ApiError> {
-        super::convert::prompt_tokens(self, req)
-    }
-
-    fn tokens_with_head(&self, req: &ChatRequest) -> Result<(Vec<u32>, usize), ApiError> {
-        super::convert::prompt_tokens_head_with(self, req, None)
-    }
-}
-
-// `Tokenizer` is plain data (`Vec`, `HashMap`, arrays, `u32`), so one `Arc<Tokenizer>` is shared by every
-// connection thread. This line fails the build if a field ever stops being `Send + Sync`.
-const _: fn() = || {
-    fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<Tokenizer>();
-};
-
-/// A stand-in for tests without a vocab: the real renderer (`convert::render_prompt`, so a refusal from T is a
-/// refusal here too), then one token id per byte of the rendered text.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ByteTokens;
-
-impl PromptTokens for ByteTokens {
-    fn tokens(&self, req: &ChatRequest) -> Result<Vec<u32>, ApiError> {
-        super::convert::render_prompt(req).map(|s| (0..s.len() as u32).collect())
-    }
-
-    fn tokens_with_head(&self, req: &ChatRequest) -> Result<(Vec<u32>, usize), ApiError> {
-        let (segs, head) = super::convert::render_prompt_segments_head_with(req, None)?;
-        let n = super::render::segments_text(&segs).len();
-        Ok(((0..n as u32).collect(), super::render::segments_text(&segs[..head]).len()))
-    }
+    fn tokens(&self, req: &ChatRequest) -> Result<(Vec<u32>, usize), ApiError>;
 }
 
 /// Does `new_tokens` more prompt tokens after `n_past` committed ones, plus a budget of `max_tokens` output
@@ -262,41 +220,10 @@ mod tests {
     }
 
     #[test]
-    fn byte_tokens_count_the_rendered_prompt_and_pass_a_refusal_from_t_through() {
-        let r = req("");
-        let ids = ByteTokens.tokens(&r).unwrap();
-        assert_eq!(ids.len(), super::super::convert::render_prompt(&r).unwrap().len());
-        assert!(ids.len() > 2, "the template adds its own text around 'hi'");
-        let e = ByteTokens.tokens(&req(r#", "reasoning_effort": "bogus""#)).unwrap_err();
-        assert_eq!(e.status, 400);
-    }
-
-    #[test]
-    fn a_source_that_cannot_tell_has_no_head_and_a_prompt_carries_the_head_it_is_given_cut_to_its_length() {
-        struct Plain;
-        impl PromptTokens for Plain {
-            fn tokens(&self, _: &ChatRequest) -> Result<Vec<u32>, ApiError> {
-                Ok(vec![1, 2, 3])
-            }
-        }
-        assert_eq!(Plain.tokens_with_head(&req("")).unwrap(), (vec![1, 2, 3], 0), "the default knows no head");
+    fn a_prompt_carries_the_head_it_is_given_cut_to_its_length() {
         let p = prompt_of("", 3, 100, 1000).unwrap();
         assert_eq!(p.head, 0, "for_request knows no head");
         assert_eq!(p.clone().with_head(2).head, 2);
         assert_eq!(p.with_head(9).head, 3, "never past the prompt");
-    }
-
-    #[test]
-    fn byte_tokens_report_the_head_as_the_bytes_of_the_tool_declaration() {
-        let r = parse_chat_request(
-            br#"{"model":"m","tools":[{"type":"function","function":{"name":"f","parameters":{}}}],"messages":[{"role":"system","content":"S"},{"role":"user","content":"hi"}]}"#,
-        )
-        .unwrap();
-        let (ids, head) = ByteTokens.tokens_with_head(&r).unwrap();
-        assert_eq!(ids, ByteTokens.tokens(&r).unwrap(), "the same ids as `tokens`");
-        let text = super::super::convert::render_prompt(&r).unwrap();
-        let head_text = &text[..head];
-        assert!(head_text.starts_with("<|message_system|>tool_declare") && head_text.ends_with("}]<|end_message|>"), "{head_text}");
-        assert!(text[head..].starts_with("<|message_system|><|content_text|>S<|end_message|>"), "{}", &text[head..]);
     }
 }

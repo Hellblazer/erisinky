@@ -65,7 +65,7 @@ fn a_swapped_back_context_prefills_what_a_live_one_would_and_replies_the_same() 
     let run = |e: &mut RealEngine, messages: &str| -> (String, String) {
         let body = format!(r#"{{"model":"m","messages":{messages},"temperature":0,"max_tokens":24}}"#);
         let req = parse_chat_request(body.as_bytes()).unwrap();
-        let ids = prompts.tokens(&req).unwrap();
+        let ids = prompts.tokens(&req).unwrap().0;
         let prompt = Prompt::for_request(&req, ids, 16384, max_ctx).unwrap();
         let mut c = Collect::default();
         e.generate(&req, &prompt, &mut c).unwrap();
@@ -82,7 +82,7 @@ fn a_swapped_back_context_prefills_what_a_live_one_would_and_replies_the_same() 
 
     // A request that is the context's own tokens (prompt and reply) and a few more: an append, which needs the conv
     // state of the context's very end and so only works when the snapshot at the end came back with the K/V.
-    let suffix = prompts.tokens(&parse_chat_request(br#"{"model":"m","messages":[{"role":"user","content":"And the last item?"}],"temperature":0,"max_tokens":24}"#).unwrap()).unwrap();
+    let suffix = prompts.tokens(&parse_chat_request(br#"{"model":"m","messages":[{"role":"user","content":"And the last item?"}],"temperature":0,"max_tokens":24}"#).unwrap()).unwrap().0;
     let run_append = |e: &mut RealEngine, base: &[u32]| -> (String, String) {
         let ids: Vec<u32> = base.iter().chain(suffix.iter()).copied().collect();
         let req = parse_chat_request(br#"{"model":"m","messages":[{"role":"user","content":"x"}],"temperature":0,"max_tokens":24}"#).unwrap();

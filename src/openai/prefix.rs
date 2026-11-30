@@ -252,6 +252,16 @@ pub enum PrepareError {
     Ctx(CtxError),
 }
 
+impl std::fmt::Display for PrepareError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PrepareError::Guard(e) => write!(f, "{e}"),
+            PrepareError::Cancelled(_) => f.write_str("cancelled"),
+            PrepareError::Ctx(e) => write!(f, "{e}"),
+        }
+    }
+}
+
 /// What `plan` needs to know of a checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CkInfo {
@@ -338,23 +348,6 @@ impl PrefixReport {
     pub fn cached_after_cancel(&self, held: usize) -> usize {
         held.saturating_sub(self.prefilled_tokens).min(self.prompt_tokens)
     }
-
-    /// `prompt_tokens=N prefilled_tokens=M committed=C lcp=L rollback=<depth|none> restore=<exact|none>
-    /// full_reprefill=<yes|no>`: the prefix half of the request log line (`reqlog`), which P3 parses.
-    pub fn fields(&self) -> String {
-        let rollback = self.rollback.map_or("none".to_string(), |d| d.to_string());
-        let restore = if self.restore_exact { "exact" } else { "none" };
-        let full = if self.full_reprefill { "yes" } else { "no" };
-        format!(
-            "prompt_tokens={} prefilled_tokens={} committed={} lcp={} rollback={rollback} restore={restore} full_reprefill={full}",
-            self.prompt_tokens, self.prefilled_tokens, self.committed, self.lcp
-        )
-    }
-
-    /// `req=<id> ` followed by `fields()`.
-    pub fn line(&self, req_id: &str) -> String {
-        format!("req={req_id} {}", self.fields())
-    }
 }
 
 /// Counters over the life of the cache. A full re-prefill is not a rollback (residual z7dk).
@@ -392,10 +385,10 @@ pub struct PrefixCache<S> {
     /// `Some(prompt length)` between `prepare` and `finish`.
     prompt_len: Option<usize>,
     stats: PrefixStats,
-    log: Box<dyn FnMut(&str)>,
-    /// Contexts set aside while another one is live (gj36.3.1); empty and off unless `with_parking` was called.
+    /// Contexts set aside while another one is live; empty and off unless `with_parking` was called.
     parked: ParkedLru<S>,
-    park_log: Box<dyn FnMut(&str)>,
+    /// Where the park, swap, evict and pin lines go.
+    events: Box<dyn FnMut(&str)>,
     /// Pinned-head snapshots are taken only when this is on (`with_pin`).
     pin_on: bool,
     /// The snapshot at the end of the shared head (bead eza3); outside the parked-context cap.
@@ -408,16 +401,15 @@ pub struct PrefixCache<S> {
 }
 
 impl<S: SnapshotInfo> PrefixCache<S> {
-    /// `log` gets one line per request, without a prefix: `req=7 prompt_tokens=...`.
-    pub fn new(log: impl FnMut(&str) + 'static) -> Self {
+    /// `events` gets one line per park, swap, eviction and pin action.
+    pub fn new(events: impl FnMut(&str) + 'static) -> Self {
         PrefixCache {
             committed: Vec::new(),
             cks: Vec::new(),
             prompt_len: None,
             stats: PrefixStats::default(),
-            log: Box::new(log),
             parked: ParkedLru::new(0),
-            park_log: Box::new(|_| {}),
+            events: Box::new(events),
             pin_on: false,
             pin: None,
             live_turns: 0,
@@ -425,12 +417,9 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         }
     }
 
-    /// Turn the pinned head on or off (bead eza3, module doc "The pinned head"). Off drops a pin already held.
+    /// Turn the pinned head on or off (module doc, "The pinned head").
     pub fn with_pin(mut self, on: bool) -> Self {
         self.pin_on = on;
-        if !on {
-            self.pin = None;
-        }
         self
     }
 
@@ -450,11 +439,9 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         self.pin = None;
     }
 
-    /// Turn parking on: a byte-capped LRU of parked contexts (`cap` bytes, 0 keeps it off) with one `log` line per
-    /// park, swap and eviction.
-    pub fn with_parking(mut self, cap: usize, log: impl FnMut(&str) + 'static) -> Self {
+    /// Turn parking on: a byte-capped LRU of parked contexts (`cap` bytes, 0 keeps it off).
+    pub fn with_parking(mut self, cap: usize) -> Self {
         self.parked = ParkedLru::new(cap);
-        self.park_log = Box::new(log);
         self
     }
 
@@ -515,52 +502,16 @@ impl<S: SnapshotInfo> PrefixCache<S> {
     }
 
     /// Bring the context to `req` minus whatever it already holds. On `Ok` the context holds exactly `req`, and
-    /// `ctx.first_token()` and the engine's logits are those of its last token (`report.logits` says whether they
-    /// were computed or restored). The caller generates, then calls `finish` (or `invalidate` when the engine
-    /// failed). On `Err` the cache has already invalidated itself.
-    pub fn prepare<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, req_id: &str, req: &[u32]) -> Result<PrefixReport, CtxError> {
-        self.prepare_headed(ctx, req_id, req, 0)
-    }
-
-    /// `prepare` for a request whose first `head` tokens are the head of its prompt (the tool declaration and the leading
-    /// system messages, `guard::Prompt::head`; 0 when it has none). A prefill that crosses the head's end snapshots there
-    /// (module doc, "The pinned head").
-    pub fn prepare_headed<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, req_id: &str, req: &[u32], head: usize) -> Result<PrefixReport, CtxError> {
-        self.prepare_guarded_headed(ctx, req_id, req, head, &mut |_, _| Ok(())).map_err(|e| match e {
-            PrepareError::Ctx(e) => e,
-            PrepareError::Guard(e) => CtxError::new(e.message),
-            PrepareError::Cancelled(_) => CtxError::new("cancelled"),
-        })
-    }
-
-    /// `prepare` with the engine-side context guard. `fit(n_past, new_tokens)` is called once the plan is chosen, with
-    /// the position the context will be at and the suffix that will be prefilled after it (module doc), before any
-    /// engine call. An `Err` from it ends the call as `PrepareError::Guard` and leaves everything untouched.
-    pub fn prepare_guarded<C: EngineContext<Snapshot = S>>(
-        &mut self,
-        ctx: &mut C,
-        req_id: &str,
-        req: &[u32],
-        fit: &mut dyn FnMut(usize, usize) -> Result<(), ApiError>,
-    ) -> Result<PrefixReport, PrepareError> {
-        self.prepare_guarded_headed(ctx, req_id, req, 0, fit)
-    }
-
-    /// `prepare_guarded` with the request's head length (`prepare_headed`).
-    pub fn prepare_guarded_headed<C: EngineContext<Snapshot = S>>(
-        &mut self,
-        ctx: &mut C,
-        req_id: &str,
-        req: &[u32],
-        head: usize,
-        fit: &mut dyn FnMut(usize, usize) -> Result<(), ApiError>,
-    ) -> Result<PrefixReport, PrepareError> {
-        self.prepare_cancellable(ctx, req_id, req, head, fit, &|| false)
-    }
-
-    /// `prepare_guarded_headed` that asks `cancelled` before each prefill chunk (bead ri8y, module doc "Cancelling a
-    /// prefill"). When it says true the prefill stops there and the call ends as `PrepareError::Cancelled`.
-    pub fn prepare_cancellable<C: EngineContext<Snapshot = S>>(
+    /// `ctx.first_token()` and the engine's logits are those of its last token (`report.logits` says whether they were
+    /// computed or restored). The caller generates, then calls `finish` (or `invalidate` when the engine failed). On any
+    /// `Err` but `Guard` the cache has already invalidated itself.
+    ///
+    /// `head` is the length in tokens of the request's head (`Prompt::head`; 0 for none): a prefill that crosses its end
+    /// snapshots there. `fit(n_past, new_tokens)` is the context guard (module doc): called once the plan is chosen,
+    /// with the position the context will be at and the suffix that will be prefilled after it, before any engine call;
+    /// an `Err` from it ends the call as `PrepareError::Guard` with everything untouched. `cancelled` is asked before
+    /// each prefill chunk; when it says true the prefill stops there and the call ends as `PrepareError::Cancelled`.
+    pub fn prepare<C: EngineContext<Snapshot = S>>(
         &mut self,
         ctx: &mut C,
         req_id: &str,
@@ -637,7 +588,6 @@ impl<S: SnapshotInfo> PrefixCache<S> {
                     // checkpoint is the end of a prompt). No checkpoint stands past it: `apply` already dropped those
                     // past the lcp, and the plan restores the latest one at or before the lcp, so the rest are at or
                     // below where the prefill started. Nothing is outstanding, so no `finish` follows.
-                    (self.log)(&report.line(req_id));
                     return Err(PrepareError::Cancelled(report));
                 }
                 self.stats.requests += 1;
@@ -663,7 +613,6 @@ impl<S: SnapshotInfo> PrefixCache<S> {
                 self.committed.extend_from_slice(&req[start..start + fed]);
                 self.promote(ctx);
                 self.prompt_len = Some(req.len());
-                (self.log)(&report.line(req_id));
                 Ok(report)
             }
             Err(PrepareError::Guard(e)) => Err(PrepareError::Guard(e)),
@@ -675,7 +624,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
     }
 
     fn event(&mut self, line: String) {
-        (self.park_log)(&line);
+        (self.events)(&line);
     }
 
     /// The head length of the pin when `req` starts with the pinned tokens, else `None`: the pin describes `req`'s first
@@ -1041,26 +990,26 @@ impl<S: SnapshotInfo> PrefixCache<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::openai::testing::{CtxCall, FakeContext, FakeSnapshot};
+    use crate::openai::testing::{prepare_plain, CtxCall, FakeContext, FakeSnapshot};
     use std::cell::RefCell;
     use std::rc::Rc;
 
     struct Rig {
         ctx: FakeContext,
         cache: PrefixCache<FakeSnapshot>,
-        lines: Rc<RefCell<Vec<String>>>,
+        events: Rc<RefCell<Vec<String>>>,
     }
 
     impl Rig {
         fn new() -> Rig {
-            let lines = Rc::new(RefCell::new(Vec::new()));
-            let sink = lines.clone();
-            Rig { ctx: FakeContext::new(), cache: PrefixCache::new(move |l| sink.borrow_mut().push(l.to_string())), lines }
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let sink = events.clone();
+            Rig { ctx: FakeContext::new(), cache: PrefixCache::new(move |l| sink.borrow_mut().push(l.to_string())), events }
         }
 
         /// One request with its generation. The context ends with `req ++ gen`.
         fn turn(&mut self, id: &str, req: &[u32], gen: &[u32]) -> PrefixReport {
-            let r = self.cache.prepare(&mut self.ctx, id, req).expect("prepare");
+            let r = prepare_plain(&mut self.cache, &mut self.ctx, id, req).expect("prepare");
             assert_eq!(self.ctx.kv(), req, "after prepare the context holds the request");
             assert!(self.ctx.coherent());
             // Whatever way the request was served, the first token is the one a fresh context would produce.
@@ -1069,10 +1018,6 @@ mod tests {
             self.cache.finish(gen, req.len() + gen.len()).expect("finish");
             assert!(self.ctx.coherent());
             r
-        }
-
-        fn last_line(&self) -> String {
-            self.lines.borrow().last().cloned().unwrap_or_default()
         }
 
         fn non_snapshot_calls(&self) -> Vec<CtxCall> {
@@ -1204,28 +1149,28 @@ mod tests {
         assert_eq!((s.rollbacks, s.full_reprefills), (0, 1), "a full re-prefill is not a rollback");
     }
 
+    /// `(prompt_tokens, prefilled_tokens, committed, lcp, rollback, restore_exact, full_reprefill)` of a report.
+    fn fields(r: &PrefixReport) -> (usize, usize, usize, usize, Option<usize>, bool, bool) {
+        (r.prompt_tokens, r.prefilled_tokens, r.committed, r.lcp, r.rollback, r.restore_exact, r.full_reprefill)
+    }
+
     #[test]
-    fn every_request_logs_one_line_with_its_depth_or_none() {
+    fn every_request_reports_its_depth_or_none() {
         let mut r = Rig::new();
         let p = seq(100, 10);
         let g = seq(200, 5);
         // cold
-        r.turn("a1", &p, &g);
-        assert_eq!(r.last_line(), "req=a1 prompt_tokens=10 prefilled_tokens=10 committed=0 lcp=0 rollback=none restore=none full_reprefill=no");
+        assert_eq!(fields(&r.turn("a1", &p, &g)), (10, 10, 0, 0, None, false, false));
         // append: the committed list (15) is a prefix of the request
-        r.turn("a2", &cat(&[&p, &g, &[300, 301]]), &seq(400, 3));
-        assert_eq!(r.last_line(), "req=a2 prompt_tokens=17 prefilled_tokens=2 committed=15 lcp=15 rollback=none restore=none full_reprefill=no");
+        assert_eq!(fields(&r.turn("a2", &cat(&[&p, &g, &[300, 301]]), &seq(400, 3))), (17, 2, 15, 15, None, false, false));
         // rollback: committed is 20 long, prompt checkpoints at 10 and 17, diverge at 18
         let req = cat(&[&p, &g, &[300, 301], &[400], &[777], &seq(500, 2)]);
-        r.turn("a3", &req, &[]);
-        assert_eq!(r.last_line(), "req=a3 prompt_tokens=21 prefilled_tokens=4 committed=20 lcp=18 rollback=3 restore=none full_reprefill=no");
+        assert_eq!(fields(&r.turn("a3", &req, &[])), (21, 4, 20, 18, Some(3), false, false));
         // full re-prefill
-        r.turn("a4", &seq(900, 6), &seq(950, 2));
-        assert_eq!(r.last_line(), "req=a4 prompt_tokens=6 prefilled_tokens=6 committed=21 lcp=0 rollback=none restore=none full_reprefill=yes");
-        // exact retry: a restore alone, two generated tokens given up. Not a rollback: restore=exact.
-        r.turn("a5", &seq(900, 6), &[]);
-        assert_eq!(r.last_line(), "req=a5 prompt_tokens=6 prefilled_tokens=0 committed=8 lcp=6 rollback=none restore=exact full_reprefill=no");
-        assert_eq!(r.lines.borrow().len(), 5, "one line per request");
+        assert_eq!(fields(&r.turn("a4", &seq(900, 6), &seq(950, 2))), (6, 6, 21, 0, None, false, true));
+        // exact retry: a restore alone, two generated tokens given up. Not a rollback: restore_exact.
+        assert_eq!(fields(&r.turn("a5", &seq(900, 6), &[])), (6, 0, 8, 6, None, true, false));
+        assert!(r.events.borrow().is_empty(), "a cache with no parking or pin has nothing to say");
     }
 
     #[test]
@@ -1483,7 +1428,7 @@ mod tests {
         let p = seq(100, 10);
         r.turn("1", &p, &seq(200, 5));
         r.ctx.fail_prefill(true);
-        assert!(r.cache.prepare(&mut r.ctx, "2", &cat(&[&p, &[1]])).is_err());
+        assert!(prepare_plain(&mut r.cache, &mut r.ctx, "2", &cat(&[&p, &[1]])).is_err());
         assert!(r.cache.committed().is_empty());
         assert_eq!(r.cache.checkpoints(), Vec::<usize>::new());
         r.ctx.fail_prefill(false);
@@ -1500,7 +1445,7 @@ mod tests {
         let p = seq(100, 10);
         let g = seq(200, 5);
         // The engine sampled 5 tokens but fed only 4 into the context (the last is pending).
-        let rep = r.cache.prepare(&mut r.ctx, "1", &p).unwrap();
+        let rep = prepare_plain(&mut r.cache, &mut r.ctx, "1", &p).unwrap();
         assert_eq!(rep.prefilled_tokens, 10);
         r.ctx.step(&g[..4]);
         r.cache.finish(&g, 14).unwrap();
@@ -1516,7 +1461,7 @@ mod tests {
     fn a_request_that_was_never_finished_is_not_trusted() {
         let mut r = Rig::new();
         let p = seq(100, 10);
-        r.cache.prepare(&mut r.ctx, "1", &p).unwrap();
+        prepare_plain(&mut r.cache, &mut r.ctx, "1", &p).unwrap();
         // The engine ran some steps and nobody called finish or invalidate.
         r.ctx.step(&seq(200, 3));
         let req = cat(&[&p, &[1]]);
@@ -1529,10 +1474,10 @@ mod tests {
     fn finish_rejects_a_position_outside_what_was_generated() {
         let mut r = Rig::new();
         let p = seq(100, 10);
-        r.cache.prepare(&mut r.ctx, "1", &p).unwrap();
+        prepare_plain(&mut r.cache, &mut r.ctx, "1", &p).unwrap();
         assert!(r.cache.finish(&[1, 2], 13).is_err());
         assert!(r.cache.committed().is_empty(), "a bad finish invalidates");
-        r.cache.prepare(&mut r.ctx, "2", &p).unwrap();
+        prepare_plain(&mut r.cache, &mut r.ctx, "2", &p).unwrap();
         assert!(r.cache.finish(&[1, 2], 9).is_err());
     }
 
@@ -1541,7 +1486,7 @@ mod tests {
         let mut r = Rig::new();
         r.turn("1", &seq(100, 10), &[]);
         r.ctx.clear_calls();
-        assert!(r.cache.prepare(&mut r.ctx, "2", &[]).is_err());
+        assert!(prepare_plain(&mut r.cache, &mut r.ctx, "2", &[]).is_err());
         assert_eq!(r.ctx.calls(), &[]);
     }
 
@@ -1626,26 +1571,25 @@ mod tests {
     }
 }
 
-/// `FakeEngine` (scripted output, the guard, cancellation) composed with `FakeContext` and `PrefixCache` (the
-/// context the real engine wrapper of gj36.2.14 will drive): the engine-side guard counts the suffix the cache
-/// prefills, and a refusal touches nothing. The adapter is test-only; the real composition is gj36.2.14.
+
+/// `engine_api::run_job` over a `FakeContext`: the engine-side guard counts the suffix the cache prefills, and a refusal
+/// touches nothing.
 #[cfg(test)]
 mod composed {
     use super::*;
-    use crate::openai::engine_api::{EngineApi, GenSummary, JobSink};
-    use crate::openai::testing::{CtxCall, FakeContext, FakeEngine, FakeScript, FakeSnapshot};
+    use crate::openai::engine_api::{run_job, Decoded, GenSummary, JobSink};
     use crate::openai::guard::Prompt;
-    use crate::openai::parse::Delta;
-    use crate::openai::request::{parse_chat_request, ChatRequest};
-    use std::time::Duration;
+    use crate::openai::parse::{Delta, FinishReason};
+    use crate::openai::request::parse_chat_request;
+    use crate::openai::testing::{CtxCall, FakeContext, FakeSnapshot};
 
     const MAX_CTX: usize = 100;
 
-    /// What the real wrapper does per job: guard-checked prefix preparation, then generation, then `finish`.
+    /// The per-job composition of the real engine around a fake context: the generated tokens are fresh ids fed to the
+    /// context as decode steps do.
     struct Composed {
         ctx: FakeContext,
         cache: PrefixCache<FakeSnapshot>,
-        engine: FakeEngine,
         max_ctx: usize,
         jobs: usize,
         /// `(n_past, new_tokens)` each guard call saw, in order.
@@ -1657,54 +1601,30 @@ mod composed {
 
     impl Composed {
         fn new(max_ctx: usize) -> Self {
-            Composed {
-                ctx: FakeContext::new(),
-                cache: PrefixCache::new(|_| {}),
-                engine: FakeEngine::new(Duration::ZERO),
-                max_ctx,
-                jobs: 0,
-                guard_calls: Vec::new(),
-                budgets: Vec::new(),
-                next_gen: 1_000_000,
-            }
+            Composed { ctx: FakeContext::new(), cache: PrefixCache::new(|_| {}), max_ctx, jobs: 0, guard_calls: Vec::new(), budgets: Vec::new(), next_gen: 1_000_000 }
         }
 
         /// The calls the context received that move tokens or state, snapshots left out.
         fn calls(&self) -> Vec<CtxCall> {
             self.ctx.calls().iter().filter(|c| **c != CtxCall::Snapshot).cloned().collect()
         }
-    }
 
-    impl EngineApi for Composed {
-        fn generate(&mut self, req: &ChatRequest, prompt: &Prompt, sink: &mut dyn JobSink) -> Result<GenSummary, ApiError> {
+        fn generate(&mut self, prompt: &Prompt, gen_tokens: usize) -> Result<GenSummary, ApiError> {
             self.jobs += 1;
             let id = self.jobs.to_string();
-            let (calls, budgets, max_ctx) = (&mut self.guard_calls, &mut self.budgets, self.max_ctx);
-            let mut budget = 0;
-            let prepared = self.cache.prepare_guarded(&mut self.ctx, &id, &prompt.ids, &mut |n_past, new| {
+            let (calls, budgets, next_gen, max_ctx) = (&mut self.guard_calls, &mut self.budgets, &mut self.next_gen, self.max_ctx);
+            let mut fit = |n_past, new| {
                 calls.push((n_past, new));
-                budget = prompt.fit(n_past, new, max_ctx)?;
-                Ok(())
-            });
-            match prepared {
-                Ok(_) => budgets.push(budget),
-                Err(PrepareError::Guard(e)) => return Err(e),
-                Err(PrepareError::Ctx(e)) => return Err(ApiError { status: 500, error_type: "server_error", code: None, message: e.to_string() }),
-                Err(PrepareError::Cancelled(_)) => unreachable!("this composition never cancels"),
-            }
-            // Generation: the scripted deltas, one token id per delta, fed to the context as decode steps do.
-            let summary = match self.engine.generate(req, prompt, sink) {
-                Ok(s) => s,
-                Err(e) => {
-                    self.cache.invalidate();
-                    return Err(e);
-                }
+                prompt.fit(n_past, new, max_ctx)
             };
-            let gen: Vec<u32> = (0..summary.completion_tokens as u32).map(|i| self.next_gen + i).collect();
-            self.next_gen += gen.len() as u32;
-            self.ctx.step(&gen);
-            self.cache.finish(&gen, prompt.ids.len() + gen.len()).expect("finish");
-            Ok(summary)
+            let decode = |ctx: &mut FakeContext, _first: u32, budget: usize, _sink: &mut dyn JobSink| {
+                budgets.push(budget);
+                let tokens: Vec<u32> = (0..gen_tokens as u32).map(|i| *next_gen + i).collect();
+                *next_gen += tokens.len() as u32;
+                ctx.step(&tokens);
+                Decoded { sampled: tokens.len(), n_past: ctx.n_past(), tokens, finish: FinishReason::Stop, decode_secs: 0.0, cancelled: false, malformed_calls: 0 }
+            };
+            run_job(&mut self.cache, &mut self.ctx, &id, prompt, &mut fit, &mut Sink, decode).map(|end| end.summary)
         }
     }
 
@@ -1714,10 +1634,6 @@ mod composed {
             false
         }
         fn delta(&mut self, _: Delta) {}
-    }
-
-    fn chat() -> ChatRequest {
-        parse_chat_request(br#"{"model":"m","messages":[{"role":"user","content":"x"}]}"#).unwrap()
     }
 
     /// A job for `ids`: an explicit budget, or none (the server default `default`, lowered by `Prompt::for_request`).
@@ -1739,8 +1655,7 @@ mod composed {
     }
 
     fn run(c: &mut Composed, ids: &[u32], max_tokens: Option<u64>, gen_tokens: usize) -> Result<GenSummary, ApiError> {
-        c.engine.push_script(FakeScript::tokens(gen_tokens, Duration::ZERO).with_finish(crate::openai::parse::FinishReason::Stop));
-        c.generate(&chat(), &prompt(ids, max_tokens, 16384), &mut Sink)
+        c.generate(&prompt(ids, max_tokens, 16384), gen_tokens)
     }
 
     /// Turn 1 (cold, prompt of 40, 10 generated, so 50 committed), turn 2 (an append: the 50 plus 10 new, 10
@@ -1879,7 +1794,7 @@ mod composed {
 #[cfg(test)]
 mod parked_tests {
     use super::*;
-    use crate::openai::testing::{CtxCall, FakeContext, FakeSnapshot};
+    use crate::openai::testing::{prepare_plain, CtxCall, FakeContext, FakeSnapshot};
     use crate::openai::parked::MIN_PARK_TOKENS;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1927,7 +1842,7 @@ mod parked_tests {
             let sink = events.clone();
             Rig {
                 ctx: FakeContext::new().with_sizes(KV, SNAP),
-                cache: PrefixCache::new(|_| {}).with_parking(cap, move |l| sink.borrow_mut().push(l.to_string())),
+                cache: PrefixCache::new(move |l| sink.borrow_mut().push(l.to_string())).with_parking(cap),
                 events,
                 next_req: 0,
             }
@@ -1944,7 +1859,7 @@ mod parked_tests {
         fn turn_with(&mut self, c: &mut Conv, req: Vec<u32>, gen: usize) -> PrefixReport {
             self.next_req += 1;
             let id = self.next_req.to_string();
-            let r = self.cache.prepare(&mut self.ctx, &id, &req).expect("prepare");
+            let r = prepare_plain(&mut self.cache, &mut self.ctx, &id, &req).expect("prepare");
             assert_eq!(self.ctx.kv(), &req[..], "after prepare the context holds the request");
             assert!(self.ctx.coherent(), "the recurrent state is the state of the K/V: {r:?}");
             assert_eq!(self.ctx.first_token(), Ok(FakeContext::expected_first_token(&req)), "first token after {r:?}");
@@ -1960,7 +1875,7 @@ mod parked_tests {
         fn turn_headed(&mut self, c: &mut Conv, req: Vec<u32>, gen: usize, head: usize) -> PrefixReport {
             self.next_req += 1;
             let id = self.next_req.to_string();
-            let r = self.cache.prepare_headed(&mut self.ctx, &id, &req, head).expect("prepare");
+            let r = self.cache.prepare(&mut self.ctx, &id, &req, head, &mut |_, _| Ok(()), &|| false).expect("prepare");
             assert_eq!(self.ctx.kv(), &req[..], "after prepare the context holds the request");
             assert!(self.ctx.coherent(), "{r:?}");
             let g = c.fresh(gen);
@@ -2215,7 +2130,7 @@ mod parked_tests {
     fn pinned_rig(cap: usize) -> Rig {
         let mut rig = Rig::new(cap);
         let sink = rig.events.clone();
-        rig.cache = PrefixCache::new(|_| {}).with_parking(cap, move |l| sink.borrow_mut().push(l.to_string())).with_pin(true);
+        rig.cache = PrefixCache::new(move |l| sink.borrow_mut().push(l.to_string())).with_parking(cap).with_pin(true);
         rig
     }
 
@@ -2443,7 +2358,7 @@ mod parked_tests {
         let asked = std::cell::Cell::new(0);
         rig.next_req += 1;
         let id = rig.next_req.to_string();
-        rig.cache.prepare_cancellable(&mut rig.ctx, &id, req, head, &mut |_, _| Ok(()), &|| {
+        rig.cache.prepare(&mut rig.ctx, &id, req, head, &mut |_, _| Ok(()), &|| {
             asked.set(asked.get() + 1);
             asked.get() > after
         })
@@ -2561,7 +2476,7 @@ mod parked_tests {
     #[test]
     fn a_prefill_cancelled_before_the_end_of_the_head_takes_no_pin_and_a_later_one_does() {
         let mut rig = chunked_rig(1 << 20);
-        rig.cache = PrefixCache::new(|_| {}).with_parking(1 << 20, |_| {}).with_pin(true);
+        rig.cache = PrefixCache::new(|_| {}).with_parking(1 << 20).with_pin(true);
         let mut c = Conv::new(1);
         let head: Vec<u32> = (0..2500).map(|i| 5_000_000 + i).collect();
         let mut req = head.clone();
@@ -2667,7 +2582,7 @@ mod parked_tests {
         // the head (2,500 tokens) is fed in three 1,000-token chunks and a snapshot is taken at its end; the client
         // leaves after the pin and one chunk of the tail
         let mut rig = chunked_rig(1 << 20);
-        rig.cache = PrefixCache::new(|_| {}).with_parking(1 << 20, |_| {}).with_pin(true);
+        rig.cache = PrefixCache::new(|_| {}).with_parking(1 << 20).with_pin(true);
         let mut c = Conv::new(1);
         let mut req = main_head();
         req.extend(c.fresh(5000));
@@ -2692,13 +2607,13 @@ mod parked_tests {
         rig.ctx.clear_calls();
         let req = a.request(USER);
         let refuse = |_: usize, _: usize| Err(ApiError { status: 400, error_type: "invalid_request_error", message: "too long".into(), code: Some("context_length_exceeded") });
-        let e = rig.cache.prepare_guarded(&mut rig.ctx, "9", &req, &mut { refuse }).unwrap_err();
+        let e = rig.cache.prepare(&mut rig.ctx, "9", &req, 0, &mut { refuse }, &|| false).unwrap_err();
         assert!(matches!(e, PrepareError::Guard(_)));
         assert!(rig.ctx.calls().is_empty(), "the engine was not touched: {:?}", rig.ctx.calls());
         assert_eq!((rig.cache.parked_tokens(), rig.cache.committed().to_vec(), rig.events().len()), (parked, committed, ev));
         // the guard saw the numbers of the plan it would have run: the parked context's end and the suffix after it
         let seen = std::cell::RefCell::new(Vec::new());
-        let r = rig.cache.prepare_guarded(&mut rig.ctx, "10", &req, &mut |at, new| { seen.borrow_mut().push((at, new)); Ok(()) }).unwrap();
+        let r = rig.cache.prepare(&mut rig.ctx, "10", &req, 0, &mut |at, new| { seen.borrow_mut().push((at, new)); Ok(()) }, &|| false).unwrap();
         assert_eq!(seen.borrow()[0], (FIRST + GEN, USER));
         assert_eq!(r.prefilled_tokens, USER);
     }
@@ -2771,7 +2686,7 @@ mod parked_tests {
         rig.turn(&mut b, FIRST, GEN); // A parked
         rig.ctx.fail_prefill(true);
         let req = b.request(USER);
-        assert!(rig.cache.prepare(&mut rig.ctx, "x", &req).is_err());
+        assert!(prepare_plain(&mut rig.cache, &mut rig.ctx, "x", &req).is_err());
         assert!(rig.cache.committed().is_empty(), "the live context is forgotten");
         assert_eq!(rig.cache.parked_tokens(), vec![FIRST + GEN], "the parked one is a host copy and stays");
         rig.ctx.fail_prefill(false);
@@ -2788,7 +2703,7 @@ mod parked_tests {
         rig.turn(&mut b, FIRST, GEN); // A parked, B live
         rig.ctx.fail_exchange(true);
         let req = a.request(USER);
-        assert!(rig.cache.prepare(&mut rig.ctx, "x", &req).is_err());
+        assert!(prepare_plain(&mut rig.cache, &mut rig.ctx, "x", &req).is_err());
         assert!(rig.cache.committed().is_empty() && rig.cache.checkpoints().is_empty(), "the live context is forgotten");
         assert_eq!(rig.cache.parked_tokens(), vec![FIRST + GEN], "A's entry was not consumed: the exchange changed neither side");
         assert!(rig.events_of("swap").is_empty(), "no swap happened, so none is reported: {:?}", rig.events());
@@ -2807,7 +2722,7 @@ mod parked_tests {
         rig.turn(&mut b, FIRST, GEN); // A parked, B live
         rig.ctx.refuse_restore(true);
         let req = a.request(USER);
-        let e = rig.cache.prepare(&mut rig.ctx, "x", &req);
+        let e = prepare_plain(&mut rig.cache, &mut rig.ctx, "x", &req);
         assert!(e.is_err(), "the tip of the parked context could not be restored");
         // the K/V is A's and the recurrent state is B's: nothing may be trusted, and nothing is
         assert!(rig.cache.committed().is_empty() && rig.cache.checkpoints().is_empty());
@@ -2830,13 +2745,13 @@ mod parked_tests {
         rig.ctx.clear_calls();
         let req = b.request(FIRST); // unrelated: a full re-prefill, which would park A
         let refuse = |_: usize, _: usize| Err(ApiError { status: 400, error_type: "invalid_request_error", message: "too long".into(), code: Some("context_length_exceeded") });
-        let e = rig.cache.prepare_guarded(&mut rig.ctx, "9", &req, &mut { refuse }).unwrap_err();
+        let e = rig.cache.prepare(&mut rig.ctx, "9", &req, 0, &mut { refuse }, &|| false).unwrap_err();
         assert!(matches!(e, PrepareError::Guard(_)));
         assert!(rig.ctx.calls().is_empty(), "no snapshot, no export, nothing: {:?}", rig.ctx.calls());
         assert!(rig.cache.parked_tokens().is_empty(), "nothing parked");
         assert_eq!((rig.cache.committed().to_vec(), rig.cache.checkpoints(), rig.events().len(), rig.ctx.live_snapshots()), (committed, cks, events, snapshots), "the live context keeps its checkpoints");
         // asked again and accepted, the same request parks it
-        let r = rig.cache.prepare(&mut rig.ctx, "10", &req).unwrap();
+        let r = prepare_plain(&mut rig.cache, &mut rig.ctx, "10", &req).unwrap();
         assert!(r.full_reprefill);
         assert_eq!(rig.cache.parked_tokens(), vec![FIRST + GEN]);
     }
@@ -3039,7 +2954,7 @@ mod pin_tests {
             let sink = events.clone();
             Rig {
                 ctx: FakeContext::new().with_sizes(KV, SNAP),
-                cache: PrefixCache::new(|_| {}).with_parking(cap, move |l| sink.borrow_mut().push(l.to_string())).with_pin(pin),
+                cache: PrefixCache::new(move |l| sink.borrow_mut().push(l.to_string())).with_parking(cap).with_pin(pin),
                 events,
                 next_req: 0,
             }
@@ -3052,7 +2967,7 @@ mod pin_tests {
             let req = s.request(user);
             self.next_req += 1;
             let id = self.next_req.to_string();
-            let r = self.cache.prepare_headed(&mut self.ctx, &id, &req, head).expect("prepare");
+            let r = self.cache.prepare(&mut self.ctx, &id, &req, head, &mut |_, _| Ok(()), &|| false).expect("prepare");
             assert_eq!(self.ctx.kv(), &req[..], "after prepare the context holds the request");
             assert!(self.ctx.coherent(), "the recurrent state is the state of the K/V: {r:?}");
             assert_eq!(self.ctx.first_token(), Ok(FakeContext::expected_first_token(&req)), "first token after {r:?}");
@@ -3383,7 +3298,7 @@ mod pin_tests {
         let mut b = b;
         let req = b.request(TAIL);
         rig.ctx.clear_calls();
-        let e = rig.cache.prepare_guarded_headed(&mut rig.ctx, "g", &req, HEAD, &mut |n, new| Err(ApiError::context_length_exceeded(format!("{n}+{new}"))));
+        let e = rig.cache.prepare(&mut rig.ctx, "g", &req, HEAD, &mut |n, new| Err(ApiError::context_length_exceeded(format!("{n}+{new}"))), &|| false);
         assert!(matches!(e, Err(PrepareError::Guard(_))));
         assert!(rig.ctx.calls().is_empty(), "the engine was not touched: {:?}", rig.ctx.calls());
         assert_eq!(rig.cache.stats().pin_restores, 0);
@@ -3397,10 +3312,10 @@ mod pin_tests {
         rig.turn(&mut a, TAIL, GEN);
         let req = b.request(TAIL);
         let mut seen = Vec::new();
-        rig.cache.prepare_guarded_headed(&mut rig.ctx, "g", &req, HEAD, &mut |n, new| {
+        rig.cache.prepare(&mut rig.ctx, "g", &req, HEAD, &mut |n, new| {
             seen.push((n, new));
             Ok(())
-        }).unwrap();
+        }, &|| false).unwrap();
         // asked once for the route (parking the live context first) and once by the plan: the same numbers both times
         assert!(!seen.is_empty() && seen.iter().all(|&s| s == (HEAD, TAIL)), "n_past is the head's end and the suffix is what follows it: {seen:?}");
     }

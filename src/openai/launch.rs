@@ -148,24 +148,30 @@ mod tests {
         parse_chat_request(body.as_bytes()).unwrap()
     }
 
+    /// The prompt text the server would tokenize for `r`, with the wiring's default effort.
+    fn prompt_text(w: &Wiring, r: &crate::openai::request::ChatRequest) -> String {
+        let (segs, _) = convert::render_input(r, w.prompts.default_effort).unwrap();
+        render::segments_text(&segs)
+    }
+
     #[test]
     fn the_effort_flag_is_the_default_effort_line_of_the_prompt() {
         let w = wire(&LaunchOptions { effort: "0.1".into(), ..opts() }).unwrap();
-        let text = w.prompts.prompt_text(&req("")).unwrap();
+        let text = prompt_text(&w, &req(""));
         assert!(text.contains("Thinking effort level: 0.1"), "{text}");
         assert!(!text.contains("Thinking effort level: 0.9"), "{text}");
         // a named level reaches the prompt as its number
         let w = wire(&LaunchOptions { effort: "low".into(), ..opts() }).unwrap();
-        assert!(w.prompts.prompt_text(&req("")).unwrap().contains("Thinking effort level: 0.2"));
+        assert!(prompt_text(&w, &req("")).contains("Thinking effort level: 0.2"));
         // with no flag the server default is 0.9 (main.rs)
         let w = wire(&opts()).unwrap();
-        assert!(w.prompts.prompt_text(&req("")).unwrap().contains("Thinking effort level: 0.9"));
+        assert!(prompt_text(&w, &req("")).contains("Thinking effort level: 0.9"));
     }
 
     #[test]
     fn a_requests_own_effort_wins_over_the_flag() {
         let w = wire(&LaunchOptions { effort: "0.1".into(), ..opts() }).unwrap();
-        let text = w.prompts.prompt_text(&req(r#","reasoning_effort":"high""#)).unwrap();
+        let text = prompt_text(&w, &req(r#","reasoning_effort":"high""#));
         assert!(text.contains("Thinking effort level: 0.9"), "{text}");
         assert!(!text.contains("Thinking effort level: 0.1"), "{text}");
     }

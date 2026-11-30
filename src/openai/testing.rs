@@ -3,8 +3,10 @@
 //! feature, for the integration tests; never part of a normal build.
 
 use super::engine_api::{CtxError, EngineApi, EngineContext, EngineStats, GenSummary, JobSink, KvCopy, SnapshotInfo};
-use super::guard::Prompt;
+use super::guard::{Prompt, PromptTokens};
+use super::prefix::{PrefixCache, PrefixReport, PrepareError};
 use super::parse::{Delta, FinishReason};
+use super::render::{Content, Part, Role};
 use super::request::{ApiError, ChatRequest};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -235,8 +237,12 @@ impl FakeEngine {
         let label = req
             .messages
             .iter()
-            .find(|m| m.role == super::request::Role::User)
-            .map(|m| m.content.text())
+            .find(|m| m.role == Role::User)
+            .map(|m| match &m.content {
+                Content::Text(s) => s.clone(),
+                Content::Parts(ps) => ps.iter().filter_map(|p| if let Part::Text(s) = p { Some(s.as_str()) } else { None }).collect(),
+                Content::None => String::new(),
+            })
             .unwrap_or_default();
         inner.log.lock().unwrap().started.push(label.clone());
         inner.jobs.lock().unwrap().push((prompt.ids.clone(), prompt.max_tokens));
@@ -669,4 +675,60 @@ impl KvCopy {
     pub fn of_size(n: usize, size: usize) -> Self {
         KvCopy { n, blocks: Vec::new(), size }
     }
+}
+
+/// A stand-in for the tokenizer in tests without a vocab: the real renderer (so a refusal from T is a refusal here
+/// too), then one token id per byte of the rendered text. The head is the byte length of the tool declaration.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ByteTokens;
+
+impl PromptTokens for ByteTokens {
+    fn tokens(&self, req: &ChatRequest) -> Result<(Vec<u32>, usize), ApiError> {
+        let (segs, head) = super::convert::render_input(req, None)?;
+        let n = super::render::segments_text(&segs).len();
+        Ok(((0..n as u32).collect(), super::render::segments_text(&segs[..head]).len()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::openai::request::parse_chat_request;
+
+    fn req(extra: &str) -> ChatRequest {
+        let body = format!(r#"{{"model": "m", "messages": [{{"role": "user", "content": "hi"}}]{extra}}}"#);
+        parse_chat_request(body.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn byte_tokens_count_the_rendered_prompt_and_pass_a_refusal_from_t_through() {
+        let r = req("");
+        let (ids, head) = ByteTokens.tokens(&r).unwrap();
+        let (segs, _) = super::super::convert::render_input(&r, None).unwrap();
+        assert_eq!(ids.len(), super::super::render::segments_text(&segs).len());
+        assert!(ids.len() > 2, "the template adds its own text around 'hi'");
+        assert_eq!(head, 0, "no tools, no head");
+        let e = ByteTokens.tokens(&req(r#", "reasoning_effort": "bogus""#)).unwrap_err();
+        assert_eq!(e.status, 400);
+    }
+
+    #[test]
+    fn byte_tokens_report_the_head_as_the_bytes_of_the_tool_declaration() {
+        let r = parse_chat_request(
+            br#"{"model":"m","tools":[{"type":"function","function":{"name":"f","parameters":{}}}],"messages":[{"role":"system","content":"S"},{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        let (ids, head) = ByteTokens.tokens(&r).unwrap();
+        let (segs, _) = super::super::convert::render_input(&r, None).unwrap();
+        let text = super::super::render::segments_text(&segs);
+        assert_eq!(ids.len(), text.len());
+        let head_text = &text[..head];
+        assert!(head_text.starts_with("<|message_system|>tool_declare") && head_text.ends_with("}]<|end_message|>"), "{head_text}");
+        assert!(text[head..].starts_with("<|message_system|><|content_text|>S<|end_message|>"), "{}", &text[head..]);
+    }
+}
+
+/// `PrefixCache::prepare` for a request with no head, a guard that accepts anything and a client that never leaves.
+pub fn prepare_plain<C: EngineContext>(cache: &mut PrefixCache<C::Snapshot>, ctx: &mut C, req_id: &str, req: &[u32]) -> Result<PrefixReport, PrepareError> {
+    cache.prepare(ctx, req_id, req, 0, &mut |_, _| Ok(()), &|| false)
 }
