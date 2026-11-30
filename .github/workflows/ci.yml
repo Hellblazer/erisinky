@@ -69,7 +69,8 @@ jobs:
           restore-keys: |
             cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
 
-      # The pool host has a real GPU. A hosted VM may not; the tests run only when a device answers.
+      # The pool host has a real GPU. A hosted VM may not: the tests run only when a device compiles Metal 4.0,
+      # the shader language the engine requires (macos-15 VMs expose a paravirtual device that does not).
       - name: Metal device
         id: metal
         shell: bash
@@ -83,7 +84,15 @@ jobs:
           probe="$RUNNER_TEMP/metal_probe.swift"
           cat > "$probe" <<'SWIFT'
           import Metal
-          if let d = MTLCreateSystemDefaultDevice() { print("device: \(d.name)") } else { print("no device"); exit(1) }
+          guard let d = MTLCreateSystemDefaultDevice() else { print("no device"); exit(1) }
+          let o = MTLCompileOptions()
+          o.languageVersion = MTLLanguageVersion(rawValue: 4 << 16)!
+          do {
+            _ = try d.makeLibrary(source: "kernel void k() {}", options: o)
+            print("device: \(d.name), Metal 4.0 compiles")
+          } catch {
+            print("device: \(d.name), no Metal 4.0: \(error.localizedDescription)"); exit(1)
+          }
           SWIFT
           if out=$(swift "$probe" 2>&1); then
             echo "have=true" >> "$GITHUB_OUTPUT"; echo "metal: $out"
@@ -124,6 +133,6 @@ jobs:
             if [ "$HAVE_METAL" = "true" ]; then
               echo "- ran: test --release (default suites), ${PASSED:-0} tests passed"
             else
-              echo "- SKIPPED: tests, no Metal device on this runner (build and ban still ran)"
+              echo "- SKIPPED: tests, no Metal 4.0 device on this runner (build and ban still ran)"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
