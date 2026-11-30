@@ -1,4 +1,4 @@
-//! G1c harness (RDR-017 §P1, bead gj36.2.15): does decoding after an incremental prefill through the prefix cache,
+//! G1c harness (RDR-017 §P1): does decoding after an incremental prefill through the prefix cache,
 //! with one forced rollback, agree with decoding after a cold prefill of the same final prompt?
 //!
 //! ```text
@@ -33,7 +33,7 @@
 //! pass). `--control` is the default run with `restore` turned into a no-op, so a rollback keeps the recurrent state
 //! of the longer prompt: a corrupted path A that the comparison has to see.
 //!
-//! Swap arm (bead gj36.3.1, `--swap`, with `--swap-control` as its control): the same capture through a cache that
+//! Swap arm (`--swap`, with `--swap-control` as its control): the same capture through a cache that
 //! parks (`PrefixCache::with_parking`). Reference X replays the capture with the conversation never leaving the live
 //! slot. Each arm Y replays it again but runs a decoy conversation (2,000+ tokens, unrelated) just before one request,
 //! which parks the capture's context, and the request then swaps it back in: an append (the last request) and a
@@ -49,7 +49,7 @@
 //! without it that half is rows that were already right and the comparison does not (`--no-preswap-poison`
 //! drops the poison to show exactly that).
 //!
-//! Pinned-head arm (bead eza3, `--pin`, with `--pin-control` as its control; `--arm live|swapped|both` picks the
+//! Pinned-head arm (`--pin`, with `--pin-control` as its control; `--arm live|swapped|both` picks the
 //! arms, `--run-b` the second session): two qwen-code sessions (the last request of `--run` and of `--run-b`, 45K
 //! tokens or more each) share their system prompt and 63 tools, the head. Reference X is a cold prefill of session B's
 //! prompt from position 0, with no cache, no pin and no split (twice, which must agree bit for bit, as B and B' do
@@ -61,10 +61,9 @@
 //! A's recurrent state: the comparison must see that.
 //!
 //! Exit status: 0 when the run's expectation holds (default: the forced rollback happened and the G1c criterion is
-//! met; `--self`: identical; `--control`: the corruption was seen), else 1. A default run is not the gate: the gate is
-//! bead gj36.2.20.
+//! met; `--self`: identical; `--control`: the corruption was seen), else 1. `tools/g1c_run.sh` runs every arm and judges
+//! them.
 
-#[allow(dead_code)]
 #[path = "../tests/common/mod.rs"]
 mod common;
 
@@ -223,51 +222,13 @@ fn path_b(ctx: &mut EngineCtx, ids: &[u32], n: usize, forced: Option<&[u32]>) ->
     Ok(positions(ctx.engine(), ids.len(), n, forced))
 }
 
-/// `EngineContext` over `EngineCtx` whose `restore` does nothing: a rollback then truncates the position but keeps
-/// the conv state and the window ring of the longer prompt. This is the bug the cache exists to avoid; `--control`
-/// uses it to show the comparison can see it.
-struct NoRestore<'a>(&'a mut EngineCtx);
-
-impl EngineContext for NoRestore<'_> {
-    type Snapshot = RealSnapshot;
-    fn reset(&mut self) {
-        self.0.reset()
-    }
-    fn prefill(&mut self, toks: &[u32], from: usize) -> Result<(), CtxError> {
-        self.0.prefill(toks, from)
-    }
-    fn snapshot(&mut self) -> Result<RealSnapshot, CtxError> {
-        self.0.snapshot()
-    }
-    fn restore(&mut self, _: &RealSnapshot) -> Result<(), CtxError> {
-        Ok(())
-    }
-    fn truncate(&mut self, n_past: usize) {
-        self.0.truncate(n_past)
-    }
-    fn first_token(&self) -> Result<u32, CtxError> {
-        self.0.first_token()
-    }
-    fn kv_size(&self, n: usize) -> usize {
-        self.0.kv_size(n)
-    }
-    fn snapshot_size(&self) -> usize {
-        self.0.snapshot_size()
-    }
-    fn export_kv(&mut self, n: usize) -> Result<KvCopy, CtxError> {
-        self.0.export_kv(n)
-    }
-    fn exchange_kv(&mut self, kv: &mut KvCopy, live_n: usize) -> Result<(), CtxError> {
-        self.0.exchange_kv(kv, live_n)
-    }
-}
-
-/// Overwrite every K/V byte the engine holds (the full-attention rows and the sliding-window ring) with a pattern that is
-/// finite as fp16 (0x5A5A, about 200) and is nobody's data. Nothing may be in flight.
+/// Overwrite every K/V byte the engine holds with a pattern that is finite as fp16 and is nobody's data: 0x5A5A (about
+/// 200) in the sliding-window ring, 0x3C3C (about 1.06) in the full-attention rows. A half-poisoned exchange with 0x5A5A in
+/// the rows makes the logits NaN, which the sampler aborts on. Nothing may be in flight.
 fn poison_kv(eng: &Engine) {
-    for b in [&eng.kv_swa, &eng.kv_full] {
+    for (b, byte) in [(&eng.kv_swa, 0x5A), (&eng.kv_full, 0x3C)] {
         let b = b.borrow();
-        unsafe { std::ptr::write_bytes(b.contents().as_ptr() as *mut u8, 0x5A, b.length()) };
+        unsafe { std::ptr::write_bytes(b.contents().as_ptr() as *mut u8, byte, b.length()) };
     }
 }
 
@@ -282,83 +243,99 @@ impl PoisonKv for EngineCtx {
     }
 }
 
-impl PoisonKv for NoRestore<'_> {
+impl PoisonKv for Faulty<'_> {
     fn poison_kv(&self) {
-        poison_kv(self.0.engine())
+        poison_kv(self.ctx.engine())
     }
 }
 
-/// `EngineContext` over `EngineCtx` whose `exchange_kv` stops half way: the real exchange runs, then the second half of
-/// the rows it put in is put back as it was before the exchange. A swap-in that did this is a bug that only a live
-/// buffer with no stale right rows can show; `--swap-control-exchange` uses it to show the arm sees it.
-struct PartialExchange<'a>(&'a mut EngineCtx);
-
-impl PoisonKv for PartialExchange<'_> {
-    fn poison_kv(&self) {
-        poison_kv(self.0.engine())
-    }
+/// What a control breaks.
+#[derive(Clone, Copy)]
+enum Fault {
+    /// `restore` does nothing: a rollback then truncates the position but keeps the conv state and the window ring of the
+    /// longer prompt, the bug the cache exists to avoid.
+    NoRestore,
+    /// `exchange_kv` stops half way: the real exchange runs, then the second half of the rows it put in is put back as it
+    /// was before the exchange. A swap-in that did this is a bug that only a live buffer with no stale right rows can show.
+    HalfExchange,
 }
 
-impl EngineContext for PartialExchange<'_> {
+/// `EngineContext` over `EngineCtx` with one `Fault`; every other method passes through. A control runs its arm through
+/// it to show the comparison can see the fault.
+struct Faulty<'a> {
+    ctx: &'a mut EngineCtx,
+    fault: Fault,
+}
+
+impl EngineContext for Faulty<'_> {
     type Snapshot = RealSnapshot;
     fn reset(&mut self) {
-        self.0.reset()
+        self.ctx.reset()
     }
     fn prefill(&mut self, toks: &[u32], from: usize) -> Result<(), CtxError> {
-        self.0.prefill(toks, from)
+        self.ctx.prefill(toks, from)
     }
     fn snapshot(&mut self) -> Result<RealSnapshot, CtxError> {
-        self.0.snapshot()
+        self.ctx.snapshot()
     }
     fn restore(&mut self, s: &RealSnapshot) -> Result<(), CtxError> {
-        self.0.restore(s)
+        match self.fault {
+            Fault::NoRestore => Ok(()),
+            Fault::HalfExchange => self.ctx.restore(s),
+        }
     }
     fn truncate(&mut self, n_past: usize) {
-        self.0.truncate(n_past)
+        self.ctx.truncate(n_past)
     }
     fn first_token(&self) -> Result<u32, CtxError> {
-        self.0.first_token()
+        self.ctx.first_token()
     }
     fn kv_size(&self, n: usize) -> usize {
-        self.0.kv_size(n)
+        self.ctx.kv_size(n)
     }
     fn snapshot_size(&self) -> usize {
-        self.0.snapshot_size()
+        self.ctx.snapshot_size()
     }
     fn export_kv(&mut self, n: usize) -> Result<KvCopy, CtxError> {
-        self.0.export_kv(n)
+        self.ctx.export_kv(n)
     }
     fn exchange_kv(&mut self, kv: &mut KvCopy, live_n: usize) -> Result<(), CtxError> {
-        // A swap-in that stopped half way leaves the second half of the rows as they were before the exchange. Save those
-        // bytes, run the real exchange, write them back: this control then holds exactly what the live buffer held, so it
-        // is seen only when the arm made what the live buffer held wrong (the poison before the swap), and is not seen when
-        // that held the right rows.
-        let n_in = kv.n();
-        let (half, row) = (n_in / 2, HD * 2);
-        let (cap, nblk) = {
-            let eng = self.0.engine();
-            assert!(!eng.kv8, "the harness assumes dense fp16 K/V");
-            let n_swa = eng.slot_kind.iter().filter(|k| k.0).count();
-            let (cap, nblk) = (eng.full_cap.get(), (N_SLOT - n_swa) * 2 * NKV);
-            assert!(cap >= n_in, "the K/V buffer holds {cap} rows; the exchange would grow it and move the rows this control saves");
-            assert_eq!(eng.kv_full.borrow().length(), nblk * cap * row, "the K/V layout is not (slot, K|V, group) blocks of cap rows");
-            (cap, nblk)
-        };
-        let saved: Vec<Vec<u8>> = {
-            let buf = self.0.engine().kv_full.borrow();
-            let base = buf.contents().as_ptr() as *const u8;
-            (0..nblk).map(|b| unsafe { std::slice::from_raw_parts(base.add((b * cap + half) * row), (n_in - half) * row) }.to_vec()).collect()
-        };
-        self.0.exchange_kv(kv, live_n)?;
-        let eng = self.0.engine();
-        assert_eq!(eng.full_cap.get(), cap, "the exchange regrew the K/V buffer");
-        let buf = eng.kv_full.borrow();
-        let base = buf.contents().as_ptr() as *mut u8;
-        for (b, rows) in saved.iter().enumerate() {
-            unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr(), base.add((b * cap + half) * row), rows.len()) };
+        match self.fault {
+            Fault::NoRestore => self.ctx.exchange_kv(kv, live_n),
+            Fault::HalfExchange => exchange_half(self.ctx, kv, live_n),
         }
-        Ok(())
     }
+}
+
+/// `exchange_kv` that leaves the second half of the rows as they were before the exchange: those bytes are saved, the
+/// real exchange runs, and they are written back. The result holds exactly what the live buffer held, so it is seen only
+/// when the arm made what the live buffer held wrong (the poison before the swap), not when that held the right rows.
+fn exchange_half(ctx: &mut EngineCtx, kv: &mut KvCopy, live_n: usize) -> Result<(), CtxError> {
+    let n_in = kv.n();
+    let (half, row) = (n_in / 2, HD * 2);
+    let (cap, nblk) = {
+        let eng = ctx.engine();
+        assert!(!eng.kv8, "the harness assumes dense fp16 K/V");
+        let n_swa = eng.slot_kind.iter().filter(|k| k.0).count();
+        let (cap, nblk) = (eng.full_cap.get(), (N_SLOT - n_swa) * 2 * NKV);
+        assert!(cap >= n_in, "the K/V buffer holds {cap} rows; the exchange would grow it and move the rows this control saves");
+        assert_eq!(eng.kv_full.borrow().length(), nblk * cap * row, "the K/V layout is not (slot, K|V, group) blocks of cap rows");
+        (cap, nblk)
+    };
+    let saved: Vec<Vec<u8>> = {
+        let buf = ctx.engine().kv_full.borrow();
+        let base = buf.contents().as_ptr() as *const u8;
+        (0..nblk).map(|b| unsafe { std::slice::from_raw_parts(base.add((b * cap + half) * row), (n_in - half) * row) }.to_vec()).collect()
+    };
+    ctx.exchange_kv(kv, live_n)?;
+    let eng = ctx.engine();
+    assert_eq!(eng.full_cap.get(), cap, "the exchange regrew the K/V buffer");
+    let buf = eng.kv_full.borrow();
+    let base = buf.contents().as_ptr() as *mut u8;
+    for (b, rows) in saved.iter().enumerate() {
+        unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr(), base.add((b * cap + half) * row), rows.len()) };
+    }
+    Ok(())
 }
 
 struct Replay {
@@ -491,8 +468,8 @@ fn run_swap(o: &Opts, ctx: &mut EngineCtx, ids: &[Vec<u32>], tkr: &Tokenizer, ca
         let t0 = Instant::now();
         ctx.reset();
         let run = match o.mode {
-            Mode::SwapControl => replay_parking(&mut NoRestore(ctx), ids, Some((k, &decoy)), !o.no_poison),
-            Mode::SwapControlExchange => replay_parking(&mut PartialExchange(ctx), ids, Some((k, &decoy)), !o.no_poison),
+            Mode::SwapControl => replay_parking(&mut Faulty { ctx, fault: Fault::NoRestore }, ids, Some((k, &decoy)), !o.no_poison),
+            Mode::SwapControlExchange => replay_parking(&mut Faulty { ctx, fault: Fault::HalfExchange }, ids, Some((k, &decoy)), !o.no_poison),
             _ => replay_parking(ctx, ids, Some((k, &decoy)), !o.no_poison),
         };
         let y = match run {
@@ -515,7 +492,7 @@ fn run_swap(o: &Opts, ctx: &mut EngineCtx, ids: &[Vec<u32>], tkr: &Tokenizer, ca
             println!("[park] {l}");
         }
         let (rx, ry) = (&x.reports[k], &y.reports[k]);
-        println!("swap {arm}: request {} of {}: X {} | Y {}", k + 1, ids.len(), report_line("x", &rx), report_line("y", &ry));
+        println!("swap {arm}: request {} of {}: X {} | Y {}", k + 1, ids.len(), report_line("x", rx), report_line("y", ry));
         // the arm must be the arm: the request swapped, at the size of a qwen-code session, and was served the way X's
         // was (the same suffix, the same rollback), so the comparison below is of one thing and not another
         let shape_ok = y.stats.swaps == 1
@@ -643,7 +620,7 @@ fn run_pin(o: &Opts) -> ExitCode {
         let t0 = Instant::now();
         ctx.reset();
         let d = (arm == "swapped").then_some(&decoy[..]);
-        let run = if control { pin_replay(&mut NoRestore(&mut ctx), (&a, ha), (&b, hb), d) } else { pin_replay(&mut ctx, (&a, ha), (&b, hb), d) };
+        let run = if control { pin_replay(&mut Faulty { ctx: &mut ctx, fault: Fault::NoRestore }, (&a, ha), (&b, hb), d) } else { pin_replay(&mut ctx, (&a, ha), (&b, hb), d) };
         let y = match run {
             Ok(r) => r,
             Err(e) => {
@@ -662,7 +639,7 @@ fn run_pin(o: &Opts) -> ExitCode {
             println!("[park] {l}");
         }
         let r = &y.report;
-        println!("pin {arm}: B: {}", report_line("B", &r));
+        println!("pin {arm}: B: {}", report_line("B", r));
         println!("pin {arm}: pin {} tokens {} bytes, stats pins={} pin_restores={} swaps={} full_reprefills={}", y.pin_tokens, y.pin_bytes, y.stats.pins, y.stats.pin_restores, y.stats.swaps, y.stats.full_reprefills);
         // the arm must be the arm: B was served from the pin, prefilled exactly what follows the head, and (swapped) came
         // in by a swap; the pin was taken once, by A's cold prefill
@@ -824,7 +801,7 @@ fn main() -> ExitCode {
     // state. Nothing is prefilled again after the replay.
     let t0 = Instant::now();
     ctx.reset();
-    let rep = if o.mode == Mode::Control { replay(&mut NoRestore(&mut ctx), &ids) } else { replay(&mut ctx, &ids) };
+    let rep = if o.mode == Mode::Control { replay(&mut Faulty { ctx: &mut ctx, fault: Fault::NoRestore }, &ids) } else { replay(&mut ctx, &ids) };
     let rep = match rep {
         Ok(r) => r,
         Err(e) => {

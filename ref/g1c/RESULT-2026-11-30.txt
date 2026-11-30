@@ -1,0 +1,43 @@
+G1c, 2026-11-30: prefix-reuse exactness, every arm and its control.
+Build: erisinky main dc8e8ac plus the one-wrapper harness and tools/g1c_run.sh (PR 32);
+laptop M4 Max, 128 GB, GGUF Inkling-2-Mini-Q4_K_M (inkling-2-mini-gguf@23c938b0), dense fp16 K/V, context 131072,
+capture tests/fixtures/qwen-code-0.15.6/run-2.jsonl (10 requests, final prompt 48,707 tokens, edit before request 6) and
+run-3.jsonl as the second session of the pinned-head arm, 64 greedy tokens, effort 0.9.
+Command: GGUF=... tools/g1c_run.sh OUTDIR
+Rule (examples/g1c_prefix_check.rs; each arm exits 0 only when its expectation holds): the default arm is met when at most
+1 of 64 argmax positions disagrees and the worst KL is at most 0.01; the swap and pin arms when every argmax is equal and
+the KL is 0; a control when the comparison sees its fault. PASS iff every arm exits as the table's `want` column says
+(0, or 1 for the one negative control) and prints its verdict line.
+
+arm                          want  rc   secs  argmax and worst KL of each comparison
+default                         0   0    190  64/64 0.000e0; 64/64 0.000e0; 64/64 0.000e0
+control                         0   0    219  64/64 0.000e0; 64/64 0.000e0; 62/64 7.857e-2
+swap                            0   0    234  64/64 0.000e0; 64/64 0.000e0
+swap-control                    0   0    222  0/64 3.072e1; 62/64 6.027e-1
+swap-control-exchange           0   0    233  42/64 1.350e1; 44/64 1.162e1
+pin                             0   0    310  64/64 0.000e0; 64/64 0.000e0; 64/64 0.000e0
+pin-control                     0   0    255  62/64 3.595e-1; 61/64 1.233e-1
+exchange-no-poison-MUST-FAIL    1   1    277  64/64 0.000e0; 64/64 0.000e0
+G1C PASS
+Seven arms ran in one pass (1649 s); `control` was run again, with the negative control, after the driver's judging was
+tightened (the arm's output is the same), and the table is the driver's `G1C_REPORT_ONLY=1` read of the saved outputs.
+The laptop was not quiet (load average 97 at the end of the first pass: other sessions were building and testing), so
+the seconds are an upper bound, not a measurement.
+
+default: B and B' (two cold prefills of the final prompt) and A (the capture through the prefix cache) agree 64/64 at KL 0;
+  1 cold start, 1 rollback (request 6, 249 tokens), 0 full re-prefills. The first two comparisons are the non-vacuity
+  checks (B against B, B against B'); the third is the criterion: MET.
+control (restore a no-op): 62/64, worst KL 7.857e-2, criterion NOT MET, so the corruption is seen.
+swap: the capture's context parked by a 2,583-token decoy and swapped back in, K/V poisoned in between. Append (request 10,
+  48,546 tokens swapped) and rollback (request 6, 47,230 tokens swapped) both 64/64 at KL 0.
+swap-control (restore a no-op) 0/64 and 62/64; swap-control-exchange (exchange_kv stops half way) 42/64 and 44/64: seen.
+pin: sessions A and B share a 41,476-token head; B prefilled 4,335 of 45,811 tokens from the pin, live and swapped,
+  both 64/64 at KL 0. pin-control (restore a no-op) 62/64 and 61/64: seen.
+
+exchange-no-poison-MUST-FAIL: swap-control-exchange with --no-preswap-poison. Without the poison the half-written swap-in
+  holds exactly what the live buffer held, so the comparison must not see it: 64/64 at KL 0, NOT SEEN, exit 1. This shows
+  the poison is what lets the exchange control see its fault.
+
+Poison: the swap arm writes 0x5A5A into the sliding-window ring and 0x3C3C into the full-attention rows. With 0x5A5A in the
+rows, swap-control-exchange gave NaN logits and the sampler aborted the process (rc 134, "N of N logits are NaN") before the
+control printed a verdict; the other arms' output does not depend on the rows' pattern (the swap rewrites them).
