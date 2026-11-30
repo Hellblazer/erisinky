@@ -39,32 +39,44 @@ impl<'a> Session<'a> {
     /// Feed `toks` (preceded by any pending sampled token) through the model in prefill chunks.
     /// Returns the greedy next token (argmax of the last position); logits stay available in the engine.
     pub fn prefill(&mut self, toks: &[u32]) -> u32 {
-        let mut all: Vec<u32> = self.pending.take().into_iter().collect();
+        self.prefill_until(toks, &|| false).0
+    }
+
+    /// `prefill` that asks `cancelled` before each chunk (`Engine::chunk` tokens) and stops when it says true (bead
+    /// ri8y). Each chunk is waited for before the next is encoded, so what has been fed is exactly the chunks that
+    /// completed: the context is left at that position (`n_past`), valid and with no logits (the logits are those
+    /// of the last position of the last chunk, which was not fed). Returns the greedy next token and how many of
+    /// `toks` were fed; the token is meaningful only when all of them were. A pending sampled token is fed first and
+    /// never cancelled in front of (it is a one-token prefix of a generation, not a prompt).
+    pub fn prefill_until(&mut self, toks: &[u32], cancelled: &dyn Fn() -> bool) -> (u32, usize) {
+        let pending = self.pending.take();
+        let mut all: Vec<u32> = pending.into_iter().collect();
         all.extend_from_slice(toks);
         assert!(!all.is_empty());
         assert!(self.n_past + all.len() < self.eng.max_ctx, "context full ({} tokens)", self.eng.max_ctx);
         let t0 = Instant::now();
         self.eng.tier_leave(self.n_past);       // (--kv-disk) a prefill attends through the whole cache in memory
         self.eng.set_tokens(self.n_past, &all);
-        let end = self.n_past + all.len();
+        let (start, end) = (self.n_past, self.n_past + all.len());
         self.eng.reserve(end + 1, true);
         self.eng.ensure_batch(all.len().min(self.eng.chunk));
         self.stats.peak_scratch = self.stats.peak_scratch.max(self.eng.mem().1);
-        let mut p0 = self.n_past;
-        let mut chain: Vec<CmdBuf> = Vec::new();
+        let mut p0 = start;
         while p0 < end {
+            if pending.is_none() && cancelled() {
+                break;
+            }
             let t = (end - p0).min(self.eng.chunk);
             let cb = self.eng.gpu.cmd();
             self.eng.encode_prefill(&cb, p0, t, p0 + t == end, true);
             cb.commit();
-            chain.push(cb);
+            cb.wait_ok();
             p0 += t;
         }
-        for cb in &chain { cb.wait_ok(); }   // in order: a failed chunk is not hidden behind a clean last one
-        self.n_past = end;
-        self.stats.prompt_tokens += all.len();
+        self.n_past = p0;
+        self.stats.prompt_tokens += p0 - start;
         self.stats.prompt_time += t0.elapsed();
-        self.eng.token_at(end)
+        (if p0 == end { self.eng.token_at(end) } else { 0 }, p0 - start)
     }
 
     /// Generate up to `max` tokens after a prefill. `on_token` returns false to stop early.

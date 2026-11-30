@@ -52,6 +52,18 @@
 //! tokens (`Session::prefill` asserts on that). A restore the engine refuses re-plans with a longer suffix and the
 //! check runs again with the new numbers.
 //!
+//! # Cancelling a prefill (bead ri8y)
+//! A client that leaves during a long prefill (a 54,000-token prompt takes about 130 s) used to cost all of it. The
+//! prefill is made in the engine's chunks (`EngineContext::prefill_until`), and `prepare_cancellable` asks its
+//! `cancelled` check before each; the guard and the plan are unchanged. When it says true the prefill stops at that
+//! chunk boundary and the call ends as `PrepareError::Cancelled(report)`, `report.prefilled_tokens` being what was fed.
+//! The context is left at the last completed chunk: its K/V and recurrent state are those of `req[..start + fed]`,
+//! `committed` is exactly that list, there are no logits, and no snapshot is taken (a checkpoint is the end of a
+//! prompt, never the middle of one). The checkpoints that stood at or below that position stay; any past it are
+//! dropped. Nothing is outstanding (`prompt_len` stays unset), so there is no `finish`, and the next request that
+//! starts with those tokens is an append from there: a client that retries pays only the rest. A prefill cancelled
+//! before the head's end takes no pin (the pin snapshot is made only when its tokens were all fed).
+//!
 //! # Parked contexts (bead gj36.3.1, RDR-017 Decision 4)
 //! With one live context, two sessions that take turns would each re-prefill their whole history on every switch.
 //! With `with_parking(cap, log)` the cache keeps a byte-capped LRU of parked contexts (`parked.rs`): each is a host
@@ -212,6 +224,11 @@ enum Route {
 pub enum PrepareError {
     /// The context guard refused before the engine was touched. The cache and the context are as they were.
     Guard(ApiError),
+    /// The client left during the prefill (`prepare_cancellable`): it stopped at a chunk boundary. The context holds
+    /// the tokens fed so far (`PrefixReport::prefilled_tokens` of them, past where the plan began), valid and with no
+    /// logits, and the cache describes exactly that: the next request that starts with them appends the rest. The
+    /// report is the request's, for its log line.
+    Cancelled(PrefixReport),
     /// The engine failed. The cache has invalidated itself.
     Ctx(CtxError),
 }
@@ -475,6 +492,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         self.prepare_guarded_headed(ctx, req_id, req, head, &mut |_, _| Ok(())).map_err(|e| match e {
             PrepareError::Ctx(e) => e,
             PrepareError::Guard(e) => CtxError::new(e.message),
+            PrepareError::Cancelled(_) => CtxError::new("cancelled"),
         })
     }
 
@@ -499,6 +517,20 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         req: &[u32],
         head: usize,
         fit: &mut dyn FnMut(usize, usize) -> Result<(), ApiError>,
+    ) -> Result<PrefixReport, PrepareError> {
+        self.prepare_cancellable(ctx, req_id, req, head, fit, &|| false)
+    }
+
+    /// `prepare_guarded_headed` that asks `cancelled` before each prefill chunk (bead ri8y, module doc "Cancelling a
+    /// prefill"). When it says true the prefill stops there and the call ends as `PrepareError::Cancelled`.
+    pub fn prepare_cancellable<C: EngineContext<Snapshot = S>>(
+        &mut self,
+        ctx: &mut C,
+        req_id: &str,
+        req: &[u32],
+        head: usize,
+        fit: &mut dyn FnMut(usize, usize) -> Result<(), ApiError>,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<PrefixReport, PrepareError> {
         if req.is_empty() {
             return Err(PrepareError::Ctx(CtxError::new("empty prompt")));
@@ -525,8 +557,9 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         // and `lcp` in the report describe it.
         let before = self.committed.len();
         let lcp = common_prefix(&self.committed, req);
-        match self.apply(ctx, req_id, req, lcp, head, fit) {
-            Ok((start, plan, via_pin)) => {
+        match self.apply(ctx, req_id, req, lcp, head, fit, cancelled) {
+            Ok((start, plan, via_pin, fed)) => {
+                let done = start + fed == req.len();
                 // A restore at the request's very end prefills nothing: the prompt is unchanged and only the
                 // generation after it is given up. That is a retry, not a rollback. A restore of the pinned head is
                 // neither (it is a new conversation), and it counts apart.
@@ -534,7 +567,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
                 let exact = restored_only && !via_pin;
                 let report = PrefixReport {
                     prompt_tokens: req.len(),
-                    prefilled_tokens: req.len() - start,
+                    prefilled_tokens: fed,
                     committed: before,
                     lcp,
                     rollback: match plan {
@@ -564,7 +597,17 @@ impl<S: SnapshotInfo> PrefixCache<S> {
                     _ => 1,
                 };
                 self.committed.truncate(start);
-                self.committed.extend_from_slice(&req[start..]);
+                self.committed.extend_from_slice(&req[start..start + fed]);
+                if !done {
+                    // The client left between chunks. The context holds `req[..start + fed]`: its K/V and recurrent state
+                    // are those of that position, there are no logits (they belong to the last chunk's last token) and
+                    // no snapshot is taken there (a checkpoint is the end of a prompt). A checkpoint past it describes
+                    // tokens the context no longer holds: dropped. Nothing is outstanding, so no `finish` follows.
+                    let held = self.committed.len();
+                    self.cks.retain(|c| c.pos <= held);
+                    (self.log)(&report.line(req_id));
+                    return Err(PrepareError::Cancelled(report));
+                }
                 self.promote(ctx);
                 self.prompt_len = Some(req.len());
                 (self.log)(&report.line(req_id));
@@ -792,8 +835,9 @@ impl<S: SnapshotInfo> PrefixCache<S> {
     }
 
     /// Lifecycle steps 1 and 2: drop what the request makes untrue, restore, prefill. Returns the position the
-    /// prefill started at (the request length when there was none), the plan that was followed and whether the restore
-    /// was the pinned head's.
+    /// prefill started at (the request length when there was none), the plan that was followed, whether the restore
+    /// was the pinned head's, and how many tokens from the start were fed (fewer than the rest of the request only when
+    /// `cancelled` stopped the prefill).
     fn apply<C: EngineContext<Snapshot = S>>(
         &mut self,
         ctx: &mut C,
@@ -802,7 +846,8 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         lcp: usize,
         head: usize,
         fit: &mut dyn FnMut(usize, usize) -> Result<(), ApiError>,
-    ) -> Result<(usize, Plan, bool), PrepareError> {
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(usize, Plan, bool, usize), PrepareError> {
         loop {
             let infos = self.infos_with_pin(&self.cks, self.pin_for(req));
             let p = plan(self.committed.len(), lcp, req.len(), &infos);
@@ -845,23 +890,34 @@ impl<S: SnapshotInfo> PrefixCache<S> {
                     pos
                 }
             };
-            if start < req.len() {
-                self.prefill_from(ctx, req_id, req, start, head)?;
-            }
-            return Ok((start, p, via_pin));
+            let fed = if start < req.len() { self.prefill_from(ctx, req_id, req, start, head, cancelled)? } else { 0 };
+            return Ok((start, p, via_pin, fed));
         }
     }
 
     /// Prefill `req[start..]`. When that crosses the end of the request's head, and the pin does not already hold this
     /// head, it is done in two calls with a snapshot between them: the pin (module doc, "The pinned head"). A
     /// snapshot the engine cannot make leaves the pin as it was and the prefill goes on.
-    fn prefill_from<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, req_id: &str, req: &[u32], start: usize, head: usize) -> Result<(), PrepareError> {
+    /// Returns how many tokens of `req[start..]` were fed: all of them unless `cancelled` stopped the prefill at a chunk
+    /// boundary. A prefill cancelled before the head's end takes no pin.
+    fn prefill_from<C: EngineContext<Snapshot = S>>(
+        &mut self,
+        ctx: &mut C,
+        req_id: &str,
+        req: &[u32],
+        start: usize,
+        head: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<usize, PrepareError> {
         let crosses = self.pin_on && head >= MIN_PIN_TOKENS && start < head && head <= req.len();
         if !crosses || self.pin.as_ref().is_some_and(|p| p.tokens == req[..head]) {
-            return ctx.prefill(&req[start..], start).map_err(PrepareError::Ctx);
+            return ctx.prefill_until(&req[start..], start, cancelled).map_err(PrepareError::Ctx);
         }
         let t0 = Instant::now();
-        ctx.prefill(&req[start..head], start).map_err(PrepareError::Ctx)?;
+        let fed = ctx.prefill_until(&req[start..head], start, cancelled).map_err(PrepareError::Ctx)?;
+        if start + fed < head {
+            return Ok(fed);
+        }
         // The old pin stays until the new snapshot is made and checked: one the engine cannot make, or one at another
         // position, leaves it as it was. For that moment there are two (one more snapshot, about 164 MiB).
         if let Ok(snap) = ctx.snapshot() {
@@ -875,9 +931,10 @@ impl<S: SnapshotInfo> PrefixCache<S> {
             }
         }
         if head < req.len() {
-            ctx.prefill(&req[head..], head).map_err(PrepareError::Ctx)?;
+            let rest = ctx.prefill_until(&req[head..], head, cancelled).map_err(PrepareError::Ctx)?;
+            return Ok(head - start + rest);
         }
-        Ok(())
+        Ok(head - start)
     }
 
     /// Lifecycle step 3. `prev` is the latest checkpoint below the request's end; everything else is dropped before
@@ -1561,6 +1618,7 @@ mod composed {
                 Ok(_) => budgets.push(budget),
                 Err(PrepareError::Guard(e)) => return Err(e),
                 Err(PrepareError::Ctx(e)) => return Err(ApiError { status: 500, error_type: "server_error", code: None, message: e.to_string() }),
+                Err(PrepareError::Cancelled(_)) => unreachable!("this composition never cancels"),
             }
             // Generation: the scripted deltas, one token id per delta, fed to the context as decode steps do.
             let summary = match self.engine.generate(req, prompt, sink) {
@@ -2244,6 +2302,136 @@ mod parked_tests {
         let r = rig.turn_headed(&mut b, headed_request(&head, &sb, rest), GEN, HEAD);
         assert!(r.full_reprefill && r.lcp == HEAD + 450, "{r:?}");
         assert_eq!(rig.cache.parked_weak(), vec![false], "A is a main conversation, not a stale copy");
+    }
+
+    // ---- cancelling a prefill between chunks (bead ri8y) ----
+
+    /// A rig whose context prefills in chunks of 1,000 tokens.
+    fn chunked_rig(cap: usize) -> Rig {
+        let mut rig = Rig::new(cap);
+        rig.ctx = FakeContext::new().with_sizes(KV, SNAP).with_prefill_chunk(1000);
+        rig
+    }
+
+    /// `prepare` with a cancel check that turns true at its `after + 1`th call: `after` chunks are fed.
+    fn prepare_cancelling(rig: &mut Rig, req: &[u32], head: usize, after: usize) -> Result<PrefixReport, PrepareError> {
+        let asked = std::cell::Cell::new(0);
+        rig.next_req += 1;
+        let id = rig.next_req.to_string();
+        rig.cache.prepare_cancellable(&mut rig.ctx, &id, req, head, &mut |_, _| Ok(()), &|| {
+            asked.set(asked.get() + 1);
+            asked.get() > after
+        })
+    }
+
+    fn cancelled(r: Result<PrefixReport, PrepareError>) -> PrefixReport {
+        match r {
+            Err(PrepareError::Cancelled(rep)) => rep,
+            other => panic!("expected a cancelled prefill, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_cold_prefill_cancelled_between_chunks_leaves_the_context_at_the_last_chunk_and_a_retry_appends_the_rest() {
+        let mut rig = chunked_rig(1 << 20);
+        let mut c = Conv::new(1);
+        let req = c.request(5500);
+        let rep = cancelled(prepare_cancelling(&mut rig, &req, 0, 3));
+        assert_eq!((rep.prefilled_tokens, rep.prompt_tokens), (3000, 5500), "{rep:?}");
+        assert_eq!(rig.cache.committed(), &req[..3000]);
+        assert_eq!(rig.ctx.kv(), &req[..3000], "the engine holds the same tokens");
+        assert!(rig.ctx.coherent());
+        assert!(rig.cache.checkpoints().is_empty(), "no snapshot in the middle of a prompt");
+        assert_eq!(rig.ctx.calls().iter().filter(|c| matches!(c, CtxCall::Prefill { .. })).count(), 3, "it stopped at the chunk, it did not prefill on");
+        // nothing is outstanding: the next request is not treated as an unfinished one
+        let r = rig.turn_with(&mut c, req.clone(), GEN);
+        assert_eq!((r.committed, r.lcp, r.prefilled_tokens), (3000, 3000, 2500), "an append of the rest: {r:?}");
+        assert!(!r.full_reprefill && r.rollback.is_none());
+    }
+
+    #[test]
+    fn a_prefill_cancelled_before_its_first_chunk_feeds_nothing() {
+        let mut rig = chunked_rig(1 << 20);
+        let mut c = Conv::new(1);
+        let req = c.request(2500);
+        let rep = cancelled(prepare_cancelling(&mut rig, &req, 0, 0));
+        assert_eq!(rep.prefilled_tokens, 0);
+        assert!(rig.cache.committed().is_empty() && rig.ctx.kv().is_empty());
+        let r = rig.turn_with(&mut c, req, GEN);
+        assert_eq!(r.prefilled_tokens, 2500);
+    }
+
+    #[test]
+    fn a_cancelled_append_keeps_what_the_conversation_held_and_what_was_fed() {
+        let mut rig = chunked_rig(1 << 20);
+        let mut c = Conv::new(1);
+        rig.turn(&mut c, 2500, GEN);
+        let held = c.history.clone();
+        let req = c.request(4000);
+        let rep = cancelled(prepare_cancelling(&mut rig, &req, 0, 2));
+        assert_eq!((rep.committed, rep.lcp, rep.prefilled_tokens), (held.len(), held.len(), 2000), "{rep:?}");
+        assert_eq!(rig.cache.committed(), &req[..held.len() + 2000]);
+        assert!(rig.ctx.coherent());
+        // the checkpoints at or below the held position are still there
+        assert!(rig.cache.checkpoints().iter().all(|&p| p <= held.len() + 2000), "{:?}", rig.cache.checkpoints());
+        let r = rig.turn_with(&mut c, req, GEN);
+        assert_eq!(r.prefilled_tokens, 2000, "only the rest: {r:?}");
+        assert!(!r.full_reprefill);
+    }
+
+    #[test]
+    fn a_cancelled_rollback_drops_the_checkpoints_past_the_fed_position_and_the_retry_still_rolls_back_cleanly() {
+        let mut rig = chunked_rig(1 << 20);
+        let mut c = Conv::new(1);
+        rig.turn(&mut c, 3000, GEN);
+        rig.turn(&mut c, 3000, GEN);
+        let cks = rig.cache.checkpoints();
+        assert_eq!(cks.len(), 2, "{cks:?}");
+        // the client rewrites the end of its last turn: it diverges inside the last 100 tokens before the checkpoint
+        let cut = cks[1] - 100;
+        let mut req = c.history[..cut].to_vec();
+        req.extend(c.fresh(4500));
+        let rep = cancelled(prepare_cancelling(&mut rig, &req, 0, 2));
+        assert_eq!(rep.rollback, Some(c.history.len() - cks[0]), "rolled back to the earlier checkpoint: {rep:?}");
+        let fed_to = cks[0] + 2000;
+        assert_eq!(rig.cache.committed(), &req[..fed_to]);
+        assert!(rig.cache.checkpoints().iter().all(|&p| p <= fed_to), "{:?}", rig.cache.checkpoints());
+        assert_eq!(rig.ctx.kv(), &req[..fed_to]);
+        assert!(rig.ctx.coherent());
+        let r = rig.turn_with(&mut c, req, GEN);
+        assert_eq!((r.committed, r.lcp), (fed_to, fed_to));
+        assert!(!r.full_reprefill, "{r:?}");
+    }
+
+    #[test]
+    fn a_cancelled_swap_in_prefill_leaves_the_swapped_in_context_live_and_consistent() {
+        let mut rig = chunked_rig(1 << 22);
+        let (mut a, mut b) = (Conv::new(1), Conv::new(2));
+        rig.turn(&mut a, 3000, GEN);
+        rig.turn(&mut b, 3000, GEN); // A parked
+        let req = a.request(3500);
+        let rep = cancelled(prepare_cancelling(&mut rig, &req, 0, 1));
+        assert!(rep.swapped && rep.prefilled_tokens == 1000, "{rep:?}");
+        assert_eq!(rig.cache.committed(), &req[..a.history.len() + 1000]);
+        assert!(rig.ctx.coherent());
+        let r = rig.turn_with(&mut a, req, GEN);
+        assert_eq!(r.prefilled_tokens, 2500);
+        assert!(!r.swapped, "A is already live");
+    }
+
+    #[test]
+    fn a_prefill_cancelled_before_the_end_of_the_head_takes_no_pin_and_a_later_one_does() {
+        let mut rig = chunked_rig(1 << 20);
+        rig.cache = PrefixCache::new(|_| {}).with_parking(1 << 20, |_| {}).with_pin(true);
+        let mut c = Conv::new(1);
+        let head: Vec<u32> = (0..2500).map(|i| 5_000_000 + i).collect();
+        let mut req = head.clone();
+        req.extend(c.fresh(3000));
+        cancelled(prepare_cancelling(&mut rig, &req, 2500, 2));
+        assert_eq!(rig.cache.stats().pins, 0, "2,000 of the 2,500 head tokens were fed");
+        let r = rig.turn_headed(&mut c, req.clone(), GEN, 2500);
+        assert_eq!(r.prefilled_tokens, 3500);
+        assert_eq!(rig.cache.stats().pins, 1, "the retry starts inside the head, crosses its end and takes the pin");
     }
 
     #[test]
