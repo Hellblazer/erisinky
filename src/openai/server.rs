@@ -274,7 +274,7 @@ impl StaticState {
         let e = self.engine_stats();
         let age = self.now_ms().saturating_sub(g.heartbeat_ms.load(Ordering::Relaxed));
         format!(
-            r#"{{"status":"ok","queue_depth":{queue_depth},"engine_busy":{},"engine_heartbeat_age_ms":{age},"committed_tokens":{},"requests":{},"rollbacks":{},"exact_restores":{},"full_reprefills":{},"parks":{},"swaps":{},"evictions":{},"park_skips":{},"parked_bytes":{},"parked_entries":{},"pins":{},"pin_restores":{},"pin_tokens":{},"pin_bytes":{},"malformed_tool_calls":{}}}"#,
+            r#"{{"status":"ok","queue_depth":{queue_depth},"engine_busy":{},"engine_heartbeat_age_ms":{age},"committed_tokens":{},"requests":{},"rollbacks":{},"exact_restores":{},"full_reprefills":{},"parks":{},"swaps":{},"evictions":{},"park_skips":{},"parked_bytes":{},"parked_entries":{},"pins":{},"pin_restores":{},"pin_tokens":{},"pin_bytes":{},"malformed_tool_calls":{},"cancelled_prefills":{}}}"#,
             g.busy.load(Ordering::Relaxed),
             e.committed_tokens,
             e.requests,
@@ -292,6 +292,7 @@ impl StaticState {
             e.pin_tokens,
             e.pin_bytes,
             e.malformed_tool_calls,
+            e.cancelled_prefills,
         )
     }
 }
@@ -2588,7 +2589,7 @@ mod tests {
         let mut cfg = test_cfg();
         cfg.heartbeat_interval = ms(50);
         let engine = Arc::new(FakeEngine::new(secs(60)));
-        engine.set_stats(EngineStats { committed_tokens: 1234, requests: 5, rollbacks: 2, exact_restores: 3, full_reprefills: 1, parks: 4, swaps: 3, evictions: 2, park_skips: 1, parked_bytes: 1_234_567_890_123, parked_entries: 2, pins: 6, pin_restores: 7, pin_tokens: 41_937, pin_bytes: 172_573_748, malformed_tool_calls: 3 });
+        engine.set_stats(EngineStats { committed_tokens: 1234, requests: 5, rollbacks: 2, exact_restores: 3, full_reprefills: 1, parks: 4, swaps: 3, evictions: 2, park_skips: 1, parked_bytes: 1_234_567_890_123, parked_entries: 2, pins: 6, pin_restores: 7, pin_tokens: 41_937, pin_bytes: 172_573_748, malformed_tool_calls: 3, cancelled_prefills: 4 });
         let srv = start(cfg, true, engine.clone());
         let addr = srv.local_addr();
         // idle: nothing queued, the engine alive, the counters as the engine published them at start
@@ -2602,7 +2603,7 @@ mod tests {
         assert_eq!((num_of(&h, "parks"), num_of(&h, "swaps"), num_of(&h, "evictions"), num_of(&h, "park_skips")), (4, 3, 2, 1), "{h:?}");
         assert_eq!((num_of(&h, "parked_bytes"), num_of(&h, "parked_entries")), (1_234_567_890_123, 2), "{h:?}");
         assert_eq!((num_of(&h, "pins"), num_of(&h, "pin_restores"), num_of(&h, "pin_tokens"), num_of(&h, "pin_bytes")), (6, 7, 41_937, 172_573_748), "{h:?}");
-        assert_eq!(num_of(&h, "malformed_tool_calls"), 3, "{h:?}");
+        assert_eq!((num_of(&h, "malformed_tool_calls"), num_of(&h, "cancelled_prefills")), (3, 4), "{h:?}");
         assert!(matches!(h.get("engine_busy"), Some(crate::multistream::JVal::Bool(false))), "{h:?}");
         assert!(num_of(&h, "engine_heartbeat_age_ms") < 250, "an idle engine ticks every 50 ms: {h:?}");
 
@@ -2676,7 +2677,7 @@ mod tests {
         // Two snapshots whose fields are all A and all B, published alternately while /health is rendered: every
         // rendered body has all its counters equal.
         let state = Arc::new(StaticState::new("m", 1000, "0.9"));
-        let snap = |n: usize| EngineStats { committed_tokens: n, requests: n, rollbacks: n, exact_restores: n, full_reprefills: n, parks: n, swaps: n, evictions: n, park_skips: n, parked_bytes: n, parked_entries: n, pins: n, pin_restores: n, pin_tokens: n, pin_bytes: n, malformed_tool_calls: n };
+        let snap = |n: usize| EngineStats { committed_tokens: n, requests: n, rollbacks: n, exact_restores: n, full_reprefills: n, parks: n, swaps: n, evictions: n, park_skips: n, parked_bytes: n, parked_entries: n, pins: n, pin_restores: n, pin_tokens: n, pin_bytes: n, malformed_tool_calls: n, cancelled_prefills: n };
         state.publish(snap(1));
         let stop = Arc::new(AtomicBool::new(false));
         let writer = {
@@ -2689,7 +2690,7 @@ mod tests {
                 }
             })
         };
-        let keys = ["committed_tokens", "requests", "rollbacks", "exact_restores", "full_reprefills", "parks", "swaps", "evictions", "park_skips", "parked_bytes", "parked_entries", "pins", "pin_restores", "pin_tokens", "pin_bytes", "malformed_tool_calls"];
+        let keys = ["committed_tokens", "requests", "rollbacks", "exact_restores", "full_reprefills", "parks", "swaps", "evictions", "park_skips", "parked_bytes", "parked_entries", "pins", "pin_restores", "pin_tokens", "pin_bytes", "malformed_tool_calls", "cancelled_prefills"];
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..20_000 {
             let h = parse_json(&state.health_json(0)).unwrap();

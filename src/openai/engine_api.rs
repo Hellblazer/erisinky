@@ -52,7 +52,7 @@ pub struct GenSummary {
 pub struct EngineStats {
     /// Tokens the context holds now.
     pub committed_tokens: usize,
-    /// Requests the engine has served.
+    /// Requests that reached the engine, the ones whose client left during the prefill included (`cancelled_prefills`).
     pub requests: usize,
     /// Checkpoint restores that left part of the prompt to prefill (`prefix::PrefixStats::rollbacks`).
     pub rollbacks: usize,
@@ -77,6 +77,9 @@ pub struct EngineStats {
     /// Tool-call blocks the output parser could not parse and passed through as content, since the process started
     /// (bead qa5c). The rate is this over `requests`.
     pub malformed_tool_calls: usize,
+    /// Requests whose client left during the prefill (bead ri8y). They are not counted in `requests`, `rollbacks`,
+    /// `full_reprefills` or the other counters above, which are what was served.
+    pub cancelled_prefills: usize,
 }
 
 /// What a running job sees of its client. Both methods are cheap and never block.
@@ -1404,7 +1407,7 @@ impl RealEngine {
         // this prefill fed. A prefill cancelled halfway holds fewer than the prompt, so `n_prompt - prefilled` would count
         // tokens that were neither held nor fed.
         let held = self.ctx.n_past;
-        GenSummary { finish: FinishReason::Length, prompt_tokens: n_prompt, completion_tokens: 0, cached_tokens: held.saturating_sub(prefix.prefilled_tokens).min(n_prompt) }
+        GenSummary { finish: FinishReason::Length, prompt_tokens: n_prompt, completion_tokens: 0, cached_tokens: prefix.cached_after_cancel(held) }
     }
 
     fn fail(&mut self, id: &str, prompt_tokens: usize, e: ApiError) -> ApiError {
@@ -1441,6 +1444,7 @@ impl EngineApi for RealEngine {
             pin_tokens: self.cache.pin_tokens(),
             pin_bytes: self.cache.pin_bytes(),
             malformed_tool_calls: self.malformed_total,
+            cancelled_prefills: s.cancelled_prefills,
         }
     }
 

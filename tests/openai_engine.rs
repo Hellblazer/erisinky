@@ -239,6 +239,8 @@ fn a_client_that_leaves_during_a_long_prefill_stops_at_the_next_chunk_and_a_retr
     assert_eq!(e.cache().committed(), &prompt.ids[..2 * 4096], "the cache describes exactly what was fed");
     assert_eq!(e.ctx().n_past(), 2 * 4096);
     assert_eq!(e.ctx().logits_at(), None, "no logits: they belong to the last chunk's last token");
+    assert_eq!(sum.cached_tokens, 0, "everything the context holds was fed by this request");
+    assert_eq!((e.stats().cancelled_prefills, e.stats().rollbacks, e.stats().full_reprefills), (1, 0, 0), "a cancelled prefill counts apart, in /health's cancelled_prefills");
 
     // the same prompt again: an append from where it stopped, no rollback, no re-prefill of what was fed
     let mut c = Collect::default();

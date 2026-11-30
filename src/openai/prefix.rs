@@ -332,6 +332,13 @@ pub struct PrefixReport {
 }
 
 impl PrefixReport {
+    /// `usage.prompt_tokens_details.cached_tokens` of a request whose prefill was cancelled: the tokens the context held
+    /// that this request reused (`held` is the context's position afterwards) less the tokens it fed itself, which are
+    /// not cached.
+    pub fn cached_after_cancel(&self, held: usize) -> usize {
+        held.saturating_sub(self.prefilled_tokens).min(self.prompt_tokens)
+    }
+
     /// `prompt_tokens=N prefilled_tokens=M committed=C lcp=L rollback=<depth|none> restore=<exact|none>
     /// full_reprefill=<yes|no>`: the prefix half of the request log line (`reqlog`), which P3 parses.
     pub fn fields(&self) -> String {
@@ -368,6 +375,9 @@ pub struct PrefixStats {
     pub evictions: usize,
     /// Live contexts that were not parked: too short, too big for the cap, or without usable state.
     pub park_skips: usize,
+    /// Requests whose client left during the prefill (bead ri8y): not counted in `requests` or any plan counter above,
+    /// which are what was served.
+    pub cancelled_prefills: usize,
     /// Head snapshots taken (bead eza3), the first one and every replacement when a request's head differs.
     pub pins: usize,
     /// Requests served from the pinned head: restored to its end, the tail prefilled.
@@ -608,6 +618,29 @@ impl<S: SnapshotInfo> PrefixCache<S> {
                     pin_restored: via_pin,
                     logits: if restored_only { LogitsSource::Restored } else { LogitsSource::Live },
                 };
+                if !done {
+                    // The client left between chunks: not a served turn, so none of the request counters or the
+                    // conversation's turn count move (`/health` stays honest about what was served); it counts apart,
+                    // in `cancelled_prefills`. A plan that began another conversation (a cold start, a full re-prefill,
+                    // a pinned-head restore) still leaves the context holding that conversation's start, which has been
+                    // served no turn yet; one that went on with the conversation changes nothing about it.
+                    self.stats.cancelled_prefills += 1;
+                    if !matches!(plan, Plan::Same | Plan::Append { .. } | Plan::Rollback { .. }) || via_pin {
+                        self.live_turns = 0;
+                        if !swapped {
+                            self.live_resumed = false;
+                        }
+                    }
+                    self.committed.truncate(start);
+                    self.committed.extend_from_slice(&req[start..start + fed]);
+                    // The context holds `req[..start + fed]`: its K/V and recurrent state are those of that position,
+                    // there are no logits (they belong to the last chunk's last token) and no snapshot is taken there (a
+                    // checkpoint is the end of a prompt). No checkpoint stands past it: `apply` already dropped those
+                    // past the lcp, and the plan restores the latest one at or before the lcp, so the rest are at or
+                    // below where the prefill started. Nothing is outstanding, so no `finish` follows.
+                    (self.log)(&report.line(req_id));
+                    return Err(PrepareError::Cancelled(report));
+                }
                 self.stats.requests += 1;
                 match plan {
                     Plan::Cold => self.stats.cold_starts += 1,
@@ -629,15 +662,6 @@ impl<S: SnapshotInfo> PrefixCache<S> {
                 }
                 self.committed.truncate(start);
                 self.committed.extend_from_slice(&req[start..start + fed]);
-                if !done {
-                    // The client left between chunks. The context holds `req[..start + fed]`: its K/V and recurrent state
-                    // are those of that position, there are no logits (they belong to the last chunk's last token) and
-                    // no snapshot is taken there (a checkpoint is the end of a prompt). No checkpoint stands past it:
-                    // `apply` already dropped those past the lcp, and the plan restores the latest one at or before the
-                    // lcp, so the rest are at or below where the prefill started. Nothing is outstanding, so no `finish`.
-                    (self.log)(&report.line(req_id));
-                    return Err(PrepareError::Cancelled(report));
-                }
                 self.promote(ctx);
                 self.prompt_len = Some(req.len());
                 (self.log)(&report.line(req_id));
@@ -2440,6 +2464,10 @@ mod parked_tests {
         let rep = cancelled(prepare_cancelling(&mut rig, &req, 0, 3));
         assert_eq!((rep.prefilled_tokens, rep.prompt_tokens), (3000, 5500), "{rep:?}");
         assert_eq!(rig.cache.committed(), &req[..3000]);
+        // a cancelled prefill is not a served turn: it counts apart and moves no request or plan counter
+        let st = rig.cache.stats();
+        assert_eq!((st.cancelled_prefills, st.requests, st.cold_starts, st.full_reprefills), (1, 0, 0, 0), "{st:?}");
+        assert_eq!(rep.cached_after_cancel(rig.cache.committed().len()), 0, "everything held was fed by this request");
         assert_eq!(rig.ctx.kv(), &req[..3000], "the engine holds the same tokens");
         assert!(rig.ctx.coherent());
         assert!(rig.cache.checkpoints().is_empty(), "no snapshot in the middle of a prompt");
@@ -2448,6 +2476,9 @@ mod parked_tests {
         let r = rig.turn_with(&mut c, req.clone(), GEN);
         assert_eq!((r.committed, r.lcp, r.prefilled_tokens), (3000, 3000, 2500), "an append of the rest: {r:?}");
         assert!(!r.full_reprefill && r.rollback.is_none());
+        // the retry is the served turn: counted once
+        let st = rig.cache.stats();
+        assert_eq!((st.cancelled_prefills, st.requests, st.cold_starts), (1, 1, 0), "{st:?}");
     }
 
     #[test]
@@ -2472,6 +2503,11 @@ mod parked_tests {
         let rep = cancelled(prepare_cancelling(&mut rig, &req, 0, 2));
         assert_eq!((rep.committed, rep.lcp, rep.prefilled_tokens), (held.len(), held.len(), 2000), "{rep:?}");
         assert_eq!(rig.cache.committed(), &req[..held.len() + 2000]);
+        // what the summary calls cached is what the context held before (start), not the prompt less the fed tokens
+        assert_eq!(rep.cached_after_cancel(rig.cache.committed().len()), held.len());
+        assert_ne!(rep.prompt_tokens - rep.prefilled_tokens, held.len(), "the old formula would have counted unfed tokens");
+        let turns = rig.cache.stats().requests;
+        assert_eq!(turns, 1, "only the first turn was served");
         assert!(rig.ctx.coherent());
         // the checkpoints at or below the held position are still there
         assert!(rig.cache.checkpoints().iter().all(|&p| p <= held.len() + 2000), "{:?}", rig.cache.checkpoints());
@@ -2495,6 +2531,8 @@ mod parked_tests {
         let rep = cancelled(prepare_cancelling(&mut rig, &req, 0, 2));
         assert_eq!(rep.rollback, Some(c.history.len() - cks[0]), "rolled back to the earlier checkpoint: {rep:?}");
         let fed_to = cks[0] + 2000;
+        assert_eq!(rep.cached_after_cancel(fed_to), cks[0], "the context reused its first {} tokens", cks[0]);
+        assert_eq!(rig.cache.stats().rollbacks, 0, "a cancelled rollback is not counted as one");
         assert_eq!(rig.cache.committed(), &req[..fed_to]);
         assert!(rig.cache.checkpoints().iter().all(|&p| p <= fed_to), "{:?}", rig.cache.checkpoints());
         assert_eq!(rig.ctx.kv(), &req[..fed_to]);
