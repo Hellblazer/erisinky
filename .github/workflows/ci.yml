@@ -32,10 +32,10 @@ env:
 jobs:
   check:
     name: build, test, ban
-    # Pool: hellmini (self-hosted, class lab-mac-m, single-use runner). Hosted macos-15 when the repo variable
-    # PHLEGETHON_CI_POOL is `off`, and for anything that is not a same-repo PR or a manual run (a fork PR never
-    # reaches owned hardware).
-    runs-on: ${{ vars.PHLEGETHON_CI_POOL != 'off' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'lab-mac-m' || 'macos-15' }}
+    # Pool: hellmini (self-hosted, class lab-mac-m, single-use runner), only when the repo variable PHLEGETHON_CI_POOL is not
+    # `off` and the event is a manual run or a PR whose head repo is this repo. Everything else, a fork PR
+    # included, runs on hosted macos-15 and never reaches owned hardware.
+    runs-on: ${{ vars.PHLEGETHON_CI_POOL != 'off' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && 'lab-mac-m' || 'macos-15' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -52,6 +52,7 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           { echo "CARGO_BUILD_JOBS=6"; echo "RUST_TEST_THREADS=6"; } >> "$GITHUB_ENV"
+          command -v swift >/dev/null || { echo "::error::pool host has no swift (needed by the Metal 4.0 probe)"; exit 1; }
           cargo +"$RUST_TOOLCHAIN" --version
           cargo +"$RUST_TOOLCHAIN" clippy --version
 
@@ -132,7 +133,7 @@ jobs:
           cargo +"$RUST_TOOLCHAIN" test --release --locked --lib --bins --test default 2>&1 | tee "$log"
           cargo +"$RUST_TOOLCHAIN" test --release --locked --doc 2>&1 | tee -a "$log"
           passed_in() {
-            awk -v pat="$1" '/^ +Running /{cur=$0; next} /^test result: ok\./ { if (index(cur, pat)) for (i = 1; i <= NF; i++) if ($i == "passed;") n += $(i-1) } END { print n + 0 }' "$log"
+            awk -v pat="$1" '/^ +(Running|Doc-tests) /{cur=$0; next} /^test result: ok\./ { if (index(cur, pat)) for (i = 1; i <= NF; i++) if ($i == "passed;") n += $(i-1) } END { print n + 0 }' "$log"
           }
           lib=$(passed_in "unittests src/lib.rs")
           dflt=$(passed_in "tests/default/main.rs")
@@ -160,6 +161,8 @@ jobs:
         if: always()
         shell: bash
         env:
+          S_METAL: ${{ steps.metal.conclusion }}
+          HAVE_METAL: ${{ steps.metal.outputs.have }}
           S_BUILD: ${{ steps.build.conclusion }}
           S_BAN: ${{ steps.ban.conclusion }}
           S_TEST: ${{ steps.test.conclusion }}
@@ -169,19 +172,27 @@ jobs:
           LINTS_PASSED: ${{ steps.lints.outputs.passed }}
           RUNS_ON: ${{ runner.environment }}
         run: |
-          st() { case "$1" in "") echo "not reached" ;; *) echo "$1" ;; esac; }
+          # A step that never ran has no conclusion; one skipped behind a failed step reads `skipped`.
+          st() { case "$1" in ""|skipped) echo "not reached" ;; *) echo "$1" ;; esac; }
           {
             echo "### phlegethon CI (${RUNS_ON})"
+            echo "- metal probe: $(st "$S_METAL")"
             echo "- build --release: $(st "$S_BUILD")"
             echo "- ban: $(st "$S_BAN")"
-            case "$S_TEST" in
-              success) echo "- GPU tests (lib, bin, tests/default, doctests): success; lib ${LIB} passed, tests/default ${DEFAULT} passed" ;;
-              skipped) echo "- GPU tests: skipped, no Metal 4.0 device on this runner" ;;
-              *) echo "- GPU tests: $(st "$S_TEST")" ;;
-            esac
-            case "$S_LINTS" in
-              success) echo "- lint-gate tests ran (${LINTS_PASSED} passed); GPU tests skipped" ;;
-              skipped) echo "- lint-gate tests: skipped (the full suites ran instead)" ;;
-              *) echo "- lint-gate tests: $(st "$S_LINTS")" ;;
-            esac
+            if [ "$S_METAL" != "success" ]; then
+              echo "- GPU tests: not reached"
+              echo "- lint-gate tests: not reached"
+            elif [ "$HAVE_METAL" = "true" ]; then
+              case "$S_TEST" in
+                success) echo "- GPU tests (lib, bin, tests/default, doctests): success; lib ${LIB} passed, tests/default ${DEFAULT} passed" ;;
+                *) echo "- GPU tests: $(st "$S_TEST")" ;;
+              esac
+              echo "- lint-gate tests: not needed (the full suites cover them)"
+            else
+              echo "- GPU tests: skipped, no Metal 4.0 device on this runner"
+              case "$S_LINTS" in
+                success) echo "- lint-gate tests: ran (${LINTS_PASSED} passed); GPU tests skipped" ;;
+                *) echo "- lint-gate tests: $(st "$S_LINTS")" ;;
+              esac
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
