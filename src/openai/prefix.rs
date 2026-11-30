@@ -94,9 +94,11 @@
 //!   pre-rewrite context. Neither should push a live main conversation out of the store (60 to 90 s of re-prefill for
 //!   the main). A context set aside is strong or weak, decided when it is set aside:
 //!   1. served once (`live_turns` below 2): weak, a side request;
-//!   2. else swapped in from the store at least once (`live_resumed`): strong, it has been seen to alternate;
-//!   3. else sharing more than `STALE_SHARE_TOKENS` (1024) with the request beyond the prompt's head, and set aside
-//!      anyway: weak, probably a stale version of the request's own conversation;
+//!   2. else sharing more than `STALE_SHARE_TOKENS` (1024) with a request that REPLACES it (a full re-prefill or the
+//!      pinned head's tail, not a swap: a request that is served from a parked conversation belongs to that one and
+//!      is never a rewrite of the live context), beyond the prompt's head: weak, probably the dead pre-rewrite copy of
+//!      the request's own conversation, even when the conversation had alternated, so it can never outrank a live main;
+//!   3. else swapped in from the store at least once (`live_resumed`): strong, it has been seen to alternate;
 //!   4. else strong only if it starts with the pinned head (the main client's tool declaration); a multi-turn side agent
 //!      with tools of its own that never alternated is weak.
 //!   Room is made weak entries first, oldest first; a strong context then evicts the oldest strong one as before, but a
@@ -104,11 +106,13 @@
 //!   parked (`park_skip ... reason=would_evict`) and the live main stays where it is. `park` and `evict` lines end in
 //!   `weak=0|1`.
 //!   Limits, stated so they are not found by surprise: (a) strong entries never age: a main the user abandoned keeps
-//!   its bytes until a strong context needs them, and a weak context can never take them; (b) rule 3 cannot tell a
-//!   rewritten history from a second session in the same directory, because their prompts are the same through the
+//!   its bytes until a strong context needs them, and a weak context can never take them; (b) rule 2 cannot tell a
+//!   rewritten history from a NEW third session in the same directory, because their prompts are the same through the
 //!   system message and the setup message (measured, `tests/openai_tokenize.rs`: 449 tokens past the head for
-//!   sessions in different directories, 3,663 for the same directory), so the first of two same-directory sessions
-//!   is parked weak until it has been swapped back in once, after which rule 2 holds; (c) a forked agent that shares
+//!   sessions in different directories, 3,663 for the same directory), so a main that a new same-directory session
+//!   replaces is parked weak (the safe side: a dead copy never outranks a live main), and is evicted before a strong
+//!   entry; if it is swapped back in, it is a main and is parked strong from then on, since a swap is never stale.
+//!   Two same-directory sessions that alternate by swap lose nothing; (c) a forked agent that shares
 //!   the main's tool declaration is indistinguishable from a main by rule 4 until it alternates, and a multi-turn one
 //!   that does can be parked strong; (d) a new main conversation set aside after its first request only is weak, so it
 //!   cannot evict an established one, and if it comes back that is one full prefill; (e) without a pin
@@ -225,10 +229,9 @@ enum Route {
     /// re-prefill, the head's end for a restore of the pin).
     ParkThenStay { at: usize, stale: bool },
     /// Swap the parked context at this index (oldest is 0) in for the live one, which is parked if it is worth it.
-    /// `at` is where the swapped-in context's plan starts prefilling. (`stale` on both: the live context shares more
-    /// with the request than the head and is still being set aside, so it is probably a stale version of the
-    /// request's own conversation and is parked weak; see `parked::STALE_SHARE_TOKENS`.)
-    Swap { idx: usize, at: usize, stale: bool },
+    /// `at` is where the swapped-in context's plan starts prefilling. The live context is never stale here: the request
+    /// belongs to a parked conversation, so it is not a rewrite of the live one (bead 2k83).
+    Swap { idx: usize, at: usize },
 }
 
 /// Why `prepare_guarded` stopped.
@@ -570,7 +573,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         }
         let swapped = matches!(route, Route::Swap { .. });
         match route {
-            Route::Swap { idx, at, stale } => self.swap_in(ctx, idx, at, req, req_id, stale).map_err(PrepareError::Ctx)?,
+            Route::Swap { idx, at } => self.swap_in(ctx, idx, at, req, req_id).map_err(PrepareError::Ctx)?,
             Route::ParkThenStay { stale, .. } => self.park_live(ctx, req_id, stale),
             Route::Stay => {}
         }
@@ -695,7 +698,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         // the live context's rows past the head are about to be overwritten by another conversation's tail
         let to_pin = matches!(live, Plan::Rollback { pos } if Some(pos) == pin_h && !self.cks.iter().any(|c| c.pos == pos));
         match best {
-            Some((_, _, idx, at)) => Route::Swap { idx, at, stale },
+            Some((_, _, idx, at)) => Route::Swap { idx, at },
             None if (live == Plan::Full || to_pin) && !self.committed.is_empty() => Route::ParkThenStay { at: plan_start(live, req.len()), stale },
             None => Route::Stay,
         }
@@ -707,19 +710,14 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         self.pin.as_ref().is_some_and(|p| self.committed.len() >= p.tokens.len() && self.committed[..p.tokens.len()] == p.tokens[..])
     }
 
-    /// Whether the live context would be parked weak (bead 2k83). Served once or never: weak (a side request). Served
-    /// twice or more and resumed from the store at least once: strong, whatever it shares with the request (it has been
-    /// seen to alternate, so it is no stale copy and no side agent that ended). Otherwise stale-looking: weak. Otherwise
-    /// strong only when it belongs to the pinned head's tool configuration; a multi-turn side agent with its own tools
-    /// that has never alternated is weak.
+    /// Whether the live context would be parked weak (bead 2k83). Served once or never: weak (a side request).
+    /// Stale-looking (`stale`: it shares more than the head and a system message with a request that is replacing it):
+    /// weak, whether or not it has alternated, because a main that alternated and then rewrote its history (a
+    /// compression) leaves a dead copy that must never outrank a live main. Otherwise, resumed from the store at least
+    /// once: strong, it has been seen to alternate. Otherwise strong only when it belongs to the pinned head's tool
+    /// configuration; a multi-turn side agent with its own tools that never alternated is weak.
     fn live_weak(&self, stale: bool) -> bool {
-        if self.live_turns < 2 {
-            return true;
-        }
-        if self.live_resumed {
-            return false;
-        }
-        stale || !self.live_shares_pin()
+        self.live_turns < 2 || stale || !(self.live_resumed || self.live_shares_pin())
     }
 
     /// Whether `need` bytes can be made under the cap by evicting what a context of this weakness may evict. Touches
@@ -833,13 +831,13 @@ impl<S: SnapshotInfo> PrefixCache<S> {
     /// block by block (`exchange_kv`), then the snapshot at the parked context's end is restored: the K/V alone does not
     /// put the conv state and the window ring back. `at` is where the plan on it starts prefilling. The `swap` line is
     /// written once it has all succeeded.
-    fn swap_in<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, idx: usize, at: usize, req: &[u32], req_id: &str, stale: bool) -> Result<(), CtxError> {
+    fn swap_in<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, idx: usize, at: usize, req: &[u32], req_id: &str) -> Result<(), CtxError> {
         let t0 = Instant::now();
         let (size, entry) = self.parked.take(idx).expect("the route names a held entry");
         let Parked { tokens, kv: mut in_kv, tip: in_tip, cks: in_cks, turns: in_turns, resumed: in_resumed, weak: in_weak } = entry;
         let (n_in, lcp) = (tokens.len(), common_prefix(&tokens, req));
         let live_n = self.committed.len();
-        let weak = self.live_weak(stale);
+        let weak = self.live_weak(false);
         let keep = match self.parkable(ctx, req_id) {
             Some(est) if !self.room_possible(est, weak) => {
                 self.skip(req_id, live_n, est, "would_evict");
@@ -2535,10 +2533,11 @@ mod parked_tests {
     }
 
     #[test]
-    fn a_swap_parks_the_live_context_weak_when_it_looks_stale() {
-        // L and P are two sessions in one directory (the same system message). The request continues P, so P is
-        // swapped in and L is set aside; L shares the head and the system message with the request, so it is parked weak
-        // as a stale copy would be. (A swap parks through `swap_in`, not `park_live`.)
+    fn a_swap_never_parks_the_live_context_as_stale() {
+        // L and P are two sessions in one directory (the same system message, so L shares the head and 1,500 tokens with
+        // the request). The request continues P, so P is swapped in and L is set aside. The request belongs to a parked
+        // conversation: it is not a rewrite of L, and L is parked strong (it belongs to the pinned head and has been
+        // served three times).
         let mut rig = pinned_rig(1 << 22);
         let (mut p, mut l) = (Conv::new(1), Conv::new(2));
         let sys = system_of(7);
@@ -2546,7 +2545,39 @@ mod parked_tests {
         rewrite_scene(&mut rig, &mut l, &sys, 1000, 3); // P parked
         let r = main_turn_with(&mut rig, &mut p, USER);
         assert!(r.swapped, "{r:?}");
-        assert_eq!(rig.cache.parked_weak(), vec![true], "L, parked on the swap, looks stale to this request");
+        assert_eq!(rig.cache.parked_weak(), vec![false], "L, parked on the swap, is a sibling, not a stale copy");
+    }
+
+    #[test]
+    fn a_main_that_has_alternated_and_then_rewrites_its_history_parks_the_dead_copy_weak() {
+        // The reviewer's probe: A and B alternate once (both resumed), then A rewrites its early history (compression):
+        // the new prompt keeps the head and A's system message. A's pre-rewrite context will never match again and must
+        // not outrank the live main B when the next conversation needs room.
+        let mut rig = pinned_rig(2 * entry_bytes(6200, 3) + 100);
+        let (mut a, mut b) = (Conv::new(1), Conv::new(2));
+        rewrite_scene(&mut rig, &mut b, &system_of(2), 1000, 3);
+        rewrite_scene(&mut rig, &mut a, &system_of(1), 1000, 3); // B parked
+        let r = main_turn_with(&mut rig, &mut b, USER);
+        assert!(r.swapped);
+        let r = main_turn_with(&mut rig, &mut a, USER);
+        assert!(r.swapped, "A and B have both been swapped back in: {r:?}");
+        let stale_len = a.history.len();
+        let rest = a.fresh(400);
+        let r = rig.turn_headed(&mut a, headed_request(&main_head(), &system_of(1), rest), GEN, MAIN_HEAD);
+        assert!(r.lcp == MAIN_HEAD + 1500 && !r.swapped, "a rewrite: {r:?}");
+        assert_eq!(rig.cache.parked_weak(), vec![false, true], "B strong, A's dead copy weak though A had alternated");
+        assert_eq!(rig.cache.parked_tokens()[1], stale_len);
+        let mut req = a.history.clone();
+        req.extend(a.fresh(USER));
+        rig.turn_headed(&mut a, req, GEN, MAIN_HEAD);
+        let mut c = Conv::new(3);
+        let rest = c.fresh(1000);
+        rig.turn_headed(&mut c, headed_request(&main_head(), &system_of(3), rest), GEN, MAIN_HEAD);
+        let ev = rig.events_of("evict");
+        assert_eq!(ev.len(), 1, "{:?}", rig.events());
+        assert_eq!((field(&ev[0], "tokens"), field(&ev[0], "weak")), (stale_len, 1), "the dead copy went, not the live main B: {:?}", rig.events());
+        let r = main_turn_with(&mut rig, &mut b, USER);
+        assert_eq!(r.prefilled_tokens, USER, "B was kept: {r:?}");
     }
 
     /// The next request of a conversation already started, with the main head.
