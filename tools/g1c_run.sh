@@ -23,7 +23,8 @@
 # Rule (fixed in examples/g1c_prefix_check.rs, which exits 0 only when its arm's expectation holds): the default arm is
 # met when at most 1 of 64 argmax positions disagrees and the worst KL is at most 0.01; the swap and pin arms when every
 # argmax is equal and the KL is 0; a control when the comparison sees its fault. The run passes iff every arm exits as
-# the table says (`want`: 0, or 1 for the negative control) and prints its verdict line. A real arm also checks its own shape (the rollback happened, the swap or the pin restore
+# the table says (`want`: 0, or 1 for the negative control), prints every verdict line its row names (`;`-separated),
+# and prints no replay failure. A real arm also checks its own shape (the rollback happened, the swap or the pin restore
 # was served as intended) and a control fails when its arm's shape is wrong, so none of them can pass by running nothing.
 # Engines run one at a time: before each, no inkling, ref_logits or g1c_prefix_check process may be running.
 set -euo pipefail
@@ -32,7 +33,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 [ -n "${G1C_REPORT_ONLY:-}" ] || : "${GGUF:?set GGUF}"
 BIN=${G1C_BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/release/examples/g1c_prefix_check}
 
-# name:wanted exit status:harness flags:verdict line (a regex on the arm's stdout)
+# name:wanted exit status:harness flags:verdict lines (`;`-separated regexes, each must match the arm's stdout)
 ARMS=(
   "default:0::^G1c criterion .*: MET"
   "control:0:--control:^control: corruption SEEN \(criterion not met\)"
@@ -41,7 +42,7 @@ ARMS=(
   "swap-control-exchange:0:--swap-control-exchange:^swap control: both arms show the corruption"
   "pin:0:--pin:^pin: MET"
   "pin-control:0:--pin-control:^pin control: every arm shows the corruption"
-  "exchange-no-poison-MUST-FAIL:1:--swap-control-exchange --no-preswap-poison:^swap (append|rollback): control: corruption NOT SEEN"
+  "exchange-no-poison-MUST-FAIL:1:--swap-control-exchange --no-preswap-poison:^swap append: control: corruption NOT SEEN;^swap rollback: control: corruption NOT SEEN"
 )
 mkdir -p "$OUT"
 
@@ -78,8 +79,9 @@ for e in "${ARMS[@]}"; do
   ran=$((ran + 1))
   ok=1
   [ "$rc" = "$want" ] || ok=0
-  grep -Eq "$verdict" "$OUT/$name.out" || ok=0
-  if grep -Eq '^harness invalid| shape WRONG' "$OUT/$name.out"; then ok=0; fi
+  IFS=';' read -ra checks <<< "$verdict"
+  for c in "${checks[@]}"; do grep -Eq "$c" "$OUT/$name.out" || ok=0; done
+  if grep -Eq '^harness invalid| shape WRONG|: the replay failed' "$OUT/$name.out"; then ok=0; fi
   printf '%-28s %4s %3s %6s  %s%s\n' "$name" "$want" "$rc" "$secs" "$(metrics "$OUT/$name.out")" "$([ $ok = 1 ] || echo '  <-- FAILED')"
   [ $ok = 1 ] || fail=1
 done
