@@ -1923,7 +1923,10 @@ impl Engine {
     fn mix_t(&self, e: &Enc, cls: u32, jobs: &[MixJob], t: usize) { self.mix_impl(e, cls, jobs, t, true); }
     fn mix_impl(&self, e: &Enc, cls: u32, jobs: &[MixJob], t: usize, batch: bool) {
         if self.skip.get() & (1 << cls) != 0 { return; }
-        if batch && std::env::var("INK_OLD_MIXB").is_err() {
+        // INK_OLD_MIXB (dev A/B) sends prefill jobs to the decode-layout `k_mix` instead of the batch kernels. `k_mix` does not
+        // write the fp16 outputs the tensor path reads, so it is honoured only with INK_NO_HGEMM (or INK_NO_TENSOR) set, where
+        // no job carries them; otherwise it is ignored.
+        if batch && !(std::env::var("INK_OLD_MIXB").is_ok() && !self.hgemm) {
             // independent jobs run concurrently (no barrier between them)
             for j in jobs {
                 let j = MixJob { ntok: t as u32, ..*j };
