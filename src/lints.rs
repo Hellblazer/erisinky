@@ -177,10 +177,11 @@ fn cfg_test_attr(rel: &str, attr: &str) -> Option<bool> {
     panic!("{rel}: #[{attr}] is a cfg(test) form the lint scan does not understand; extend cut_test_items or avoid it")
 }
 
-/// Blank, in both views, every item behind `#[cfg(test)]` (with the attribute). Supported items: `mod`, `fn`, `use`, `impl`,
-/// `const`, `static`, optionally `pub` / `pub(..)`; a `mod`, `fn` or `impl` ends at its `;` or the close of its first `{}`,
-/// a `use`, `const` or `static` at its `;`. A `#![cfg(test)]` or any other item behind `#[cfg(test)]` panics: a scan that
-/// cannot tell where the item ends must not pass.
+/// Blank, in both views, everything behind `#[cfg(test)]` (with the attribute). Supported: the items `mod`, `fn`, `use`,
+/// `impl`, `const`, `static`, optionally `pub` / `pub(..)`; a `let` statement; a field (`name: ...`) of a struct
+/// definition or a struct literal. A `mod`, `fn` or `impl` ends at its `;` or the close of its first `{}`; a `use`, `const`,
+/// `static` or `let` at its `;`; a field at its `,` or at the brace that closes the struct. A `#![cfg(test)]` or anything
+/// else behind `#[cfg(test)]` panics: a scan that cannot tell where the item ends must not pass.
 fn cut_test_items(rel: &str, code: &mut [u8], text: &mut [u8]) {
     let n = code.len();
     let mut i = 0;
@@ -213,16 +214,21 @@ fn cut_test_items(rel: &str, code: &mut [u8], text: &mut [u8]) {
             skip_ws(&mut k, code);
             if matches!(word(k, code).as_str(), "fn" | "unsafe" | "async") { w = "fn".into(); }
         }
+        let colon = { let mut k = j + w.len(); skip_ws(&mut k, code); k };
+        let field = !w.is_empty() && code.get(colon) == Some(&b':') && code.get(colon + 1) != Some(&b':');
         let to_semicolon = match w.as_str() {
-            "use" | "const" | "static" => true,
+            _ if field => true,
+            "use" | "const" | "static" | "let" => true,
             "mod" | "fn" | "impl" => false,
-            _ => panic!("{rel}: the item behind #[cfg(test)] at byte {i} is `{w}`; the lint scan handles mod, fn, use, impl, const and static"),
+            _ => panic!("{rel}: the item behind #[cfg(test)] at byte {i} is `{w}`; the lint scan handles mod, fn, use, impl, const, static, let and fields"),
         };
         let mut depth = 0usize;
         let mut k = j;
         let end = loop {
             assert!(k < n, "{rel}: the item behind #[cfg(test)] at byte {i} never ends");
             match code[k] {
+                b',' if field && depth == 0 => break k + 1,
+                b'}' | b')' if field && depth == 0 => break k,
                 b'(' | b'[' => depth += 1,
                 b')' | b']' => depth = depth.saturating_sub(1),
                 b'{' if to_semicolon => depth += 1,
@@ -233,6 +239,11 @@ fn cut_test_items(rel: &str, code: &mut [u8], text: &mut [u8]) {
             }
             k += 1;
         };
+        if field {
+            let span = std::str::from_utf8(&code[j..end]).unwrap().replace("->", "").replace("=>", "");
+            assert!(span.matches('<').count() == span.matches('>').count(),
+                    "{rel}: the field behind #[cfg(test)] at byte {i} has a `,` inside `<..>`; the lint scan cannot tell where it ends");
+        }
         blank(code, i, end); blank(text, i, end);
         i = end;
     }
@@ -606,8 +617,17 @@ fn the_supported_item_kinds_are_cut_to_their_end() {
 }
 
 #[test]
+fn cfg_test_lets_and_fields_are_cut_to_their_end() {
+    let l = live("struct S {\n    a: u8,\n    #[cfg(test)]\n    pub(crate) t: Arc<Gate<(u8, u8)>>,\n    b: u8,\n}\n\
+                  fn f() {\n    #[cfg(test)]\n    let held = g.clone();\n    S { a, #[cfg(test)] t: held, b }\n}\n\
+                  fn g() -> S { S { a, b, #[cfg(test)] t: Arc::new(Gate { n: 1 }) } }\n");
+    assert!(!l.contains("Gate") && !l.contains("held") && !l.contains("t:"), "{l}");
+    assert!(l.contains("a: u8") && l.contains("b: u8") && l.contains("S { a,") && l.contains(" b }") && l.contains("S { a, b,"), "{l}");
+}
+
+#[test]
 fn a_cfg_test_shape_the_scan_does_not_know_fails_instead_of_guessing() {
-    for bad in ["#![cfg(test)]\nfn a() {}\n", "struct S {\n    #[cfg(test)]\n    t: u8,\n}\n", "fn f() {\n    #[cfg(test)]\n    check();\n}\n",
+    for bad in ["#![cfg(test)]\nfn a() {}\n", "fn f() {\n    #[cfg(test)]\n    check();\n}\n", "S { #[cfg(test)]\n t, u }\n", "struct S {\n    #[cfg(test)]\n    t: HashMap<u8, u8>,\n}\n",
                 "#[cfg(test)]\nstruct S;\n", "#[cfg(all(test, unix))]\nfn a() {}\n"] {
         assert!(std::panic::catch_unwind(|| live(bad)).is_err(), "{bad:?} was passed over");
     }
