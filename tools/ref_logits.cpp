@@ -1,5 +1,9 @@
 // Reference oracle: run llama.cpp on a prompt one token at a time (greedy), dump token ids + full logits.
 // usage: ref_logits model.gguf "prompt" n_gen out_prefix [batch=0|1]
+// env: REF_CTX=n  context size (default 4096); REF_LAST=n  write logits only for the last n fed tokens (all by default;
+//      n must be at least n_gen + 1). `inkling check --ref` aligns a trimmed dump to the end of the token list.
+//      With fewer outputs llama.cpp runs a slightly different graph: on the 2,379-token G1b prompt the 25 trimmed rows
+//      differ from the full dump's by at most 0.0055 in a logit and a KL that rounds to 0 (unset, the dump is unchanged).
 #include "llama.h"
 #include <cstdio>
 #include <cstring>
@@ -16,7 +20,10 @@ int main(int argc, char ** argv) {
     int n = -llama_tokenize(vocab, prompt.c_str(), prompt.size(), NULL, 0, true, true);
     std::vector<llama_token> toks(n);
     llama_tokenize(vocab, prompt.c_str(), prompt.size(), toks.data(), n, true, true);
-    auto cp = llama_context_default_params(); cp.n_ctx = 4096; cp.n_batch = 512; cp.n_ubatch = 512;
+    auto cp = llama_context_default_params(); cp.n_ctx = getenv("REF_CTX") ? atoi(getenv("REF_CTX")) : 4096; cp.n_batch = 512; cp.n_ubatch = 512;
+    if ((int) cp.n_ctx < n + n_gen) { fprintf(stderr, "prompt %d + n_gen %d exceeds n_ctx %u (set REF_CTX)\n", n, n_gen, cp.n_ctx); return 1; }
+    const int total = n + n_gen, last = getenv("REF_LAST") ? atoi(getenv("REF_LAST")) : total;
+    if (last < n_gen + 1) { fprintf(stderr, "REF_LAST must be at least n_gen + 1\n"); return 1; }
     if (getenv("REF_NO_FA")) cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     llama_context * ctx = llama_init_from_model(model, cp);
     const int nv = llama_vocab_n_tokens(vocab);
@@ -29,10 +36,10 @@ int main(int argc, char ** argv) {
         for (int i = 0; i < cnt; i++) {
             int idx = llama_batch_ext_add_token(batch, 0, t[i]);
             llama_pos p = pos + i; llama_batch_ext_set_pos(batch, idx, &p);
-            llama_batch_ext_set_output_logits(batch, idx, true);
+            llama_batch_ext_set_output_logits(batch, idx, pos + i >= total - last);
         }
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)) { fprintf(stderr, "decode failed\n"); exit(1); }
-        for (int i = 0; i < cnt; i++) { fwrite(llama_get_logits_ith(ctx, i), 4, nv, fl); fprintf(ft, "%d\n", t[i]); }
+        for (int i = 0; i < cnt; i++) { if (pos + i >= total - last) fwrite(llama_get_logits_ith(ctx, i), 4, nv, fl); fprintf(ft, "%d\n", t[i]); }
         pos += cnt;
     };
     if (batch_mode) { for (int i = 0; i < n; i += 512) run(&toks[i], std::min(512, n - i)); } else for (int i = 0; i < n; i++) run(&toks[i], 1);

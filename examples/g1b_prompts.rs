@@ -6,7 +6,7 @@
 //! ```
 //!
 //! Writes `DIR/agentic.txt`, `DIR/source.txt` and `DIR/prose.txt`, each at most `MAX_TOK` tokens (Rust tokenizer),
-//! and prints each one's token count. The other two prompts of the set are files already in the repo
+//! and `DIR/long28k.txt` (at most `LONG_TOK`), and prints each one's token count. The other two prompts of the set are files already in the repo
 //! (`ref/long_prompt.txt`, `ref/g1b/readme.txt`). The rules below were fixed before any G1b run:
 //!
 //! * agentic: G1a fixture `tests/fixtures/g1a/p0-run1-req08.json` (the last request of
@@ -19,6 +19,8 @@
 //! * prose: one user message, `Summarize the following text in plain language.`, a blank line, then `LICENSE` from
 //!   the top cut at the last paragraph end (blank line) that keeps the rendered chat (server path, no tools) at
 //!   most `MAX_TOK` tokens.
+//! * long28k (the long-context check, run as its own set): `src/engine.rs` from the top, cut at the last line end that
+//!   keeps it at most `LONG_TOK` tokens; raw text. Its prefill crosses the 4096-token chunks and the 1024 sliding window.
 //!
 //! Only the GGUF header is read; `Engine::load` is never called.
 
@@ -31,6 +33,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_TOK: usize = 2500;
+const LONG_TOK: usize = 28000;
 
 fn text_of(tk: &Tokenizer, ids: &[u32]) -> String {
     let bytes: Vec<u8> = ids.iter().flat_map(|&i| tk.decode_bytes(i)).collect();
@@ -70,16 +73,19 @@ fn agentic(tk: &Tokenizer, root: &Path) -> (String, usize) {
     (text_of(tk, &ids[cut..]), ids.len() - cut)
 }
 
-fn source(tk: &Tokenizer, root: &Path) -> (String, usize) {
-    let src = fs::read_to_string(root.join("src/tokenizer.rs")).unwrap();
+/// `file` from the top, cut at the last line end that keeps it at most `max` tokens (raw text).
+fn head_lines(tk: &Tokenizer, root: &Path, file: &str, max: usize) -> (String, usize) {
+    let src = fs::read_to_string(root.join(file)).unwrap();
     let ends: Vec<usize> = src.match_indices('\n').map(|(i, _)| i + 1).collect();
-    let mut best = (String::new(), 0);
-    for &e in &ends {
-        let n = tk.encode(&src[..e], false).len();
-        if n > MAX_TOK { break; }
-        best = (src[..e].to_string(), n);
+    // the token count of a prefix grows with its length: binary search for the last line end that fits
+    let count = |k: usize| tk.encode(&src[..ends[k]], false).len();
+    let (mut lo, mut hi) = (0usize, ends.len());      // invariant: ends[..lo] fit, ends[hi..] do not
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if count(mid) <= max { lo = mid + 1; } else { hi = mid; }
     }
-    best
+    if lo == 0 { return (String::new(), 0); }
+    (src[..ends[lo - 1]].to_string(), count(lo - 1))
 }
 
 fn prose(tk: &Tokenizer, root: &Path) -> (String, usize) {
@@ -113,8 +119,13 @@ fn main() {
     let tk = Tokenizer::load(&g);
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     fs::create_dir_all(&out).unwrap();
-    for (name, (text, n)) in [("agentic", agentic(&tk, root)), ("source", source(&tk, root)), ("prose", prose(&tk, root))] {
-        assert!(n > 0 && n <= MAX_TOK, "{name}: {n} tokens");
+    for (name, (text, n), max) in [
+        ("agentic", agentic(&tk, root), MAX_TOK),
+        ("source", head_lines(&tk, root, "src/tokenizer.rs", MAX_TOK), MAX_TOK),
+        ("prose", prose(&tk, root), MAX_TOK),
+        ("long28k", head_lines(&tk, root, "src/engine.rs", LONG_TOK), LONG_TOK),
+    ] {
+        assert!(n > 0 && n <= max, "{name}: {n} tokens");
         fs::write(out.join(format!("{name}.txt")), &text).unwrap();
         println!("{name} {n} tokens {} bytes", text.len());
     }

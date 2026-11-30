@@ -1,0 +1,1094 @@
+//! Inkling 2 Mini decode engine: weight binding, GPU memory layout and the per-token dispatch schedule.
+
+use crate::gguf::*;
+use crate::metal::*;
+use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use std::cell::{Cell, RefCell};
+use std::os::unix::fs::FileExt;
+
+pub const E: usize = 2304;
+pub const NH: usize = 24;
+pub const NKV: usize = 8;
+pub const HD: usize = 128;
+pub const NREL: usize = 16;
+pub const EXT: usize = 1024;
+pub const NEXP: usize = 128;
+pub const TOPK: usize = 8;
+pub const FF: usize = 1152;
+pub const NCH: usize = 2 * NKV * HD + 2 * E; // conv-state channels per slot
+pub const N_PHYS: usize = 24;
+pub const LOOP_START: usize = 6;
+pub const LOOP_END: usize = 18;
+pub const N_PASS: usize = 3;
+pub const N_SLOT: usize = N_PHYS + (N_PASS - 1) * (LOOP_END - LOOP_START);
+pub const BLOCK: usize = 6;
+pub const KPS_CHUNK: usize = 32;
+/// keys in front of the prefill K/V scratch that the 64-key attention chunks may read (always masked)
+const KGUARD: usize = 64;
+/// process-wide default for `Engine::load`: keep only part of the (exact, fp16) K/V cache in memory while generating and
+/// stream the older part from a temporary file on every token (`--kv-disk`)
+pub static KV_DISK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// one position of one slot in the K/V file: K then V, 8 groups of 128 fp16 each
+const REC: usize = 2 * NKV * HD * 2;
+
+/// The disk tier of the K/V cache (`--kv-disk`). While generating, the two cache buffers are rings holding only the newest
+/// positions ("hot"); every older position a layer still attends to is in `file` and is read into `stg` for each token.
+struct Tier {
+    file: std::fs::File,
+    on: Cell<bool>,
+    /// per kind [sliding-window, full]: oldest position the hot ring holds / positions below this are in the file
+    lo: [Cell<usize>; 2], cold: [Cell<usize>; 2],
+    /// positions below this were written to the file earlier in this session (cached K/V never change, so a later tiering
+    /// after a prefill only writes what is new)
+    filed: [Cell<usize>; 2],
+    /// position at which the sizes are reviewed again (needs an idle GPU)
+    next: Cell<usize>,
+    /// smallest context that is tiered
+    min_n: usize,
+    /// staging for the file reads, in two halves: the GPU works on one while the next reads land in the other
+    stg: RefCell<Buf>, half: Cell<usize>, pending: RefCell<[Option<CmdBuf>; 2]>,
+    /// this step's file reads in execution order, and the round (staging half fill) that is loaded
+    plan: RefCell<Vec<Chunk>>, execs: RefCell<Vec<ExecPlan>>, loaded: Cell<usize>,
+    pub read_bytes: Cell<u64>, pub read_time: Cell<std::time::Duration>, unaligned: Cell<bool>,
+    /// the intermediate command buffers of the steps in flight (see `CmdLog`)
+    mids: CmdLog,
+}
+#[derive(Clone, Copy)]
+struct Chunk { exec: usize, kind: usize, i: usize, c0: usize, c1: usize, round: usize, off: usize, sp0: usize, ns: usize, kps: usize }
+/// how one layer execution's keys are divided: file chunks cover the splits before `b`, the hot ring the `ns` splits from `sp0`
+#[derive(Clone, Copy)]
+struct ExecPlan { b: usize, kps: usize, nsplit: usize, sp0: usize, ns: usize }
+
+/// the encoder a decode step is being written to; with the disk tier a step spans several command buffers
+pub struct Cx { e: Enc, cb: Option<CmdBuf> }
+
+/// process-wide default for `Engine::load`: the opt-in 8-bit K/V cache (`--kv8`)
+pub static KV8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// initial capacity (positions) of the K/V buffers; they grow with the context
+const KV_CAP0: usize = 64;
+/// Detected `cooperative_tensor` accumulator layout for the fp16 prefill register epilogues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccumLayout {
+    /// Apple10 / M5 neural accelerators: 4-element quads, `r+32` at `+16`.
+    Quad,
+    /// Apple7–9 / M1–M4 `simdgroup_matrix` lowering: 2-element pairs, `r+32` at `+8`.
+    Pair,
+    /// Unrecognized layout: falls back to `hgemm = false`.
+    Unsupported,
+}
+
+fn classify_sg_layout(o: &[i32]) -> AccumLayout {
+    if o.len() < 32 * 64 { return AccumLayout::Unsupported; }
+    let quad_ok = (0..32).all(|t| {
+        if o[t * 64 + 63] != 32 { return false; }
+        let rt = |i: usize| (o[t * 64 + i] >> 16, o[t * 64 + i] & 0xffff);
+        for q in 0..8 {
+            let v0 = o[t * 64 + 4 * q];
+            let (r0, t0) = rt(4 * q);
+            if v0 < 0 || r0 % 4 != 0 || r0 >= 64 || t0 >= 16 { return false; }
+            for e in 1..4 { if rt(4 * q + e) != (r0 + e as i32, t0) { return false; } }
+            if q < 4 && (r0 >= 32 || rt(4 * q + 16) != (r0 + 32, t0)) { return false; }
+        }
+        true
+    });
+    if quad_ok { return AccumLayout::Quad; }
+    let pair_ok = (0..32).all(|t| {
+        if o[t * 64 + 63] != 32 { return false; }
+        let rt = |i: usize| (o[t * 64 + i] >> 16, o[t * 64 + i] & 0xffff);
+        for h in 0..2 {
+            for p in 0..8 {
+                let idx = h * 16 + 2 * p;
+                let v0 = o[t * 64 + idx];
+                let (r0, t0) = rt(idx);
+                if v0 < 0 || r0 % 2 != 0 || r0 >= 64 || t0 >= 16 { return false; }
+                if rt(idx + 1) != (r0 + 1, t0) { return false; }
+                if p < 4 && (r0 >= 32 || rt(idx + 8) != (r0 + 32, t0) || rt(idx + 9) != (r0 + 33, t0)) {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+    if pair_ok { AccumLayout::Pair } else { AccumLayout::Unsupported }
+}
+
+fn classify_att_layout(o: &[i32]) -> AccumLayout {
+    if o.len() < 256 * 64 { return AccumLayout::Unsupported; }
+    let quad_ok = (0..256).all(|t| {
+        if o[t * 64 + 63] != 16 { return false; }
+        for q in 0..4 {
+            let v0 = o[t * 64 + 4 * q];
+            let (d0, r0) = (v0 >> 16, v0 & 0xffff);
+            if v0 < 0 || d0 % 4 != 0 || d0 >= HD as i32 || r0 >= 32 { return false; }
+            for e in 1..4 { if o[t * 64 + 4 * q + e] != ((d0 + e as i32) << 16 | r0) { return false; } }
+        }
+        true
+    });
+    if quad_ok { return AccumLayout::Quad; }
+    let pair_ok = (0..256).all(|t| {
+        if o[t * 64 + 63] != 16 { return false; }
+        for h in 0..2 {
+            let row_ref = o[t * 64 + h * 8] & 0xffff;
+            if row_ref >= 32 { return false; }
+            for p in 0..4 {
+                let idx = h * 8 + 2 * p;
+                let v0 = o[t * 64 + idx];
+                let (d0, r0) = (v0 >> 16, v0 & 0xffff);
+                if v0 < 0 || d0 % 2 != 0 || d0 >= HD as i32 || r0 != row_ref { return false; }
+                if o[t * 64 + idx + 1] != ((d0 + 1) << 16 | row_ref) { return false; }
+            }
+        }
+        true
+    });
+    if pair_ok { AccumLayout::Pair } else { AccumLayout::Unsupported }
+}
+
+/// MoE tile classes of the fp16 prefill path: (kernel, max tokens per tile, threads per threadgroup)
+pub const NTC: usize = 2;
+const MOE_CLS: [(&str, usize, usize); NTC] = [("k_moe_sg8", 128, 256), ("k_moe_sg4", 64, 128)];
+const MOE_CLS_P: [(&str, usize, usize); NTC] = [("k_moe_sg8_p", 128, 256), ("k_moe_sg4_p", 64, 128)];
+pub const MAX_SPLIT: usize = 256;
+
+/// kernel classes, for skip-mask profiling
+pub const CLS_NAMES: &[&str] = &["embed", "mix_attn", "qkv", "attn", "combine", "wo", "mix_ffn", "router", "moe_gu", "moe_down",
+                                 "ctrl_down", "ctrl_apply", "out_mix", "lm_head", "argmax",
+                                 "kvprep", "wo_post", "gather", "moe_comb", "ffn_post", "ctrl_norm", "topk_route"];
+pub(crate) const C_KVPREP: u32 = 15; pub(crate) const C_WOPOST: u32 = 16; pub(crate) const C_GATHER: u32 = 17; pub(crate) const C_COMB2: u32 = 18; pub(crate) const C_FFNPOST: u32 = 19;
+pub(crate) const C_CTRLN: u32 = 20; pub(crate) const C_TOPK: u32 = 21;
+pub(crate) const C_EMBED: u32 = 0; pub(crate) const C_MIXA: u32 = 1; pub(crate) const C_QKV: u32 = 2; pub(crate) const C_ATTN: u32 = 3; pub(crate) const C_COMB: u32 = 4; pub(crate) const C_WO: u32 = 5;
+pub(crate) const C_MIXF: u32 = 6; pub(crate) const C_ROUTER: u32 = 7; pub(crate) const C_GU: u32 = 8; pub(crate) const C_DOWN: u32 = 9; pub(crate) const C_CTRLD: u32 = 10; pub(crate) const C_CTRLA: u32 = 11;
+pub(crate) const C_OMIX: u32 = 12; pub(crate) const C_LMHEAD: u32 = 13; pub(crate) const C_ARGMAX: u32 = 14;
+
+pub const KERNELS: &[&str] = &[
+    "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine",
+    "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
+    "k_topk", "k_norm",
+    "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_gemm_sg8_p", "k_gemm_sg4_p", "k_moe_sg8", "k_moe_sg4", "k_moe_sg8_p", "k_moe_sg4_p", "k_ctrl_gf", "k_ctrl_gf4", "k_ctrl_gf_p", "k_ctrl_gf4_p", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_attn_h_p", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
+    "k_touch",
+    "k_moe_route4", "k_moe_dir_gu1", "k_moe_dir_gu2", "k_moe_dir_dn1", "k_moe_dir_dn2",
+    "k_wo_post_sg8", "k_wo_post_sg4", "k_moe_comb_post_b",
+    "k_attn_paged_b", "k_attn_combine_b", "k_kvprep_dec_b", "k_attn_prefix_h", "k_attn_suffix_paged_b",
+    "k_lmhead_argmax_sg8", "k_lmhead_argmax_sg4", "k_argmax_batch",
+    "k_lmhead_slice_sg8", "k_lmhead_slice_sg4", "k_topk_merge", "k_sample_topk",
+    "k_copy_prefix_kv", "k_copy_kv_to_paged", "k_broadcast_cs", "k_zero_cs_slots",
+    "k_packed_postconv_b", "k_packed_state_upd", "k_packed_kvprep_b", "k_packed_attn_h", "k_out_mix_gather",
+    "k_plora_merge_pb", "k_plora_lin_a", "k_plora_lin_b", "k_postconv_dec",
+    "k_plora_moe_a_dec", "k_moe_gu_lora", "k_moe_down_lora",
+    "k_plora_moe_a13_pf", "k_moe_sg8_lora", "k_moe_sg4_lora", "k_plora_moe_a2_pf", "k_plora_moe_b2_pf",
+    "k_moe_route6", "k_moe_dir_gu_dyn4", "k_moe_dir_gu_dyn8", "k_moe_dir_dn_dyn4", "k_moe_dir_dn_dyn8",
+    "k_moe_sg2", "k_moe_sg1",
+    "k_wo_post_sg8_hcs", "k_wo_post_sg4_hcs", "k_moe_comb_post_hcs", "k_zero_cs_hcs", "k_broadcast_cs_hcs",
+    "k_wo_mv_hcs", "k_moe_down_hcs",
+    "k_attn_paged_b_hcs", "k_postconv_hcs_chunk", "k_state_upd_hcs",
+    "k_kvprep_wht_write", "k_fp16_to_wht_compress", "k_page_summarize_kv",
+    "k_score_pages_quest", "k_attn_sparse_wht_b", "k_attn_wht_chunk",
+    "k_compute_k_dc_mean", "k_page_summarize_wht2", "k_score_pages_wht2", "k_score_chunk_pages_wht2",
+    "k_swa_compress_outer", "k_swa_load_from_engine", "k_attn_swa_tiered_b",
+    "k_swa_prep_chunk", "k_attn_swa_tiered_chunk", "k_swa_commit_chunk",
+    "k_attn_master_diff_b", "k_kv_diff_extract", "k_kvcomm_apply_offset",
+];
+
+// ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct EmbedArgs { pub emb_lo: u32, pub emb_hi: u32, pub row_bytes: u32, pub norm_off: u32, pub out0: u32, pub out1: u32, pub tok_index: u32, pub eps: f32 }
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct MixJob { pub n_s: u32, pub n_q: u32, pub s_off: [u32; 6], pub q_off: i32, pub out_off: [u32; 4], pub norm_off: [i32; 4], pub eps: f32, pub tstride: u32, pub ncopy: [[i32; 3]; 4], pub ntok: u32,
+                 pub hcopy: [[i32; 3]; 4], pub hout: [i32; 4], pub hstride: u32, pub nof32: u32 }
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct Seg {
+    pub w_lo: u32, pub w_hi: u32, pub row_bytes: u32, pub wtype: u32,
+    pub nrows: u32, pub k: u32, pub tg_start: u32, pub in_off: u32,
+    pub in2_off: i32, pub norm_off: i32, pub ss_off: i32, pub ss_n: i32,
+    pub out_off: u32, pub epi: u32, pub res_off: i32, pub cs_off: u32,
+    pub convw_off: u32, pub pad: [u32; 3],
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct MvArgs { pub nseg: u32, pub eps: f32, pub post: u32, pub ctr: u32, pub bias_off: u32, pub sel_off: u32, pub wscale: f32, pub pad: u32, pub seg: [Seg; 12] }
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct CtrlJob { pub u_off: u32, pub m_off: u32, pub d_off: u32, pub out_off: u32, pub gain_off: u32, pub forget_off: u32, pub res_out: u32, pub ss_off: u32, pub norm_w: i32, pub ctr: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct CtrlArgs { pub n_c: u32, pub tstride: u32, pub pad: [u32; 2], pub job: [CtrlJob; 4] }
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct AttnArgs {
+    pos: u32, nkeys: u32, first_pos: u32, ring: u32, cap: u32, k_base: u32, v_base: u32, cs_off: u32,
+    q_off: u32, k_off: u32, v_off: u32, r_off: u32, sink_off: u32, kdyn_off: i32, vdyn_off: i32, part_off: u32,
+    kconv_w: u32, vconv_w: u32, qclip_w: u32, relclip_w: u32, relbias_w: u32, tau: f32, kps: u32, nsplit: u32,
+    ctr: u32, gate_off: u32, out_off: u32, pad: u32,
+    sp0: u32, noown: u32, gstr: u32, istr: u32, idx0: u32, lastbias: f32,
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct DevCopyArgs { src: u32, dst: u32, n: u32, pad: u32 }
+/// dev (key eviction experiments): the far keys of the full-attention slots replaced by a selection (`rows` per group,
+/// the last one a summary of the evicted keys with score bias `lastbias`); keys from position `r0` on are untouched
+pub struct Prune { pub(crate) bag: Buf, pub(crate) rows: usize, pub(crate) r0: usize, pub(crate) lastbias: f32, pub(crate) use_sum: bool }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct CombineArgs { part_off: u32, nsplit: u32, gate_off: u32, out_off: u32 }
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct MoeArgs {
+    pub logits_off: u32, pub bias_off: u32, pub sel_off: u32, pub x_off: u32,
+    pub norm_off: i32, pub ss_off: i32, pub ss_n: i32, pub eps: f32,
+    pub gu_lo: u32, pub gu_hi: u32, pub gu_expert_bytes: u32, pub gu_row_bytes: u32,
+    pub act_off: u32, pub wscale: f32, pub beta: f32, pub lbeta: f32,
+    pub dn_lo: u32, pub dn_hi: u32, pub dn_expert_bytes: u32, pub dn_row_bytes: u32,
+    pub dn_type: u32, pub out_off: u32, pub res_off: i32, pub cs_off: u32,
+    pub convw_off: u32, pub pad: [u32; 3],
+}
+
+// ---- prefill arg structs (mirror prefill.metal)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct GSeg { w_lo: u32, w_hi: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, tile_start: u32, in_off: u32, out_off: u32, ldo: u32, wsrc: u32, in2: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct ToHalfArgs { pub src_off: u32, pub dst_off: u32, pub k: u32, pub rows: u32, pub perm_off: u32, pub gather: u32, pub src_stride: u32, pub dst_stride: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct HSeg { pub w_lo: u32, pub w_hi: u32, pub row_bytes: u32, pub wtype: u32, pub nrows: u32, pub k: u32, pub tile_start: u32, pub xh_off: u32, pub out_off: u32, pub ldo: u32, pub wsrc: u32, pub hout: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct GemmHArgs { pub nseg: u32, pub t: u32, pub pad: [u32; 2], pub seg: [HSeg; 10] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct MoeGemmHArgs {
+    pub w_lo: u32, pub w_hi: u32, pub expert_bytes: u32, pub row_bytes: u32, pub wtype: u32, pub nrows: u32, pub k: u32, pub xh_off: u32,
+    pub tiles_off: u32, pub ntiles_off: u32, pub out_off: u32, pub ldo: u32, pub situ: u32, pub aw_off: u32, pub beta: f32, pub lbeta: f32,
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct CtrlBJob { pub u_off: u32, pub m_off: u32, pub g_off: u32, pub f_off: u32, pub out_off: u32, pub norm_w: u32, pub h_off: i32, pub nof32: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct CtrlGfJob { pub gain_w: u32, pub forget_w: u32, pub gh_off: u32, pub u_off: u32, pub m_off: u32, pub raw_off: u32, pub pad: [u32; 2] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct CtrlGfArgs { pub t: u32, pub njobs: u32, pub pad: [u32; 2], pub job: [CtrlGfJob; 4] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct CtrlBArgs { pub n: u32, pub pad: [u32; 3], pub job: [CtrlBJob; 4] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct GemmArgs { nseg: u32, t: u32, pad: [u32; 2], seg: [GSeg; 10] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct MoeGemmArgs {
+    w_lo: u32, w_hi: u32, expert_bytes: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, x_off: u32,
+    gather: u32, perm_off: u32, tiles_off: u32, ntiles_off: u32, out_off: u32, ldo: u32, situ: u32, pad: u32,
+    beta: f32, lbeta: f32, pad2: [f32; 2],
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct TopkBArgs { pub logits_off: u32, pub bias_off: u32, pub sel_off: u32, pub t: u32, pub wscale: f32, pub pad: [u32; 3] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct RouteArgs { sel_off: u32, t: u32, perm_off: u32, inv_off: u32, tiles_off: u32, ntiles_off: u32, tile: u32, pad: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct Route3Args { sel_off: u32, t: u32, perm_off: u32, inv_off: u32, aw_off: u32, ind_off: u32, gu_y: u32, dn_y: u32, tiles_off: [u32; NTC], pad: [u32; 2] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct MoeCombArgs { yd_off: u32, inv_off: u32, sel_off: u32, out_off: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct ConvBArgs { y_off: u32, ldy: u32, res_off: u32, out_off: u32, cs_off: u32, convw_off: u32, has_res: u32, pad: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct StateArgs { x_off: u32, ldx: u32, cs_off: u32, nch: u32, t: u32, pad: [u32; 3] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KvPrepArgs {
+    t: u32, p0: u32, ring: u32, cap: u32, k_base: u32, v_base: u32, cs_off: u32, q_off: u32,
+    k_off: u32, v_off: u32, r_off: u32, kdyn_off: i32, vdyn_off: i32, qp_off: u32, rp_off: u32, qhalf: u32,
+    kconv_w: u32, vconv_w: u32, qclip_w: u32, relclip_w: u32, log_alpha: f32, log_floor: f32, is_full: u32, kpos0: i32,
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct AttnBArgs { t: u32, p0: u32, ring: u32, cap: u32, k_base: u32, v_base: u32, window: u32, qp_off: u32,
+                   rp_off: u32, sink_off: u32, gate_off: u32, out_off: u32, relbias_w: u32, ghalf: u32, kpos0: i32, pad: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KvCopyArgs { n: u32, pos0: u32, ring_k: u32, ring_v: u32, cap: u32, sk_off: u32, sv_off: u32, scap: u32, kpos0: i32, to_ring: u32, pad: [u32; 2] }
+
+/// batch (prefill) arena: per-token activation arrays [T][dim], f32 offsets into the same arena buffer
+#[derive(Clone, Copy, Default)]
+pub struct BArena {
+    vec0: u32, q: u32, gate: u32, k: u32, v: u32, rel: u32, sink: u32, kdyn: u32, vdyn: u32, qp: u32, rp: u32, attn_g: u32,
+    inp: [u32; 3], msg: [u32; 4], cin: [u32; 3], fin: u32, finc: u32, ctrlg: [u32; 4],
+    cat_u: [u32; 4], cat_m: [u32; 4], gain_o: [u32; 4], forget_o: [u32; 4],
+    xh: [u32; 3], agh: u32, xgh: u32, acth: u32, cath: [u32; 4], gh: [u32; 4],
+    tl: [u32; NTC], ind: u32, aw: u32, fh: u32, sk: u32, sv: u32,
+    wo_y: u32, ffn_y: u32, rlog: u32, sel: u32, perm: u32, inv: u32, tiles: u32, ntiles: u32, act: u32, yd: u32, plora_tmp: u32, end: u32,
+    /// tokens this layout was sized for (0: no batch arena allocated)
+    cap: usize,
+}
+impl BArena {
+    /// offsets for a batch of up to `t` tokens. `lean`: the fp16 path, which never touches the f32 intermediates of the
+    /// fallback kernels and keeps q / gate / the per-assignment outputs as half.
+    fn new(start: u32, t: usize, lean: bool, kvb: usize) -> BArena {
+        let mut o = start;
+        let mut take = |n: usize| { let r = o; o += ((n + 63) / 64 * 64) as u32; r };
+        let fb = |n: usize| if lean { 0 } else { n };      // only the fallback paths use it
+        let hf = |n: usize| if lean { n / 2 } else { n };  // half in the fp16 path
+        let mut b = BArena { cap: t, ..Default::default() };
+        b.vec0 = take(B_NVEC * t * E);
+        b.q = take(hf(t * NH * HD)); b.gate = take(hf(t * NH * HD)); b.k = take(t * NKV * HD); b.v = take(t * NKV * HD);
+        b.rel = take(t * NH * NREL); b.sink = take(t * NH); b.kdyn = take(t * 32); b.vdyn = take(t * 32);
+        b.qp = take(hf(t * NH * HD)); b.rp = take(t * NH * NREL); b.attn_g = take(fb(t * NH * HD));
+        for i in 0..3 { b.inp[i] = take(t * E); }
+        for i in 0..4 { b.msg[i] = take(t * E); }
+        for i in 0..3 { b.cin[i] = take(fb(t * E)); }
+        b.fin = take(t * E); b.finc = take(fb(t * E));
+        for i in 0..4 { b.cat_u[i] = take(fb(t * E)); b.cat_m[i] = take(fb(t * E)); b.gain_o[i] = take(t * E); b.forget_o[i] = take(fb(t * E)); }
+        for i in 0..3 { b.xh[i] = take(t * E / 2); }
+        b.agh = take(t * NH * HD / 2);
+        b.xgh = take(t * TOPK * E / 2);
+        b.acth = take(t * TOPK * FF / 2);
+        for i in 0..4 { b.cath[i] = take(t * 2 * E / 2); b.gh[i] = take(t * 64 / 2); }
+        for i in 0..4 { b.ctrlg[i] = take(t * 64); }
+        b.wo_y = take(t * E); b.ffn_y = take(t * E);
+        b.rlog = take(t * NEXP); b.sel = take(t * 16);
+        b.tl = [take((t * TOPK / 128 + NEXP + 1) * 4), take((NEXP + 1) * 4)];
+        b.ind = take(64); b.aw = take(t * TOPK); b.fh = take(t * E / 2);
+        // sliding-window K/V scratch of the batch: [guard | window history | batch keys | guard] per group, half
+        b.sk = take(NKV * (EXT + t + 2 * KGUARD) * HD * kvb / 4); b.sv = take(NKV * (EXT + t + 2 * KGUARD) * HD * kvb / 4);
+        b.perm = take(t * TOPK); b.inv = take(t * TOPK); b.tiles = take(fb((t * TOPK / 32 + NEXP + 1) * 4)); b.ntiles = take(64);
+        b.act = take(fb(t * TOPK * FF)); b.yd = take(hf(t * TOPK * E));
+        b.plora_tmp = take(t * 256);
+        b.end = o;
+        b
+    }
+    fn vec(&self, i: usize) -> u32 { self.vec0 + (i * self.cap * E) as u32 }
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct ArgmaxArgs { pub logits_off: u32, pub n: u32, pub part_off: u32, pub nparts: u32, pub out_index: u32, pub pad: [u32; 3] }
+
+// ----------------------------------------------------------------------------- weights
+#[derive(Clone, Copy, Default, Debug)]
+pub struct QW {
+    /// byte offset into the weight chunk `ch` (what the kernels add to buffer 0); equals `abs` when the file is one chunk
+    pub off: u64,
+    pub row_bytes: u32, pub ty: u32, pub rows: u32, pub k: u32, pub expert_bytes: u64,
+    /// byte offset from the start of the mapped file
+    pub abs: u64, pub nbytes: u64,
+    /// index of the weight chunk (`Engine::wx`) that holds the tensor
+    pub ch: u16,
+}
+
+fn qw(g: &Gguf, name: &str) -> QW {
+    let t = g.tensor(name);
+    let rb = t.row_bytes();
+    QW { off: t.file_off, abs: t.file_off, nbytes: t.nbytes, ch: 0, row_bytes: rb as u32, ty: t.ty, rows: t.ne[1] as u32, k: t.ne[0] as u32, expert_bytes: rb * t.ne[1] }
+}
+
+impl QW {
+    /// bytes of the file the tensor (all its experts) covers
+    fn span(&self) -> (u64, u64) { (self.abs, self.nbytes) }
+}
+
+
+pub struct Layer {
+    pub swa: bool,
+    pub wq: QW, pub wgate: QW, pub wk: QW, pub wv: QW, pub wo: QW, pub wrel: QW, pub wsink: QW,
+    pub kconvp: Option<QW>, pub vconvp: Option<QW>,
+    pub attn_norm: i32, pub q_inp_norm: i32, pub k_inp_norm: i32, pub v_inp_norm: i32,
+    pub attn_res_query: i32, pub n_attn_q: u32,
+    pub ffn_res_query: u32, pub ffn_norm: u32,
+    pub q_clip: u32, pub rel_clip: u32, pub rel_bias: u32, pub k_conv: u32, pub v_conv: u32,
+    pub attn_post_conv: u32, pub ffn_post_conv: u32,
+    /// transposed SoA conv weights [4][dim] in PB for coalesced float4 batched decode
+    pub k_conv_t: u32, pub v_conv_t: u32, pub attn_post_conv_t: u32, pub ffn_post_conv_t: u32,
+    pub router: u32, pub exp_bias: u32,
+    pub gu: QW, pub dn: QW,
+}
+
+impl Layer {
+    /// every tensor the layer's dispatches read from the weight buffer
+    fn qws_mut(&mut self) -> Vec<&mut QW> {
+        let mut v = vec![&mut self.wq, &mut self.wgate, &mut self.wk, &mut self.wv, &mut self.wo, &mut self.wrel, &mut self.wsink, &mut self.gu, &mut self.dn];
+        if let Some(q) = self.kconvp.as_mut() { v.push(q); }
+        if let Some(q) = self.vconvp.as_mut() { v.push(q); }
+        v
+    }
+    /// the weight chunk holding the layer's tensors
+    #[inline] pub(crate) fn ch(&self) -> u16 { self.gu.ch }
+}
+
+pub struct LoopW { pub msg_query: u32, pub down: [u32; 4], pub gain: [u32; 4], pub forget: [u32; 4] }
+
+struct Pb { data: Vec<u8> }
+impl Pb {
+    fn align(&mut self) { while self.data.len() % 256 != 0 { self.data.push(0); } }
+    fn f32(&mut self, g: &Gguf, name: &str) -> u32 {
+        self.align();
+        let off = self.data.len() as u32;
+        let t = g.tensor(name);
+        assert_eq!(t.ty, T_F32, "{name}");
+        self.data.extend_from_slice(g.bytes(t));
+        off
+    }
+    /// Transpose [dim][4] f32 conv weights into [4][dim] SoA for coalesced float4 loads.
+    fn f32_conv_t(&mut self, g: &Gguf, name: &str) -> u32 {
+        self.align();
+        let off = self.data.len() as u32;
+        let t = g.tensor(name);
+        assert_eq!(t.ty, T_F32, "{name}");
+        let raw = g.bytes(t);
+        let n_f32 = raw.len() / 4;
+        assert!(n_f32 % 4 == 0);
+        let dim = n_f32 / 4;
+        let mut out = vec![0u8; raw.len()];
+        for c in 0..dim {
+            for k in 0..4 {
+                let s = (c * 4 + k) * 4;
+                let d = (k * dim + c) * 4;
+                out[d..d + 4].copy_from_slice(&raw[s..s + 4]);
+            }
+        }
+        self.data.extend_from_slice(&out);
+        off
+    }
+    /// F32 -> BF16 (round to nearest even). Lossless for this model's bf16-origin matrices.
+    fn bf16(&mut self, g: &Gguf, name: &str) -> u32 {
+        self.align();
+        let off = self.data.len() as u32;
+        let t = g.tensor(name);
+        assert_eq!(t.ty, T_F32, "{name}");
+        for c in g.bytes(t).chunks_exact(4) {
+            let u = u32::from_le_bytes(c.try_into().unwrap());
+            let r = u.wrapping_add(0x7FFF + ((u >> 16) & 1)) >> 16;
+            self.data.extend_from_slice(&(r as u16).to_le_bytes());
+        }
+        off
+    }
+}
+
+// ----------------------------------------------------------------------------- activation arena (f32 offsets)
+#[derive(Clone, Copy)]
+pub struct Arena {
+    pub q: u32, pub gate: u32, pub k: u32, pub v: u32, pub rel: u32, pub sink: u32, pub kdyn: u32, pub vdyn: u32,
+    pub attn_g: u32, pub inp: [u32; 3], pub msg: [u32; 4], pub cin: [u32; 3], pub ctrlg: [u32; 4], pub ssp: [u32; 4],
+    pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub logits: u32, pub amax: u32, pub plora_tmp: u32, pub plora_wo: u32, pub total: u32,
+}
+const N_VEC: usize = 16;
+/// hidden-state vectors of the batch arena: at most 4 block states + the current one + 3 pinned + the one being written
+pub(crate) const B_NVEC: usize = 10;
+
+impl Arena {
+    fn new(max_split: usize, vocab_pad: usize) -> Arena {
+        let mut o = (N_VEC * E) as u32;
+        let mut take = |n: usize| { let r = o; o += ((n + 63) / 64 * 64) as u32; r };
+        let q = take(NH * HD); let gate = take(NH * HD); let k = take(NKV * HD); let v = take(NKV * HD);
+        let rel = take(NH * NREL); let sink = take(NH); let kdyn = take(32); let vdyn = take(32);
+        let attn_g = take(NH * HD);
+        let inp = [take(E), take(E), take(E)];
+        let msg = [take(E), take(E), take(E), take(E)];
+        let cin = [take(E), take(E), take(E)];
+        let ctrlg = [take(64), take(64), take(64), take(64)];
+        let ssp = [take(128), take(128), take(128), take(128)];
+        let cat = [take(2 * E), take(2 * E), take(2 * E), take(2 * E)];
+        let fin = take(E); let finc = take(E); let fout = take(E);
+        let rlog = take(NEXP); let sel = take(2 * TOPK); let sel_log = take(64 * 16); let act = take(TOPK * FF);
+        let part = take(NH * max_split * (HD + 2));
+        let logits = take(vocab_pad);
+        let amax = take(2 * 256);
+        let plora_tmp = take(512);
+        let plora_wo = take(E);
+        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, rlog, sel, sel_log, act, part, logits, amax, plora_tmp, plora_wo, total: o }
+    }
+    pub fn vec(i: usize) -> u32 { (i * E) as u32 }
+}
+
+// round-robin vector allocator that never hands out a live vector
+pub(crate) struct VecAlloc { pub next: usize, pub n: usize }
+impl VecAlloc {
+    pub(crate) fn alloc(&mut self, live: &[usize]) -> usize {
+        for _ in 0..self.n {
+            let c = self.next;
+            self.next = (self.next + 1) % self.n;
+            if c != 0 && !live.contains(&c) { return c; }
+        }
+        panic!("vector pool exhausted");
+    }
+}
+
+/// Most positions the single-stream dense K/V cache can address: its offsets are 32-bit, and one position costs
+/// `n_full * 2 * NKV * HD` elements (K and V of every full-attention slot), so `n_full * 2 * NKV * HD * n` must stay
+/// below `u32::MAX` (`Engine::reserve` asserts exactly this, and aborts the process when it fails).
+pub fn dense_ctx_limit(n_full: usize) -> usize {
+    (u32::MAX as usize - 1) / (n_full * 2 * NKV * HD)
+}
+
+/// The largest `--ctx` the dense engine accepts: `dense_ctx_limit` for the model's 8 full-attention slots
+/// (`batch::N_FULL`), rounded down to the multiple of 64 the context size must be. A request can reach the whole
+/// context (`reserve(n)` runs up to `max_ctx`), so the cap is the context itself, not the context minus a margin.
+pub fn max_dense_ctx() -> usize {
+    dense_ctx_limit(crate::batch::N_FULL) / 64 * 64
+}
+
+pub struct Engine {
+    pub g: Gguf,
+    pub gpu: Gpu,
+    /// weight chunk 0 (the only chunk when the device holds the file in one buffer); every kernel reads weights from buffer 0
+    pub(crate) w: Buf,
+    /// all weight chunks, and their (file offset, length): a dispatch binds the chunk of the tensors it reads (`wsel`)
+    pub(crate) wx: Vec<Buf>, pub(crate) wchunks: Vec<(usize, usize)>, wcur: Cell<u16>,
+    pub pb: Buf, pub cs: Buf, pub toks: Buf, pub(crate) ctr: Buf,
+    /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
+    act: std::cell::RefCell<Buf>,
+    /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
+    /// layers every key. Both buffers are sized to the context and grow with it.
+    pub kv_swa: std::cell::RefCell<Buf>, pub kv_full: std::cell::RefCell<Buf>, pub swa_cap: std::cell::Cell<usize>, pub full_cap: std::cell::Cell<usize>,
+    /// per slot: (is sliding-window, index among the slots of its kind)
+    pub slot_kind: Vec<(bool, usize)>,
+    tier: Option<Tier>,
+    /// dev: capture of the full-attention layers' prepared queries and sinks during a prefill (per slot: n x 24 x 128 fp16, n x 24 f32)
+    pub(crate) qcap: RefCell<Option<(Buf, usize)>>,
+    pub prune: RefCell<Option<Prune>>,
+    pub persona: RefCell<Option<crate::persona::PersonaHook>>,
+    pub layers: Vec<Layer>,
+    pub(crate) loops: Vec<LoopW>,
+    pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
+    pub ar: Arena,
+    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, pub accum_layout: AccumLayout, sep_comb: bool, pub(crate) sep_topk: bool,
+    /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
+    pub tail: std::cell::Cell<bool>,
+    pub skip: std::cell::Cell<u32>,
+    pub stop: std::cell::Cell<usize>, done: std::cell::Cell<usize>, pub last_out: std::cell::Cell<usize>, pub last_mid: std::cell::Cell<usize>,
+    pub max_ctx: usize,
+    pub n_vocab: usize,
+    pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub(crate) situ_beta: f32, pub(crate) situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
+}
+
+pub(crate) fn slot_of(pass: usize, ip: usize) -> usize {
+    if pass == 0 || !(LOOP_START..LOOP_END).contains(&ip) { ip } else { N_PHYS + (pass - 1) * (LOOP_END - LOOP_START) + (ip - LOOP_START) }
+}
+
+impl Engine {
+    pub fn load(path: &str, max_ctx: usize) -> Engine { Engine::load_with(path, max_ctx, KV8.load(std::sync::atomic::Ordering::Relaxed)) }
+    /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
+    pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
+        let t0 = std::time::Instant::now();
+        let g = Gguf::open(path).expect("open gguf");
+        let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
+        assert_eq!(arch, "inkling2_loop", "unsupported architecture {arch}");
+        let a = |k: &str| format!("inkling2_loop.{k}");
+        assert_eq!(g.u(&a("embedding_length")) as usize, E);
+        assert_eq!(g.u(&a("block_count")) as usize, N_PHYS);
+        assert_eq!(g.u(&a("expert_count")) as usize, NEXP);
+        assert_eq!(g.u(&a("expert_used_count")) as usize, TOPK);
+        assert_eq!(g.u(&a("loop.start")) as usize, LOOP_START);
+        assert_eq!(g.u(&a("loop.end")) as usize, LOOP_END);
+        assert_eq!(g.u(&a("loop.count")) as usize, N_PASS);
+        assert_eq!(g.u(&a("attn_res.block_size")) as usize, BLOCK);
+        assert_eq!(g.u(&a("attention.sliding_window")) as usize, EXT);
+        assert_eq!(g.u(&a("attention.relative_extent")) as usize, EXT);
+        let swa_pat = match &g.kv[&a("attention.sliding_window_pattern")] { Value::AB(v) => v.clone(), _ => panic!("swa pattern") };
+
+        let mut pb = Pb { data: Vec::new() };
+        let mut layers = Vec::new();
+        for i in 0..N_PHYS {
+            let n = |s: &str| format!("blk.{i}.{s}");
+            let swa = swa_pat[i];
+            let opt_f32 = |pb: &mut Pb, s: &str| -> i32 { if g.opt(&n(s)).is_some() { pb.f32(&g, &n(s)) as i32 } else { -1 } };
+            let attn_norm = opt_f32(&mut pb, "attn_norm.weight");
+            let q_inp_norm = opt_f32(&mut pb, "attn_q_inp_norm.weight");
+            let k_inp_norm = opt_f32(&mut pb, "attn_k_inp_norm.weight");
+            let v_inp_norm = opt_f32(&mut pb, "attn_v_inp_norm.weight");
+            let attn_res_query = opt_f32(&mut pb, "attn_res_query.weight");
+            let n_attn_q = g.opt(&n("attn_res_query.weight")).map(|t| if t.ne.len() > 1 { t.ne[1] as u32 } else { 1 }).unwrap_or(0);
+            let layer = Layer {
+                swa,
+                wq: qw(&g, &n("attn_q.weight")), wgate: qw(&g, &n("attn_gate.weight")), wk: qw(&g, &n("attn_k.weight")),
+                wv: qw(&g, &n("attn_v.weight")), wo: qw(&g, &n("attn_output.weight")), wrel: qw(&g, &n("attn_rel.weight")),
+                wsink: qw(&g, &n("attn_sink_proj.weight")),
+                kconvp: g.opt(&n("attn_k_conv_proj.weight")).map(|_| qw(&g, &n("attn_k_conv_proj.weight"))),
+                vconvp: g.opt(&n("attn_v_conv_proj.weight")).map(|_| qw(&g, &n("attn_v_conv_proj.weight"))),
+                attn_norm, q_inp_norm, k_inp_norm, v_inp_norm, attn_res_query, n_attn_q,
+                ffn_res_query: pb.f32(&g, &n("ffn_res_query.weight")),
+                ffn_norm: pb.f32(&g, &n("ffn_norm.weight")),
+                q_clip: pb.f32(&g, &n("attn_q_clip.weight")),
+                rel_clip: pb.f32(&g, &n("attn_rel_clip.weight")),
+                rel_bias: pb.f32(&g, &n("attn_rel_bias.weight")),
+                k_conv: pb.f32(&g, &n("attn_k_conv.weight")),
+                v_conv: pb.f32(&g, &n("attn_v_conv.weight")),
+                attn_post_conv: pb.f32(&g, &n("attn_post_conv.weight")),
+                ffn_post_conv: pb.f32(&g, &n("ffn_post_conv.weight")),
+                k_conv_t: pb.f32_conv_t(&g, &n("attn_k_conv.weight")),
+                v_conv_t: pb.f32_conv_t(&g, &n("attn_v_conv.weight")),
+                attn_post_conv_t: pb.f32_conv_t(&g, &n("attn_post_conv.weight")),
+                ffn_post_conv_t: pb.f32_conv_t(&g, &n("ffn_post_conv.weight")),
+                router: pb.bf16(&g, &n("ffn_gate_inp.weight")),
+                exp_bias: pb.f32(&g, &n("exp_probs_b.bias")),
+                gu: qw(&g, &n("ffn_gate_up_exps.weight")),
+                dn: qw(&g, &n("ffn_down_exps.weight")),
+            };
+            assert!(layer.swa == (layer.attn_norm >= 0));
+            assert_eq!(layer.gu.ty, T_Q4_K);
+            assert!(layer.dn.ty == T_Q8_0 || layer.dn.ty == T_Q5_0, "down type {}", type_name(layer.dn.ty));
+            for w in [&layer.wq, &layer.wgate, &layer.wk, &layer.wo, &layer.wrel, &layer.wsink] { assert_eq!(w.ty, T_Q4_K); }
+            assert!(layer.wv.ty == T_Q4_K || layer.wv.ty == T_Q6_K);
+            layers.push(layer);
+        }
+        let mut loops = Vec::new();
+        for i in LOOP_START..LOOP_END {
+            let n = |s: &str| format!("blk.{i}.{s}");
+            let names = ["q", "k", "v", "ffn"];
+            let mut lw = LoopW { msg_query: pb.f32(&g, &n("loop_msg_query.weight")), down: [0; 4], gain: [0; 4], forget: [0; 4] };
+            for c in 0..4 {
+                lw.down[c] = pb.bf16(&g, &n(&format!("loop_{}_ctrl_down.weight", names[c])));
+                lw.gain[c] = pb.bf16(&g, &n(&format!("loop_{}_ctrl_gain.weight", names[c])));
+                lw.forget[c] = pb.bf16(&g, &n(&format!("loop_{}_ctrl_forget.weight", names[c])));
+            }
+            loops.push(lw);
+        }
+        let tok_norm = pb.f32(&g, "token_embd_norm.weight");
+        let output_norm = pb.f32(&g, "output_norm.weight");
+        let output_res_query = pb.f32(&g, "output_res_query.weight");
+        let mut tok_embd = qw(&g, "token_embd.weight");
+        let mut output = qw(&g, "output.weight");
+        assert_eq!(tok_embd.ty, T_Q4_K);
+        assert_eq!(output.ty, T_Q6_K);
+        let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
+        let n_vocab_pad = output.rows as usize;
+
+        let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"));
+        let kvb = if kv8 { 1 } else { 2 };
+        let gpu = Gpu::new(&src, KERNELS);
+        // weight buffers: one over the whole mapping when the device allows a buffer that large, else several chunks
+        let wchunks = {
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let mut limit = gpu.max_buffer_len() / page * page;
+            if let Ok(v) = std::env::var("INK_WEIGHT_CHUNK_GIB") {
+                let gib: f64 = v.parse().unwrap_or_else(|_| panic!("INK_WEIGHT_CHUNK_GIB={v}: not a number"));
+                limit = limit.min(((gib * (1u64 << 30) as f64) as usize / page * page).max(page));
+            }
+            // one group per layer, one for the embedding, one for the head: no dispatch reads across them
+            let mut groups: Vec<Vec<(u64, u64)>> = layers.iter_mut().map(|l: &mut Layer| l.qws_mut().into_iter().map(|q| q.span()).collect()).collect();
+            groups.push(vec![tok_embd.span()]);
+            groups.push(vec![output.span()]);
+            let (chunks, of_group) = crate::wchunk::plan(&groups, g.map_len, limit, page)
+                .unwrap_or_else(|e| panic!("[inkling] cannot load {path}: {e} (device maxBufferLength {:.2} GiB)", gpu.max_buffer_len() as f64 / (1u64 << 30) as f64));
+            let rebase = |q: &mut QW, ch: usize| { q.ch = ch as u16; q.off = q.abs - chunks[ch].start as u64; };
+            for (i, l) in layers.iter_mut().enumerate() { for q in l.qws_mut() { rebase(q, of_group[i]); } }
+            rebase(&mut tok_embd, of_group[N_PHYS]);
+            rebase(&mut output, of_group[N_PHYS + 1]);
+            if chunks.len() > 1 {
+                let sizes: Vec<String> = chunks.iter().map(|c| format!("{:.2}", c.len as f64 / (1u64 << 30) as f64)).collect();
+                eprintln!("[inkling] weights in {} Metal buffers (maxBufferLength {:.2} GiB, limit {:.2} GiB): {} GiB",
+                          chunks.len(), gpu.max_buffer_len() as f64 / (1u64 << 30) as f64, limit as f64 / (1u64 << 30) as f64, sizes.join(" + "));
+            } else {
+                eprintln!("[inkling] weights in 1 Metal buffer ({:.2} GiB)", chunks[0].len as f64 / (1u64 << 30) as f64);
+            }
+            chunks
+        };
+        let wx: Vec<Buf> = wchunks.iter().map(|c| gpu.buffer_nocopy(unsafe { g.map.add(c.start) }, c.len)).collect();
+        let w = wx[0].clone();
+        let wchunks: Vec<(usize, usize)> = wchunks.iter().map(|c| (c.start, c.len)).collect();
+        pb.data.extend(std::iter::repeat(0u8).take(128 * NREL * 4));   // k_attn_h reads up to 95 rows past a relative-bias table
+        let pbuf = gpu.buffer_with(&pb.data);
+
+        let max_split = MAX_SPLIT;
+        let ar = Arena::new(max_split, n_vocab_pad);
+        let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(4096).min(max_ctx);
+        assert!(chunk % 32 == 0 && chunk <= 4096);
+        assert!(max_ctx % 64 == 0, "context size must be a multiple of 64");
+        // the batch arena is allocated when a prefill needs it and released when generation starts
+        let act = gpu.buffer(ar.total as usize * 4);
+        // K/V cache layout: per slot [K: NKV x cap x HD][V: NKV x cap x HD] halfs, sliding-window and full slots in separate
+        // buffers that both grow with the context (Metal commits a buffer when it is created, so capacity is real memory)
+        let mut slot_kind = Vec::new();
+        let (mut n_swa, mut n_full) = (0usize, 0usize);
+        for s in 0..N_SLOT {
+            let phys = if s < N_PHYS { s } else { LOOP_START + (s - N_PHYS) % (LOOP_END - LOOP_START) };
+            if layers[phys].swa { slot_kind.push((true, n_swa)); n_swa += 1; } else { slot_kind.push((false, n_full)); n_full += 1; }
+        }
+        // Legacy single-stream dense KV uses 32-bit offsets (enforced in reserve()); 64-bit Kv256kPool supports 256K-1M+!
+        let cap0 = KV_CAP0.min(max_ctx);
+        let kv_swa = gpu.buffer(n_swa * 2 * NKV * cap0 * HD * kvb);
+        let kv_full = gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb);
+        let cs = gpu.buffer(N_SLOT * NCH * 3 * 4);
+        let toks = gpu.buffer((max_ctx + 8) * 4);
+        let ctr = gpu.buffer(4096 * 4);
+        eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
+            path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, t0.elapsed());
+        let tier = if KV_DISK.load(std::sync::atomic::Ordering::Relaxed) {
+            assert!(!kv8, "--kv-disk keeps the exact fp16 cache; it cannot be combined with --kv8");
+            let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
+            let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).expect("create the K/V file");
+            // uncached I/O: the point of the file is that its contents are NOT in memory
+            unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_NOCACHE, 1); }
+            let _ = std::fs::remove_file(&path);       // it lives as long as the process
+            Some(Tier { file, on: Cell::new(false), lo: Default::default(), cold: Default::default(), filed: Default::default(), next: Cell::new(0),
+                        min_n: std::env::var("INK_TIER_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(512),
+                        stg: RefCell::new(gpu.buffer(16384)), half: Cell::new(0), pending: RefCell::new([None, None]),
+                        plan: RefCell::new(Vec::new()), execs: RefCell::new(Vec::new()), loaded: Cell::new(usize::MAX),
+                        read_bytes: Cell::new(0), read_time: Cell::new(Default::default()), unaligned: Cell::new(false), mids: CmdLog::default() })
+        } else { None };
+        let eng = Engine {
+            eps: g.f(&a("attention.layer_norm_rms_epsilon")) as f32,
+            log_alpha: g.f(&a("attention.log_scale_alpha")) as f32,
+            log_floor: g.f(&a("attention.log_scale_floor")) as f32,
+            situ_beta: g.f(&a("activation.situ_beta")) as f32,
+            situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
+            wscale: g.f(&a("expert_weights_scale")) as f32,
+            softcap: g.f(&a("final_logit_softcapping")) as f32,
+            g, gpu, w, wx, wchunks, wcur: Cell::new(0), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
+            hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
+            accum_layout: AccumLayout::Unsupported,
+            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
+            tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
+            skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
+            last_out: Default::default(), last_mid: Default::default(),
+            max_ctx, n_vocab,
+        };
+        let mut eng = eng;
+        if eng.hgemm {
+            eng.ensure_batch(64);
+            eng.accum_layout = eng.detect_layout();
+            eng.release_batch();
+            if eng.accum_layout == AccumLayout::Unsupported {
+                eprintln!("[inkling] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");
+                eng.hgemm = false;
+            }
+        }
+        if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
+        eng.gpu.check_working_set();
+        eng
+    }
+
+    /// (k_base, v_base, cap) of a slot's K/V inside its buffer (offsets in cache elements: fp16, or bytes with --kv8)
+    pub fn kv_slot(&self, slot: usize) -> (u32, u32, u32) {
+        let (swa, i) = self.slot_kind[slot];
+        let cap = if swa { self.swa_cap.get() } else { self.full_cap.get() };
+        ((i * 2 * NKV * cap * HD) as u32, ((i * 2 + 1) * NKV * cap * HD) as u32, cap as u32)
+    }
+    /// bind the K/V buffer a layer's kernels address through buffer 3
+    fn bind_kv(&self, e: &Enc, swa: bool) { if swa { e.buf(&self.kv_swa.borrow(), 0, 3); } else { e.buf(&self.kv_full.borrow(), 0, 3); } }
+    /// positions the K/V cache can hold right now
+    pub fn kv_capacity(&self) -> usize { if self.swa_cap.get() >= EXT { self.full_cap.get() } else { self.swa_cap.get().min(self.full_cap.get()) } }
+    /// first position a generation loop must call `gen_reserve` for (with an idle GPU) before it may run that step
+    pub fn gen_capacity(&self) -> usize {
+        match &self.tier { Some(t) if t.on.get() => t.next.get(), Some(t) => self.kv_capacity().min(t.min_n), None => self.kv_capacity() }
+    }
+    /// bytes of K/V cache held in memory (with the disk tier: the hot rings and the read staging)
+    pub fn kv_bytes(&self) -> usize {
+        self.kv_swa.borrow().length() + self.kv_full.borrow().length() + self.tier.as_ref().map_or(0, |t| if t.on.get() { t.stg.borrow().length() } else { 0 })
+    }
+    /// Make room for `n` positions in the K/V cache (no-op if they fit). Nothing may be in flight on the GPU.
+    /// Sliding-window layers keep one window (their ring is linear until the context reaches it, so it can grow like the
+    /// full-attention rows); `headroom` adds slack for the tokens about to be generated so growth stays rare.
+    pub fn reserve(&self, n: usize, headroom: bool) {
+        assert!(n <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
+        // returns whether the buffer was reallocated: the working-set check below runs only after a grow, since `reserve` is also
+        // called per token (`gen_reserve`) and nothing changed then
+        let grow = |buf: &std::cell::RefCell<Buf>, capc: &std::cell::Cell<usize>, need: usize, limit: usize, nslots: usize| -> bool {
+            let old = capc.get();
+            if need <= old { return false; }
+            // slack for the tokens about to be generated: INK_HEADROOM=a,b -> need/a (at least b positions)
+            let (hd, hm) = std::env::var("INK_HEADROOM").ok().and_then(|v| v.split_once(',').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))).unwrap_or((16, 0));
+            let want = if headroom { need + (need / hd).max(hm) } else { need };
+            let cap = (want.div_ceil(64) * 64).min(limit);
+            let eb = self.kvb;
+            let nb = self.gpu.buffer(nslots * 2 * NKV * cap * HD * eb);
+            // every (slot, K|V, group) row block moves to its place in the larger layout
+            unsafe {
+                let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
+                for blk in 0..nslots * 2 * NKV { std::ptr::copy_nonoverlapping(src.add(blk * old * HD * eb), dst.add(blk * cap * HD * eb), old * HD * eb); }
+            }
+            *buf.borrow_mut() = nb;
+            capc.set(cap);
+            true
+        };
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let n_full = N_SLOT - n_swa;
+        assert!(n <= dense_ctx_limit(n_full), "single-stream dense KV cache ({n} tok) exceeds 32-bit offsets; use 64-bit Kv256kPool for 256K+");
+        let grew_swa = grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
+        let grew_full = grow(&self.kv_full, &self.full_cap, n, self.max_ctx, n_full);
+        if grew_swa || grew_full { self.gpu.check_working_set(); }
+    }
+    /// Allocate (or enlarge) the batch arena for a prefill of `t` tokens. Nothing may be in flight on the GPU.
+    pub fn ensure_batch(&self, t: usize) {
+        let t = t.div_ceil(64) * 64;
+        if t <= self.ba.get().cap { return; }
+        let nb = BArena::new(self.ar.total, t, self.hgemm, self.kvb);
+        self.realloc_act(nb.end as usize * 4);
+        self.ba.set(nb);
+        self.gpu.check_working_set();
+    }
+    /// Allocate everything a prefill of `t` tokens ending at context length `n` needs and let the GPU map it now.
+    /// The first use of a new buffer costs ~20 ms per GiB; a caller that knows its prompt before it starts the clock
+    /// (one-shot runs: while the model loads) pays that here instead of inside the prefill.
+    pub fn prepare(&self, n: usize, t: usize) {
+        self.reserve(n + 1, true);
+        self.ensure_batch(t.min(self.chunk));
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        // one trivial dispatch per buffer (a window-history copy of key 0 into the scratch guard area) makes the driver wire them
+        let b = self.ba.get();
+        let a = KvCopyArgs { n: 1, pos0: 0, ring_k: 0, ring_v: 0, cap: 64, sk_off: b.sk, sv_off: b.sv, scap: (EXT + b.cap + 2 * KGUARD) as u32,
+                             kpos0: 0, to_ring: 0, pad: [0; 2] };
+        e.pso(&self.gpu.pso("k_kvcopy")); e.bytes(&a, 5);
+        self.bind_kv(&e, true); e.dispatch((1, 1, 1), 32);
+        e.barrier();
+        self.bind_kv(&e, false); e.dispatch((1, 1, 1), 32);
+        e.end(); cb.commit(); cb.wait_ok();
+        self.gpu.check_working_set();
+    }
+    /// Release the engine's own K/V buffers back to minimum size (e.g. after copying prefix KV into BatchEngine). GPU idle.
+    pub fn shrink_kv(&self) {
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let cap0 = KV_CAP0.min(self.max_ctx);
+        *self.kv_swa.borrow_mut() = self.gpu.buffer(n_swa * 2 * NKV * cap0 * HD * self.kvb);
+        *self.kv_full.borrow_mut() = self.gpu.buffer((N_SLOT - n_swa) * 2 * NKV * cap0 * HD * self.kvb);
+        self.swa_cap.set(cap0);
+        self.full_cap.set(cap0);
+    }
+    /// Give the batch arena back (the decode arena and the last logits stay). Nothing may be in flight on the GPU.
+    pub fn release_batch(&self) {
+        if self.ba.get().cap == 0 { return; }
+        self.realloc_act(self.ar.total as usize * 4);
+        self.ba.set(BArena::default());
+    }
+    fn realloc_act(&self, bytes: usize) {
+        let nb = self.gpu.buffer(bytes);
+        unsafe { std::ptr::copy_nonoverlapping(self.act.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8, self.ar.total as usize * 4); }
+        *self.act.borrow_mut() = nb;
+    }
+    /// bytes of GPU working memory besides the weights: (K/V cache, activations incl. the batch arena if allocated)
+    pub fn mem(&self) -> (usize, usize) { (self.kv_bytes(), self.act.borrow().length()) }
+
+    // ======================================================================== disk tier of the K/V cache (--kv-disk)
+    pub fn tier_on(&self) -> bool { self.tier.as_ref().is_some_and(|t| t.on.get()) }
+    fn kind_bufs(&self, kind: usize) -> (&RefCell<Buf>, &Cell<usize>, usize) {
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        if kind == 0 { (&self.kv_swa, &self.swa_cap, n_swa) } else { (&self.kv_full, &self.full_cap, N_SLOT - n_swa) }
+    }
+    /// what the cache would hold in memory for `n` positions without the tier, bytes
+    pub fn kv_exact_bytes(&self, n: usize) -> usize {
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        (n_swa * n.min(EXT) + (N_SLOT - n_swa) * n) * REC
+    }
+    /// bytes of the cache that are on disk only (read back for every token)
+    pub fn kv_disk_bytes(&self, n: usize) -> usize {
+        let Some(t) = &self.tier else { return 0 };
+        if !t.on.get() { return 0; }
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let cold = |kind: usize, w0: usize| t.lo[kind].get().saturating_sub(w0);
+        (n_swa * cold(0, n.saturating_sub(EXT)) + (N_SLOT - n_swa) * cold(1, 0)) * REC
+    }
+    /// (bytes read from the K/V file, time spent reading) since the engine was loaded
+    pub fn tier_io(&self) -> (u64, std::time::Duration) { self.tier.as_ref().map_or((0, Default::default()), |t| (t.read_bytes.get(), t.read_time.get())) }
+    /// hot ring sizes (positions) and staging bytes for a context of `n` positions: together at most half of what the
+    /// cache would take in memory
+    fn tier_targets(&self, n: usize) -> (usize, usize, usize) {
+        // dev: INK_TIER_HOT=positions forces small hot rings so short tests exercise the file
+        if let Some(h) = std::env::var("INK_TIER_HOT").ok().and_then(|v| v.parse::<usize>().ok()) { return (h, h, 2 << 20); }
+        let c = self.kv_exact_bytes(n);
+        // staging: two halves, each at least one split of the longest attention (see `step`)
+        let s = (((c / 16) >> 20).clamp(2, 32) << 20).max(2 * Self::split_kps(n) * REC);
+        let hot = (c / 2).saturating_sub(s);
+        ((n.min(EXT) * hot / c / 64 * 64).max(64), (n * hot / c / 64 * 64).max(64), s)
+    }
+    fn tier_foff(&self, kind: usize, i: usize, p: usize) -> u64 {
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        ((if kind == 0 { i * EXT + p % EXT } else { n_swa * EXT + i * self.max_ctx + p }) * REC) as u64
+    }
+    fn split_target() -> usize { std::env::var("INK_SPLITS").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize) }
+    /// keys per split of a decode attention over `nk` keys (the same division with and without the disk tier, so both sum
+    /// the same keys in the same order)
+    fn split_kps(nk: usize) -> usize { KPS_CHUNK * nk.div_ceil(KPS_CHUNK * Self::split_target()).max(nk.div_ceil(KPS_CHUNK * MAX_SPLIT)) }
+    /// file pieces (offset, positions) that hold positions [a, b) of a slot, in position order (a sliding-window slot's
+    /// file is a ring of one window)
+    fn tier_pieces(&self, kind: usize, i: usize, a: usize, b: usize) -> Vec<(u64, usize)> {
+        let mut v = Vec::new();
+        let mut p = a;
+        while p < b { let e = if kind == 0 { b.min((p / EXT + 1) * EXT) } else { b }; v.push((self.tier_foff(kind, i, p), e - p)); p = e; }
+        v
+    }
+    /// copy one position (16 rows of 128 fp16) between two cache buffers / between a cache buffer and a file record
+    unsafe fn rows_copy(src: *const u8, i: usize, cap_s: usize, idx_s: usize, dst: *mut u8, cap_d: usize, idx_d: usize) {
+        for r in 0..2 * NKV { std::ptr::copy_nonoverlapping(src.add(((i * 2 * NKV + r) * cap_s + idx_s) * HD * 2), dst.add(((i * 2 * NKV + r) * cap_d + idx_d) * HD * 2), HD * 2); }
+    }
+    unsafe fn rows_to_rec(src: *const u8, i: usize, cap: usize, idx: usize, rec: *mut u8) {
+        for r in 0..2 * NKV { std::ptr::copy_nonoverlapping(src.add(((i * 2 * NKV + r) * cap + idx) * HD * 2), rec.add(r * HD * 2), HD * 2); }
+    }
+    unsafe fn rec_to_rows(rec: *const u8, dst: *mut u8, i: usize, cap: usize, idx: usize) {
+        for r in 0..2 * NKV { std::ptr::copy_nonoverlapping(rec.add(r * HD * 2), dst.add(((i * 2 * NKV + r) * cap + idx) * HD * 2), HD * 2); }
+    }
+    /// write positions [a, b) of every slot of a kind to the file; `idx(p)` is where position p sits in the kind's buffer now
+    fn tier_write(&self, kind: usize, a: usize, b: usize, idx: impl Fn(usize) -> usize) {
+        if a >= b { return; }
+        let t = self.tier.as_ref().unwrap();
+        let (buf, capc, nsl) = self.kind_bufs(kind);
+        let (src, cap) = (buf.borrow().contents().as_ptr() as *const u8, capc.get());
+        let mut recs = vec![0u8; (b - a).min(2048) * REC];
+        for i in 0..nsl {
+            let mut p = a;
+            while p < b {
+                let e = b.min(p + 2048);
+                for q in p..e { unsafe { Self::rows_to_rec(src, i, cap, idx(q), recs.as_mut_ptr().add((q - p) * REC)); } }
+                let mut o = 0;
+                for (off, n) in self.tier_pieces(kind, i, p, e) { t.file.write_all_at(&recs[o..o + n * REC], off).expect("write the K/V file"); o += n * REC; }
+                p = e;
+            }
+        }
+    }
+    /// read file pieces (offset, bytes, destination) into memory, several at a time (uncached reads; large pieces are split)
+    fn tier_read(&self, jobs: &[(u64, usize, *mut u8)]) {
+        let t = self.tier.as_ref().unwrap();
+        let t0 = std::time::Instant::now();
+        let piece: usize = std::env::var("INK_TIER_PIECE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4) << 20;
+        let nthreads: usize = std::env::var("INK_TIER_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        let mut parts: Vec<(u64, usize, usize)> = Vec::new();        // (file offset, bytes, destination address)
+        for &(off, bytes, dst) in jobs {
+            let mut o = 0;
+            while o < bytes { let n = (bytes - o).min(piece); parts.push((off + o as u64, n, dst as usize + o)); o += n; }
+        }
+        let total: usize = parts.iter().map(|p| p.1).sum();
+        let file = &t.file;
+        let read = |&(off, n, dst): &(u64, usize, usize)| {
+            let sl = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, n) };
+            file.read_exact_at(sl, off).expect("read the K/V file");
+        };
+        if parts.len() <= 1 { parts.iter().for_each(read); }
+        else {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let (parts, next, read) = (&parts, &next, &read);
+            std::thread::scope(|sc| {
+                for _ in 0..parts.len().min(nthreads) {
+                    sc.spawn(move || loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= parts.len() { break; }
+                        read(&parts[k]);
+                    });
+                }
+            });
+        }
+        t.read_bytes.set(t.read_bytes.get() + total as u64);
+        t.read_time.set(t.read_time.get() + t0.elapsed());
+    }
+    fn tier_wait(&self) {
+        let t = self.tier.as_ref().unwrap();
+        for p in t.pending.borrow_mut().iter_mut() { if let Some(cb) = p.take() { cb.wait_ok(); } }
+        t.mids.check_ok();
+    }
+    /// Wait for a step's final command buffer (`step`'s result), then check the intermediate buffers of the `--kv-disk` tier,
+    /// which are complete by queue order. Every wait on a `step` result goes through here.
+    pub fn wait_step(&self, cb: &CmdBuf) {
+        // aborts at once: no waiting on the other staging buffers (that is `wait_step_check`'s failure path)
+        if let Err(msg) = wait_step_check(cb, self.tier.as_ref().map(|t| &t.mids)) { fatal(&msg); }
+    }
+    /// `wait_step` that returns the failure text instead of aborting. Same two checks: the final buffer, then (with `--kv-disk`)
+    /// the intermediates, with the final buffer's failure reported first.
+    ///
+    /// State after `Err`: the engine must be discarded (or its session re-prefilled from scratch). The failed step wrote this
+    /// position's K/V and advanced the recurrent state in place, so neither re-running the step nor continuing from it is
+    /// sound. What this call does guarantee is that dropping or re-waiting the engine cannot abort later: the failure is
+    /// reported once and, with `--kv-disk`, every in-flight staging buffer (a two-deep pipeline may still have the next
+    /// step's) is waited with `wait_check` and forgotten, then the intermediates log is emptied. So the GPU is quiescent when
+    /// this returns, and neither the next `step` nor `tier_wait` re-waits a failed buffer with `wait_ok` or finds one in the
+    /// log. Failures of those extra waits are dropped: the first one is the one reported.
+    pub fn wait_step_check(&self, cb: &CmdBuf) -> Result<(), String> {
+        wait_step_tier(cb, self.tier.as_ref().map(|t| &t.mids), self.tier.as_ref().map(|t| &t.pending))
+    }
+    /// Start keeping only the newest positions in memory: `n` positions are cached, in the normal layout. GPU idle.
+    fn tier_enter(&self, n: usize) {
+        let t = self.tier.as_ref().unwrap();
+        if t.on.get() || n < t.min_n { return; }
+        let (hs, hf, s) = self.tier_targets(n);
+        for (kind, h) in [(0usize, hs), (1usize, hf)] {
+            let (buf, capc, nsl) = self.kind_bufs(kind);
+            let old_cap = capc.get();
+            let h = h.min(n);
+            let (first, lo) = (if kind == 0 { n.saturating_sub(EXT) } else { 0 }, n - h.min(n));
+            let idx_old = |p: usize| if kind == 0 { p % old_cap } else { p };
+            // the file runs one split ahead of the hot ring's start, so a split boundary always lies where both have the keys
+            let cold = (lo + Self::split_kps(n + 1 - first) + 64).min(n);
+            self.tier_write(kind, first.max(t.filed[kind].get()), cold, idx_old);
+            t.filed[kind].set(cold.max(t.filed[kind].get()));
+            let nb = self.gpu.buffer(nsl * 2 * NKV * h * HD * 2);
+            unsafe {
+                let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
+                for i in 0..nsl { for p in lo.max(first)..n { Self::rows_copy(src, i, old_cap, idx_old(p), dst, h, p % h); } }
+            }
+            *buf.borrow_mut() = nb;
+            capc.set(h);
+            t.lo[kind].set(lo); t.cold[kind].set(cold);
+        }
+        *t.stg.borrow_mut() = self.gpu.buffer(s);
+        t.half.set(0); t.loaded.set(usize::MAX);
+        t.on.set(true);
+        t.next.set(n + 64);
+    }
+    /// Bring the whole cache back into memory in the normal layout (a prefill attends through it directly). GPU idle.
+    pub fn tier_leave(&self, n: usize) {
+        let Some(t) = &self.tier else { return };
+        if !t.on.get() { return; }
+        self.tier_wait();
+        for kind in 0..2 {
+            let (buf, capc, nsl) = self.kind_bufs(kind);
+            let (h, lo) = (capc.get(), t.lo[kind].get());
+            let first = if kind == 0 { n.saturating_sub(EXT) } else { 0 };
+            let cap = if kind == 0 { (n.min(EXT).div_ceil(64) * 64).clamp(KV_CAP0, EXT) } else { (n.div_ceil(64) * 64).clamp(KV_CAP0, self.max_ctx) };
+            let idx_new = |p: usize| if kind == 0 { p % cap } else { p };
+            let nb = self.gpu.buffer(nsl * 2 * NKV * cap * HD * 2);
+            let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
+            let mut recs = vec![0u8; 2048 * REC];
+            let rp = recs.as_mut_ptr();
+            let cold_end = lo.max(first).min(n);
+            for i in 0..nsl {
+                let mut p = first;
+                while p < cold_end {
+                    let e = cold_end.min(p + 2048);
+                    let mut o = 0;
+                    let mut jobs: Vec<(u64, usize, *mut u8)> = Vec::new();
+                    for (off, k) in self.tier_pieces(kind, i, p, e) { jobs.push((off, k * REC, unsafe { rp.add(o) })); o += k * REC; }
+                    self.tier_read(&jobs);
+                    for q in p..e { unsafe { Self::rec_to_rows(rp.add((q - p) * REC), dst, i, cap, idx_new(q)); } }
+                    p = e;
+                }
+                for q in cold_end..n { unsafe { Self::rows_copy(src, i, h, q % h, dst, cap, idx_new(q)); } }
+            }
+            drop(recs);
+            *buf.borrow_mut() = nb;
+            capc.set(cap);
+        }
+        *t.stg.borrow_mut() = self.gpu.buffer(16384);
+        t.on.set(false);
+    }
+    /// forget the cache (a new session)
+    fn tier_reset(&self) {
+        let Some(t) = &self.tier else { return };
+        t.filed[0].set(0); t.filed[1].set(0);
+        if !t.on.get() { return; }
+        self.tier_wait();
+        for kind in 0..2 {
+            let (buf, capc, nsl) = self.kind_bufs(kind);
+            *buf.borrow_mut() = self.gpu.buffer(nsl * 2 * NKV * KV_CAP0 * HD * 2);
+            capc.set(KV_CAP0);
+        }
+        *t.stg.borrow_mut() = self.gpu.buffer(16384);
+        t.on.set(false);
+    }
+    /// Make room for the step at `pos` (positions 0..pos are cached). Nothing may be in flight on the GPU.
+    pub fn gen_reserve(&self, pos: usize) {
+        let Some(t) = &self.tier else { self.reserve(pos + 1, true); return };
+        if !t.on.get() { self.tier_enter(pos); }
+        if !t.on.get() { self.reserve(pos + 1, true); return; }
+        // the hot rings follow the context so memory stays at half of the cache
+        self.tier_wait();
+        let (hs, hf, s) = self.tier_targets(pos + 1);
+        for (kind, h) in [(0usize, hs), (1usize, hf)] {
+            let (buf, capc, nsl) = self.kind_bufs(kind);
+            let cap = capc.get();
+            if h < cap + 64 { continue; }
+            let nb = self.gpu.buffer(nsl * 2 * NKV * h * HD * 2);
+            unsafe {
+                let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
+                for i in 0..nsl { for p in t.lo[kind].get()..pos { Self::rows_copy(src, i, cap, p % cap, dst, h, p % h); } }
+            }
+            *buf.borrow_mut() = nb;
+            capc.set(h);
+        }
+        if s > t.stg.borrow().length() { *t.stg.borrow_mut() = self.gpu.buffer(s); t.half.set(0); }
+        t.next.set(pos + 64);
+        self.gpu.check_working_set();
+    }
+    /// One decode step, committed: returns the command buffer whose completion means the step is done.
+    pub fn step(&self, pos: usize, logits: bool, argmax: bool) -> CmdBuf {
+        let cb = self.gpu.cmd();
+        if !self.tier_on() { self.encode_step(&cb, pos, logits, argmax); cb.commit(); return cb; }
+        let t = self.tier.as_ref().unwrap();
+        // Rows this step overwrites go to the file first - in fact one split earlier than that (and in batches of 16), so the
+        // keys around the hot ring's start are in both places. Rows older than 32 steps are final (2 steps are in flight).
+        for kind in 0..2 {
+            let (_, capc, _) = self.kind_bufs(kind);
+            let cap = capc.get();
+            let need = (pos + 1).saturating_sub(cap);
