@@ -11,3 +11,5 @@ pub mod reqlog;
 pub mod request;
 pub mod server;
 pub mod sse;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;

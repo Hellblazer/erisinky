@@ -29,6 +29,7 @@ pub struct Specials {
 
 impl Specials {
     /// The ids in the Inkling-2-Mini GGUF vocab, checked against the vocab by `real_vocab_matches_inkling_ids`.
+    #[cfg(any(test, feature = "testing"))]
     pub const INKLING: Specials = Specials {
         message_model: 200001,
         content_thinking: 200008,

@@ -7,7 +7,7 @@ mod common;
 
 use inkling::gguf::Gguf;
 use inkling::openai::convert::prompt_tokens;
-use inkling::openai::engine_api::FakeEngine;
+use inkling::openai::testing::FakeEngine;
 use inkling::openai::guard::PromptTokens;
 use inkling::openai::request::parse_chat_request;
 use inkling::openai::server::{spawn, ServerConfig, StaticState};

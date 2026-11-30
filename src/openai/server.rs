@@ -1132,7 +1132,8 @@ fn plain_reply(stream: &mut TcpStream, ctx: &Ctx, rx: &Receiver<Event>) {
 mod tests {
     use super::*;
     use crate::multistream::{parse_json, JVal};
-    use crate::openai::engine_api::{EngineApi, FakeEngine, FakeScript, EngineStats, GenSummary, JobSink};
+    use crate::openai::engine_api::{EngineApi, EngineStats, GenSummary, JobSink};
+    use crate::openai::testing::{FakeEngine, FakeScript};
     use crate::openai::guard::ByteTokens;
     use crate::openai::parse::{Delta, FinishReason, ToolCall};
     use crate::openai::request::{ApiError, ChatRequest};

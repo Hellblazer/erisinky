@@ -1041,7 +1041,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::openai::engine_api::{CtxCall, FakeContext, FakeSnapshot};
+    use crate::openai::testing::{CtxCall, FakeContext, FakeSnapshot};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -1632,7 +1632,8 @@ mod tests {
 #[cfg(test)]
 mod composed {
     use super::*;
-    use crate::openai::engine_api::{CtxCall, EngineApi, FakeContext, FakeEngine, FakeScript, FakeSnapshot, GenSummary, JobSink};
+    use crate::openai::engine_api::{EngineApi, GenSummary, JobSink};
+    use crate::openai::testing::{CtxCall, FakeContext, FakeEngine, FakeScript, FakeSnapshot};
     use crate::openai::guard::Prompt;
     use crate::openai::parse::Delta;
     use crate::openai::request::{parse_chat_request, ChatRequest};
@@ -1878,7 +1879,7 @@ mod composed {
 #[cfg(test)]
 mod parked_tests {
     use super::*;
-    use crate::openai::engine_api::{CtxCall, FakeContext, FakeSnapshot};
+    use crate::openai::testing::{CtxCall, FakeContext, FakeSnapshot};
     use crate::openai::parked::MIN_PARK_TOKENS;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -2982,7 +2983,7 @@ mod parked_tests {
 #[cfg(test)]
 mod pin_tests {
     use super::*;
-    use crate::openai::engine_api::{CtxCall, FakeContext, FakeSnapshot};
+    use crate::openai::testing::{CtxCall, FakeContext, FakeSnapshot};
     use std::cell::RefCell;
     use std::rc::Rc;
 

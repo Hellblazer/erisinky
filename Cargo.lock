@@ -32,6 +32,7 @@ name = "inkling"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "inkling",
  "libc",
  "objc2",
  "objc2-foundation",

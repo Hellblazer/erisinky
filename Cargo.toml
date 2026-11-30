@@ -15,6 +15,11 @@ libc = "0.2"
 [features]
 # `metal::inject`, a process-global failure injector for tests that drive this crate; compiles to nothing without it
 test-inject = []
+# Test doubles (`openai::testing`) and `Specials::INKLING`, for the integration tests.
+testing = []
+
+[dev-dependencies]
+inkling = { path = ".", features = ["testing"] }
 
 [profile.release]
 opt-level = 3
