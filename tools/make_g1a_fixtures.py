@@ -16,12 +16,18 @@ Standard library only; output is deterministic. Exits non-zero if a category
 has fewer than two fixtures, a file is not valid JSON, or a forbidden string
 appears.
 
-Usage: python3 tools/make_g1a_fixtures.py
+Usage: python3 tools/make_g1a_fixtures.py [--check]
+
+--check regenerates into a scratch directory and exits non-zero if any file under
+tests/fixtures/g1a or tests/fixtures/g1a-direct (README.md included) differs from what is
+committed, or is missing or extra. It changes nothing in the tree.
 """
 import copy
 import json
 import re
+import shutil
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -976,7 +982,7 @@ def dump(fx, ascii_file):
     return text
 
 
-def main():
+def generate():
     for old in OUT.glob("*.json"):
         old.unlink()
     OUT.mkdir(parents=True, exist_ok=True)
@@ -1113,7 +1119,11 @@ def main():
     old = OUT / "README.md"
     tail_at = old.read_text(encoding="utf-8").find("\n## Reference render and token compare") if old.exists() else -1
     tail = old.read_text(encoding="utf-8")[tail_at:] if tail_at >= 0 else ""
-    (OUT / "README.md").write_text("\n".join(L) + tail, encoding="utf-8")
+    readme = "\n".join(L) + tail
+    for bad in FORBIDDEN:   # the hand-written tail too: it once carried this machine's paths
+        if bad in readme:
+            problems.append(f"README.md: contains {bad!r}")
+    (OUT / "README.md").write_text(readme, encoding="utf-8")
 
     print(f"{len(drows)} direct fixtures -> {OUT_DIRECT}")
     print(f"{len(rows)} fixtures ({n_real} real, {n_syn} synthetic) -> {OUT}")
@@ -1128,5 +1138,41 @@ def main():
     return 0
 
 
+def differences(committed, fresh):
+    out = []
+    for a, b in ((committed[0], fresh[0]), (committed[1], fresh[1])):
+        names = {p.name for p in a.iterdir()} | {p.name for p in b.iterdir()}
+        for n in sorted(names):
+            pa, pb = a / n, b / n
+            if not pa.exists():
+                out.append(f"{a.name}/{n}: generated, not committed")
+            elif not pb.exists():
+                out.append(f"{a.name}/{n}: committed, not generated")
+            elif pa.read_bytes() != pb.read_bytes():
+                out.append(f"{a.name}/{n}: differs")
+    return out
+
+
+def main(argv):
+    global OUT, OUT_DIRECT
+    if "--check" not in argv:
+        return generate()
+    committed = (OUT, OUT_DIRECT)
+    scratch = Path(tempfile.mkdtemp(prefix="g1a-check-"))
+    try:
+        OUT, OUT_DIRECT = scratch / OUT.name, scratch / OUT_DIRECT.name
+        shutil.copytree(committed[0], OUT)   # the README's hand-written tail is input, as in a normal run
+        rc = generate()
+        diffs = differences(committed, (OUT, OUT_DIRECT))
+    finally:
+        OUT, OUT_DIRECT = committed
+        shutil.rmtree(scratch, ignore_errors=True)
+    for d in diffs:
+        print("CHECK FAILED:", d)
+    if not diffs:
+        print("CHECK OK: the committed fixtures are what the generator writes")
+    return 1 if rc or diffs else 0
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
