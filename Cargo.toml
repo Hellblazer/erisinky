@@ -16,6 +16,10 @@ libc = "0.2"
 # `metal::inject`, a process-global failure injector for tests that drive this crate; compiles to nothing without it
 test-inject = []
 
+[lints.clippy]
+# makes a ban in clippy.toml (the raw command-buffer wait) an error; `cargo ban` is the gate
+disallowed_methods = "deny"
+
 [profile.release]
 opt-level = 3
 lto = "fat"

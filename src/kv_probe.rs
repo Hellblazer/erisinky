@@ -573,7 +573,7 @@ fn erf_f64(x: f64) -> f64 {
     if ax > 6.0 {
         return sign;
     }
-    const TWO_OVER_SQRT_PI: f64 = 1.1283791670955126;
+    const TWO_OVER_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI;
     if ax <= 3.5 {
         // Positive-term series: erf(x) = (2/sqrt(pi)) * exp(-x^2) * sum_{k>=0} (2^k x^{2k+1}) / (2k+1)!!
         let x2 = 2.0 * ax * ax;

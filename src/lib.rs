@@ -5,6 +5,8 @@ pub mod json;
 pub mod kv256k;
 pub mod kv_probe;
 pub mod kv_share;
+#[cfg(test)]
+mod lints;
 pub mod metal;
 pub mod multistream;
 pub mod offload;

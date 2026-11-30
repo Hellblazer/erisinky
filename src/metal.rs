@@ -205,6 +205,7 @@ pub mod inject {
     }
 }
 impl CmdBufWait for ProtocolObject<dyn MTLCommandBuffer> {
+    #[allow(clippy::disallowed_methods)]       // the one raw wait: it checks the status right after (clippy.toml bans it elsewhere)
     fn wait_check(&self) -> Result<(), String> {
         self.waitUntilCompleted();
         match cmdbuf_failure(self) { Some(m) => Err(m), None => Ok(()) }
@@ -384,22 +385,6 @@ mod tests {
         assert!(m.contains("11.00 GiB") && m.contains("10.00 GiB") && m.contains("INK_WORKING_SET_GIB"), "{m}");
         assert!(working_set_report(11 << 30, 10 << 30, false).unwrap().contains("recommendedMaxWorkingSetSize"));
     }
-
-    /// Every wait goes through `wait_ok`/`wait_check`, which check the command buffer's status; a raw `waitUntilCompleted`
-    /// anywhere else would bring back silent wrong output.
-    #[test]
-    fn no_raw_wait_until_completed_outside_metal_rs() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut seen = 0;
-        for ent in std::fs::read_dir(&dir).unwrap() {
-            let path = ent.unwrap().path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") || path.file_name().unwrap() == "metal.rs" { continue; }
-            seen += 1;
-            let txt = std::fs::read_to_string(&path).unwrap();
-            assert!(!txt.contains("waitUntilCompleted"), "{} calls waitUntilCompleted directly; use wait_ok()", path.display());
-        }
-        assert!(seen >= 10, "guard scanned only {seen} files");
-    }
 }
 
 /// Fixtures that force a failed command buffer, for tests in this file and in other modules (`kv256k`).
@@ -461,6 +446,7 @@ pub(crate) mod induce {
     }
 
     /// A completed command buffer whose status is Error; panics if the failure never took in 200 attempts.
+    #[allow(clippy::disallowed_methods)]       // the raw wait is the point: it returns normally on a failed buffer
     pub fn failed_cb(g: &Gpu, out: &Buf) -> CmdBuf {
         for _ in 0..200 {
             let (cb, _keep) = run(g, out, true);
@@ -681,11 +667,6 @@ mod checked_tests {
         let (fin, _k2) = run(&g, &out, false);
         wait_step_check(&fin, Some(&log)).expect("a pending later buffer was treated as a failure");
         assert_eq!(log.v.borrow().len(), 1, "the pending buffer must stay for the next check, the finished one must go");
-        // and the source: wait_step_check must not call check_final
-        let src = include_str!("metal.rs");
-        let at = src.find("pub fn wait_step_check(").unwrap();
-        let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
-        assert!(body.contains("m.check()") && !body.contains("check_final"), "{body}");
     }
 
     #[test]

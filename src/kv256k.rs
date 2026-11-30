@@ -6871,94 +6871,6 @@ mod checked_tests {
         assert!(snapshot_buf(&b) == snap);
     }
 
-    /// Body of the `fn <name>` in this file's non-test source: from its `fn` to the next item at the same indent.
-    fn fn_body<'t>(src: &'t str, name: &str) -> &'t str {
-        let pat = format!("fn {name}(");
-        let at = src.find(&pat).unwrap_or_else(|| panic!("no fn {name}"));
-        let rest = &src[at..];
-        let end = rest[1..].find("
-    pub fn ").map(|i| i + 1)
-            .into_iter().chain(rest[1..].find("
-    fn ").map(|i| i + 1)).min().unwrap_or(rest.len());
-        &rest[..end]
-    }
-
-    /// `src` without `//` comments (doc comments included), so a guard named in a comment does not count as a guard.
-    fn without_comments(src: &str) -> String {
-        src.lines().map(|l| l.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n")
-    }
-
-    #[test]
-    fn a_guard_named_only_in_a_comment_does_not_count() {
-        let body = without_comments("fn f() {\n    // sess.refuse_if_poisoned(\"f\")?;\n    /// refuse_if_poisoned(\n}");
-        assert!(!body.contains("refuse_if_poisoned("));
-        assert!(without_comments("    sess.refuse_if_poisoned(\"f\")?; // ok").contains("refuse_if_poisoned("));
-    }
-
-    /// Every pub entry point that takes a session refuses a poisoned one, directly or through the `_impl` it delegates to
-    /// (a source check: the census finds the entry points itself).
-    #[test]
-    fn every_session_entry_point_refuses_a_poisoned_session() {
-        let full = include_str!("kv256k.rs");
-        let src = &full[..full.find("#[cfg(test)]\nmod tests").expect("test module marker")];
-        // pub fns whose signature (up to the body's `{`) mentions a session
-        let mut found: Vec<String> = Vec::new();
-        for (i, _) in src.match_indices("    pub fn ") {
-            let sig_end = src[i..].find('{').map_or(src.len(), |j| i + j);
-            let sig = &src[i..sig_end];
-            if !sig.contains("Kv256kSession") { continue; }
-            let name: String = sig["    pub fn ".len()..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-            found.push(name);
-        }
-        // entry points whose guard lives in a shared body they delegate to
-        let delegate = |n: &str| -> &'static str {
-            match n {
-                "step_one" | "step_one_checked" => "step_one_impl",
-                "step_single_logits" | "step_single_logits_checked" | "upload_and_encode_decode_step" => "encode_decode_step_impl",
-                "load_session_from_engine" | "load_session_from_engine_checked" => "load_session_impl",
-                "prefill_append_chunked" | "prefill_append_chunked_checked" => "prefill_append_impl",
-                "append_fp16_kv_from_engine" | "append_fp16_kv_from_engine_checked" => "append_fp16_impl",
-                _ => "",
-            }
-        };
-        let mut guarded = 0;
-        for n in &found {
-            if n == "reset_session" { continue; }          // frees the session and clears the poison: the way out
-            let holder = if delegate(n).is_empty() { n.as_str() } else { delegate(n) };
-            let body = without_comments(fn_body(src, holder));
-            assert!(body.contains("refuse_if_poisoned("), "pub fn {n} takes a session but {holder} never calls refuse_if_poisoned");
-            guarded += 1;
-        }
-        assert!(guarded >= 10, "census found only {guarded} guarded entry points in {found:?}");
-        for must in ["append_fp16_kv_from_engine", "append_fp16_kv_from_engine_checked", "prefill_streaming", "step_one_checked", "load_session_from_engine_checked"] {
-            assert!(found.iter().any(|n| n == must), "census missed {must}: {found:?}");
-        }
-    }
-
-    /// The append has one body for both forms, so every wait in it takes the flag (a source check). The count is the number of
-    /// waits the ignored pool test sweeps.
-    #[test]
-    fn the_append_has_one_body_and_every_wait_in_it_takes_the_flag() {
-        let full = include_str!("kv256k.rs");
-        let src = &full[..full.find("#[cfg(test)]\nmod tests").expect("test module marker")];
-        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        let imp = without_comments(fn_body(src, "append_fp16_impl"));
-        let steps = without_comments(fn_body(src, "append_fp16_steps"));
-        for (name, body) in [("append_fp16_impl", &imp), ("append_fp16_steps", &steps)] {
-            assert!(!body.contains("wait_ok"), "{name} has an aborting wait");
-            assert!(!body.contains("zero_cs_slots("), "{name} zeroes through the aborting zero_cs_slots");
-        }
-        assert_eq!(steps.matches("wait_mode(&cb, checked)").count(), 6,
-                   "a wait was added or removed: update the ignored pool test's append sweeps, then this count");
-        assert!(steps.contains("zero_cs_slots_impl(&[cs_slot], checked)"));
-        assert!(flat(&imp).contains("sess.poison_on_err(Err(m))"), "a failed append must poison the session in both forms");
-        let args = "(sess, src_pos0, n_toks, swa_src_first_pos, swa_nkeys, load_cs, ";
-        let un = flat(&without_comments(fn_body(src, "append_fp16_kv_from_engine")));
-        let ck = flat(&without_comments(fn_body(src, "append_fp16_kv_from_engine_checked")));
-        assert!(un.contains(&format!("self.append_fp16_impl{args}false)")), "{un}");
-        assert!(ck.contains(&format!("self.append_fp16_impl{args}true)")), "{ck}");
-    }
-
     /// Pool bookkeeping that must return to its baseline after any failed call and `reset_session`: pins, the CS, summary and
     /// SWA free lists, the LRU's free pages and maps, and the cold slots in use.
     fn books(p: &Kv256kPool<'_>) -> Books {
@@ -7206,29 +7118,6 @@ mod checked_tests {
         assert_lru_consistent(&lru, "after the batch with a hit");
     }
 
-    /// Everything after the load's CS broadcast runs inside one call whose `Err` goes through `poison_on_err`, and the summary
-    /// pages are claimed all or nothing (a source check; `m5_failed_allocations_...` is the behavioural one).
-    #[test]
-    fn a_load_that_fails_after_the_cs_broadcast_poisons_and_claims_its_summary_pages_whole() {
-        let full = include_str!("kv256k.rs");
-        let src = &full[..full.find("#[cfg(test)]\nmod tests").expect("test module marker")];
-        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        let steps = flat(&without_comments(fn_body(src, "load_session_steps")));
-        let tail = flat(&without_comments(fn_body(src, "load_session_after_cs")));
-        let at = |h: &str, n: &str| h.find(n).unwrap_or_else(|| panic!("`{n}` is missing from {h}"));
-        assert!(at(&steps, "wait_for(sess, &cb, checked)?;") < at(&steps, "let r = self.load_session_after_cs(sess, n_toks, checked, hot_pids);"),
-                "the CS broadcast wait must come before the call that is poisoned");
-        assert!(at(&steps, "let r = self.load_session_after_cs(") < at(&steps, "sess.poison_on_err(r)"));
-        assert!(steps.contains("sess.poison_on_err(r) }"), "{steps}");
-        // nothing between the call and the poisoning may return early (a `?` there would skip it), and no `?` follows the call
-        let after_call = &steps[at(&steps, "let r = self.load_session_after_cs(")..];
-        assert!(!after_call.contains('?'), "a `?` after load_session_after_cs can return before the poison is set: {after_call}");
-        assert!(!after_call.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "return"),
-                "a `return` after load_session_after_cs can leave before the poison is set: {after_call}");
-        assert!(tail.contains("claim_summary_pages(&mut self.free_sum, sess, n_completed)?"), "{tail}");
-        assert!(!tail.contains("alloc_sum_page"), "the load takes summary pages one at a time again");
-    }
-
     // ---- summary pages of a load ----
 
     fn sess_with_sum(sum: &[u32]) -> Kv256kSession {
@@ -7307,21 +7196,6 @@ mod checked_tests {
         assert!(!s.sum_pages.contains(&u32::MAX));
     }
 
-    /// The append's summary step claims its pages all or nothing through `claim_missing_summary_pages`, before the kernel list
-    /// is built (a source check).
-    #[test]
-    fn the_append_claims_its_summary_pages_whole() {
-        let full = include_str!("kv256k.rs");
-        let src = &full[..full.find("#[cfg(test)]\nmod tests").expect("test module marker")];
-        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        let steps = flat(&without_comments(fn_body(src, "append_fp16_steps")));
-        assert!(steps.contains("claim_missing_summary_pages(&mut self.free_sum, sess, first_lp..completed_end)?"), "{steps}");
-        assert!(!steps.contains("alloc_sum_page"), "the append takes summary pages one at a time again");
-        assert!(!steps.contains("sess.sum_pages[lp] ="), "the append records a summary page itself, before its kernel");
-        let at = |n: &str| steps.find(n).unwrap_or_else(|| panic!("`{n}` is missing"));
-        assert!(at("claim_missing_summary_pages(") < at("\"k_page_summarize"), "the claim must come before the summarize kernel");
-    }
-
     // ---- a load into a session that shares pages ----
 
     #[test]
@@ -7339,87 +7213,6 @@ mod checked_tests {
         assert!(e.contains("radix") && e.contains("fresh or reset") && e.contains("1 page"), "{e}");
         s.page_hashes.clear();
         assert!(s.refuse_if_radix_attached("load").is_ok(), "reset_session clears the hashes, so the session loads again");
-    }
-
-    /// `load_session_impl` refuses a radix-attached session before the CS broadcast: the refusal writes and poisons nothing.
-    #[test]
-    fn the_load_refuses_radix_pages_before_it_runs_anything() {
-        let full = include_str!("kv256k.rs");
-        let src = &full[..full.find("#[cfg(test)]\nmod tests").expect("test module marker")];
-        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        let imp = flat(&without_comments(fn_body(src, "load_session_impl")));
-        let at = |n: &str| imp.find(n).unwrap_or_else(|| panic!("`{n}` is missing from {imp}"));
-        assert!(at("sess.refuse_if_poisoned(") < at("sess.refuse_if_radix_attached(\"load_session_from_engine\")?;"));
-        assert!(at("sess.refuse_if_radix_attached(") < at("self.load_session_steps("), "{imp}");
-        // both guards are adjacent statements at the top level of the body: not inside `if !checked { .. }` or any other block
-        let adjacent = "sess.refuse_if_poisoned(\"load_session_from_engine\")?; sess.refuse_if_radix_attached(\"load_session_from_engine\")?;";
-        let guards = at(adjacent);
-        let before = &imp[..guards];
-        let body_open = before.find('{').expect("the body opens");
-        assert_eq!(before[body_open + 1..].matches('{').count(), 0, "a guard sits inside a block: {before}");
-        assert_eq!(before[body_open + 1..].matches('}').count(), 0, "{before}");
-    }
-
-    /// Every caller of `upload_and_encode_decode_step` waits the buffer it returns through `wait_ok` or a checked wait, never
-    /// the raw Metal wait: the call only encodes, so an unchecked wait carries on with a half-applied step. Scans this crate's
-    /// sources; a wait must appear within 600 bytes of a call and before the next call to it.
-    #[test]
-    fn every_caller_of_upload_and_encode_decode_step_waits_through_wait_ok_or_a_checked_wait() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = 0;
-        let mut calls = 0;
-        for ent in std::fs::read_dir(&dir).unwrap() {
-            let path = ent.unwrap().path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") { continue; }
-            files += 1;
-            let txt = std::fs::read_to_string(&path).unwrap();
-            let live = &txt[..txt.find("#[cfg(test)]\nmod tests").unwrap_or(txt.len())];
-            let code = without_comments(live);
-            check_decode_step_callers(&code, &path.display().to_string(), &mut calls);
-        }
-        assert!(files >= 10, "scanned only {files} files");
-        assert!(calls >= 3, "found only {calls} callers: the scan no longer sees them");
-    }
-
-    /// The scan of `every_caller_of_upload_and_encode_decode_step_...`, on one file's comment-free code.
-    fn check_decode_step_callers(code: &str, what: &str, calls: &mut usize) {
-        let call = "upload_and_encode_decode_step(";   // method or UFCS (`Kv256kPool::upload_...(&mut pool, ..)`) alike
-        let waits = [".wait_ok()", ".wait_check()", "wait_mode(", "wait_for("];
-        let starts: Vec<usize> = code.match_indices(call).map(|(i, _)| i)
-            .filter(|&i| !code[..i].trim_end().ends_with("fn")).collect();   // not the definition
-        for (k, &at) in starts.iter().enumerate() {
-            *calls += 1;
-            let end = starts.get(k + 1).copied().unwrap_or(code.len()).min(at + 600);   // the wait is a few lines after the call
-            let seg = &code[at..end];
-            let first_wait = waits.iter().filter_map(|w| seg.find(w)).min();
-            let raw_wait = ["wait", "UntilCompleted"].concat();   // spelled in two parts: metal.rs forbids the word in any other file
-            let raw = seg.find(&raw_wait);
-            let line = code[..at].matches('\n').count() + 1;
-            let first_wait = first_wait.unwrap_or_else(|| panic!("{what}:{line}: a caller of upload_and_encode_decode_step never waits through wait_ok or a checked wait"));
-            if let Some(r) = raw { assert!(first_wait < r, "{what}:{line}: a caller waits with the raw Metal wait before any checked wait"); }
-        }
-    }
-
-    #[test]
-    fn the_decode_step_caller_census_sees_a_bare_wait_and_a_missing_one() {
-        let mut n = 0;
-        check_decode_step_callers("let (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0)?;\ncb.commit();\ncb.wait_ok();", "ok", &mut n);
-        check_decode_step_callers("let (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0)?;\ncb.commit();\nwait_mode(&cb, true)?;", "ok", &mut n);
-        assert_eq!(n, 2);
-        let bare_src = format!("let (cb, p) = pool.upload_and_encode_decode_step(s, 0, 0, 1, 0)?;\ncb.commit();\ncb.{}();", ["wait", "UntilCompleted"].concat());
-        let bare = std::panic::catch_unwind(|| check_decode_step_callers(&bare_src, "bare", &mut 0));
-        assert!(bare.is_err(), "a raw wait passed the census");
-        let none = std::panic::catch_unwind(|| {
-            check_decode_step_callers("let (cb, p) = pool.upload_and_encode_decode_step(a, 0, 0, 1, 0)?;\ncb.commit();\nlet (cb2, p2) = pool.upload_and_encode_decode_step(b, 0, 0, 1, 0)?;\ncb2.wait_ok();", "none", &mut 0)
-        });
-        assert!(none.is_err(), "a caller with no wait before the next call passed the census");
-        let ufcs = std::panic::catch_unwind(|| {
-            check_decode_step_callers("let (cb, p) = Kv256kPool::upload_and_encode_decode_step(&mut pool, s, 0, 0, 1, 0)?;\ncb.commit();", "ufcs", &mut 0)
-        });
-        assert!(ufcs.is_err(), "a path-style caller with no wait passed the census");
-        let mut n = 0;
-        check_decode_step_callers("    pub fn upload_and_encode_decode_step(&mut self) {}", "definition", &mut n);
-        assert_eq!(n, 0, "the definition was counted as a caller");
     }
 
     fn pool_cfg() -> Kv256kConfig {
