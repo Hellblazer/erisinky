@@ -1,0 +1,6 @@
+# Enforced by `cargo clippy --all-targets --all-features` ([lints.clippy] in Cargo.toml makes it a deny). It sees calls, not
+# words, so a comment or a string naming the method is fine; the one place allowed to call it carries
+# `#[allow(clippy::disallowed_methods)]` (src/lints.rs fails an allow anywhere else).
+disallowed-methods = [
+    { path = "objc2_metal::MTLCommandBuffer::waitUntilCompleted", reason = "a raw wait returns normally when the buffer failed; wait through CmdBufWait (wait_ok / wait_check / wait_mode), which check the status" },
+]

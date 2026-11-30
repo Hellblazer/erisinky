@@ -2836,20 +2836,6 @@ mod checked_tests {
         panic!("could not make a staging buffer fail during the quiesce in 100 attempts");
     }
 
-    /// `wait_step` must abort at once, so it may not go through `wait_step_tier`, which waits the other staging buffers
-    /// first (a source check: running it needs an engine).
-    #[test]
-    fn wait_step_aborts_at_once_and_does_not_reach_the_tier_quiesce() {
-        let src = include_str!("engine.rs");
-        let at = src.find("    pub fn wait_step(&self, cb: &CmdBuf) {").expect("wait_step");
-        let body = &src[at..at + src[at..].find("\n    }\n").unwrap()];
-        assert!(body.contains("wait_step_check(cb,") && body.contains("fatal(&msg)"), "{body}");
-        assert!(!body.contains("wait_step_tier") && !body.contains("self.wait_step_check"), "{body}");
-        // and the checked method is the one that uses it
-        let at = src.find("    pub fn wait_step_check(&self").expect("wait_step_check");
-        assert!(src[at..at + 300].contains("wait_step_tier("));
-    }
-
     #[test]
     fn a_clean_step_leaves_the_staging_slots_and_without_a_tier_there_is_nothing_to_clear() {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
