@@ -28,11 +28,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "inkling"
+name = "phlegethon"
 version = "0.1.0"
 dependencies = [
  "block2",
- "inkling",
+ "phlegethon",
  "libc",
  "objc2",
  "objc2-foundation",

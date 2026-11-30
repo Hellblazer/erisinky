@@ -4,13 +4,13 @@
 //! stands in for it.
 
 use crate::common::tokenizer;
-use inkling::openai::convert::{prompt_tokens, render_input};
-use inkling::openai::engine_api::{ServerPrompts, SharedTokenizer};
-use inkling::openai::guard::PromptTokens;
-use inkling::openai::render::segments_text;
-use inkling::openai::testing::FakeEngine;
-use inkling::openai::request::parse_chat_request;
-use inkling::openai::server::{spawn, ServerConfig, StaticState};
+use phlegethon::openai::convert::{prompt_tokens, render_input};
+use phlegethon::openai::engine_api::{ServerPrompts, SharedTokenizer};
+use phlegethon::openai::guard::PromptTokens;
+use phlegethon::openai::render::segments_text;
+use phlegethon::openai::testing::FakeEngine;
+use phlegethon::openai::request::parse_chat_request;
+use phlegethon::openai::server::{spawn, ServerConfig, StaticState};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, OnceLock};
@@ -47,7 +47,7 @@ fn shared_tokenizer() -> SharedTokenizer {
     tk
 }
 
-fn serve(tk: &SharedTokenizer, n_ctx: usize, engine: Arc<FakeEngine>) -> inkling::openai::server::Server {
+fn serve(tk: &SharedTokenizer, n_ctx: usize, engine: Arc<FakeEngine>) -> phlegethon::openai::server::Server {
     let st = Arc::new(StaticState::new("inkling-test", n_ctx, "medium"));
     st.set_loaded(true);
     let cfg = ServerConfig { bind: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };

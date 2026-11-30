@@ -9,11 +9,11 @@
 //! show as a mismatch here; none did in the 4,022 sampled ids, which is evidence and not proof.
 
 use crate::common::{text_of, tokenizer};
-use inkling::json::{parse_json, JVal};
-use inkling::openai::convert::prompt_tokens;
-use inkling::openai::parse::to_json_compact;
-use inkling::openai::request::parse_chat_request;
-use inkling::tokenizer::Tokenizer;
+use phlegethon::json::{parse_json, JVal};
+use phlegethon::openai::convert::prompt_tokens;
+use phlegethon::openai::parse::to_json_compact;
+use phlegethon::openai::request::parse_chat_request;
+use phlegethon::tokenizer::Tokenizer;
 
 fn fixture(name: &str) -> JVal {
     let p = format!("{}/tests/fixtures/token-log/{name}.json", env!("CARGO_MANIFEST_DIR"));

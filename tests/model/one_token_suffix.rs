@@ -7,9 +7,9 @@
 //! quad layout, M1-M4 pair layout) and the fallback (the in-process form of `INK_NO_HGEMM`).
 
 use crate::rig::{engine_ctx, load_engine};
-use inkling::openai::engine_api::{EngineContext, RealSnapshot};
-use inkling::openai::prefix::{LogitsSource, PrefixCache};
-use inkling::openai::testing::prepare_plain;
+use phlegethon::openai::engine_api::{EngineContext, RealSnapshot};
+use phlegethon::openai::prefix::{LogitsSource, PrefixCache};
+use phlegethon::openai::testing::prepare_plain;
 
 const N: usize = 300;
 
@@ -56,7 +56,7 @@ fn one_token_suffix(allow_hgemm: bool) {
     let r = prepare_plain(&mut cache, &mut ctx, "a2", &toks).unwrap();
     assert_eq!((r.prefilled_tokens, r.rollback, r.logits), (1, None, LogitsSource::Live), "{r:?}");
     assert_eq!(cold, bits(ctx.engine().logits()), "one-token append differs from a cold prefill");
-    assert_eq!(ctx.first_token().unwrap(), inkling::openai::engine_api::argmax(ctx.engine().logits()));
+    assert_eq!(ctx.first_token().unwrap(), phlegethon::openai::engine_api::argmax(ctx.engine().logits()));
 
     // 2. restore: a generation diverges from the next request after the prompt checkpoint at N-1, so the cache restores
     // the checkpoint and the request has exactly one token left to prefill

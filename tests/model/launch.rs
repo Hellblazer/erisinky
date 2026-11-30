@@ -3,10 +3,10 @@
 
 use crate::common::{gguf, text_of};
 use crate::rig::{load_engine, Collect};
-use inkling::openai::engine_api::{EngineApi, RealEngine};
-use inkling::openai::guard::{Prompt, PromptTokens};
-use inkling::openai::launch::{wire, LaunchOptions};
-use inkling::openai::request::parse_chat_request;
+use phlegethon::openai::engine_api::{EngineApi, RealEngine};
+use phlegethon::openai::guard::{Prompt, PromptTokens};
+use phlegethon::openai::launch::{wire, LaunchOptions};
+use phlegethon::openai::request::parse_chat_request;
 
 #[test]
 #[ignore = "needs INKLING_GGUF and Metal"]

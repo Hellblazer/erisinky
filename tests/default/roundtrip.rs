@@ -9,10 +9,10 @@
 
 use crate::turns::*;
 use crate::common::{body_of, CAPTURES};
-use inkling::json::parse_json;
-use inkling::openai::parse::{json_string, ToolCall as ParsedCall};
-use inkling::openai::render::{render_chat, Content, Part, Role};
-use inkling::openai::request::parse_chat_request;
+use phlegethon::json::parse_json;
+use phlegethon::openai::parse::{json_string, ToolCall as ParsedCall};
+use phlegethon::openai::render::{render_chat, Content, Part, Role};
+use phlegethon::openai::request::parse_chat_request;
 
 fn lit(id: u32) -> &'static str {
     match id {

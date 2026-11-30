@@ -67,15 +67,15 @@
 #[path = "../tests/common/mod.rs"]
 mod common;
 
-use inkling::engine::{Engine, EXT, HD, NKV, N_SLOT};
-use inkling::openai::convert::prompt_tokens;
-use inkling::openai::engine_api::{argmax, CtxError, EngineContext, EngineCtx, KvCopy, RealSnapshot, SharedTokenizer};
+use phlegethon::engine::{Engine, EXT, HD, NKV, N_SLOT};
+use phlegethon::openai::convert::prompt_tokens;
+use phlegethon::openai::engine_api::{argmax, CtxError, EngineContext, EngineCtx, KvCopy, RealSnapshot, SharedTokenizer};
 use common::logit_compare::{argmax_capped, compare, Comparison, G1C_MAX_DISAGREE, G1C_MAX_WORST_KL};
-use inkling::openai::parked::MIN_PARK_TOKENS;
-use inkling::openai::prefix::{common_prefix, PrefixCache, PrefixReport, PrefixStats, PrepareError};
-use inkling::openai::render::{Content, Role};
-use inkling::openai::request::{parse_chat_request, ChatRequest};
-use inkling::tokenizer::Tokenizer;
+use phlegethon::openai::parked::MIN_PARK_TOKENS;
+use phlegethon::openai::prefix::{common_prefix, PrefixCache, PrefixReport, PrefixStats, PrepareError};
+use phlegethon::openai::render::{Content, Role};
+use phlegethon::openai::request::{parse_chat_request, ChatRequest};
+use phlegethon::tokenizer::Tokenizer;
 use objc2_metal::MTLBuffer;
 use std::cell::RefCell;
 use std::process::ExitCode;
@@ -588,8 +588,8 @@ fn run_pin(o: &Opts) -> ExitCode {
     let (b, hb) = prompt_tokens(tkr, &rb_req, Some(o.effort)).expect("session B tokenizes");
     let decoy = decoy_ids(tkr, o.effort);
     println!("pinned-head arm{}: A = {} ({} tokens, head {ha}), B = {} ({} tokens, head {hb}), lcp(A, B) = {}", if control { " (CONTROL: restore is a no-op)" } else { "" }, o.run, a.len(), o.run_b, b.len(), common_prefix(&a, &b));
-    if ha != hb || a[..ha] != b[..hb] || ha < inkling::openai::prefix::MIN_PIN_TOKENS || a == b || a.len() < 45_000 || b.len() < 45_000 {
-        println!("harness invalid: the sessions must share a head of at least {} tokens, differ, and be 45,000 tokens or more each", inkling::openai::prefix::MIN_PIN_TOKENS);
+    if ha != hb || a[..ha] != b[..hb] || ha < phlegethon::openai::prefix::MIN_PIN_TOKENS || a == b || a.len() < 45_000 || b.len() < 45_000 {
+        println!("harness invalid: the sessions must share a head of at least {} tokens, differ, and be 45,000 tokens or more each", phlegethon::openai::prefix::MIN_PIN_TOKENS);
         return ExitCode::FAILURE;
     }
     assert!(b.len() + o.n + 2 < o.ctx && a.len() + 2 < o.ctx, "the prompts and {} tokens do not fit --ctx {}", o.n, o.ctx);

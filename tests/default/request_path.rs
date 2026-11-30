@@ -4,10 +4,10 @@
 //! G1a reference mapper (`common::reference_*`, no request parser) gives the renderer for the same JSON.
 
 use crate::common::{body_of, g1a_direct_fixtures, g1a_fixtures, reference_input, with_model, CAPTURES};
-use inkling::json::{parse_json, JVal};
-use inkling::openai::convert::{effort, render_input};
-use inkling::openai::render::{render_chat, segments_text};
-use inkling::openai::request::parse_chat_request;
+use phlegethon::json::{parse_json, JVal};
+use phlegethon::openai::convert::{effort, render_input};
+use phlegethon::openai::render::{render_chat, segments_text};
+use phlegethon::openai::request::parse_chat_request;
 
 /// One body through both paths; returns the rendered text, or the refusal message when both refuse.
 fn check_body(name: &str, body: &str) -> Result<String, String> {

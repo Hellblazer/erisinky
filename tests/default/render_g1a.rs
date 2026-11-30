@@ -10,8 +10,8 @@
 //! Set `G1A_DUMP_DIR` to also write each rendered text to `<dir>/<fixture>.txt`.
 
 use crate::common::{g1a_direct_fixtures, g1a_fixtures, reference_effort as effort, reference_message as message, reference_tool as tool};
-use inkling::json::JVal;
-use inkling::openai::render::{render_chat, render_segments, segments_text, Content, Message, Role, Segment, ToolSpec};
+use phlegethon::json::JVal;
+use phlegethon::openai::render::{render_chat, render_segments, segments_text, Content, Message, Role, Segment, ToolSpec};
 use std::fs;
 use std::path::PathBuf;
 

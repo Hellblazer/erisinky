@@ -7,10 +7,10 @@
 
 pub mod logit_compare;
 
-use inkling::gguf::Gguf;
-use inkling::json::{parse_json, JVal};
-use inkling::openai::render::{Content, Effort, Message, Part, Role, ToolCall, ToolSpec};
-use inkling::tokenizer::Tokenizer;
+use phlegethon::gguf::Gguf;
+use phlegethon::json::{parse_json, JVal};
+use phlegethon::openai::render::{Content, Effort, Message, Part, Role, ToolCall, ToolSpec};
+use phlegethon::tokenizer::Tokenizer;
 use std::fs;
 use std::path::PathBuf;
 

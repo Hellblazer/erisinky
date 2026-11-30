@@ -1,5 +1,5 @@
 [package]
-name = "inkling"
+name = "phlegethon"
 version = "0.1.0"
 edition = "2021"
 description = "Hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini (inkling2_loop)"
@@ -29,7 +29,7 @@ name = "model"
 path = "tests/model/main.rs"
 
 [dev-dependencies]
-inkling = { path = ".", features = ["testing"] }
+phlegethon = { path = ".", features = ["testing"] }
 
 [lints.clippy]
 # makes a ban in clippy.toml (the raw command-buffer wait) an error; `cargo ban` is the gate

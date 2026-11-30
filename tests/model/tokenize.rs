@@ -5,10 +5,10 @@
 
 use crate::turns::{assert_turn, assistant_of, base, generated, parse_tokens, CASES};
 use crate::common::{body_of, g1a_fixtures, text_of, tokenizer, with_model, CAPTURES};
-use inkling::openai::convert::{effort, prompt_tokens};
-use inkling::openai::render::{render_segments, segments_text, tokenize_segments, Segment};
-use inkling::openai::request::{parse_chat_request, ChatRequest};
-use inkling::tokenizer::Tokenizer;
+use phlegethon::openai::convert::{effort, prompt_tokens};
+use phlegethon::openai::render::{render_segments, segments_text, tokenize_segments, Segment};
+use phlegethon::openai::request::{parse_chat_request, ChatRequest};
+use phlegethon::tokenizer::Tokenizer;
 
 /// The prompt of `req` as one render, with no split at the head.
 fn render_whole(req: &ChatRequest) -> Vec<Segment> {
@@ -190,7 +190,7 @@ fn the_head_split_gives_the_ids_of_the_whole_prompt_and_a_head_every_captured_re
 #[test]
 #[ignore = "needs INKLING_GGUF"]
 fn two_sessions_share_a_little_past_the_head_when_the_directory_differs_and_a_lot_when_it_does_not() {
-    use inkling::openai::parked::STALE_SHARE_TOKENS;
+    use phlegethon::openai::parked::STALE_SHARE_TOKENS;
     let tk = tokenizer();
     let first = |jsonl: &str, edit: &dyn Fn(&str) -> String| {
         let line = jsonl.lines().find(|l| !l.trim().is_empty()).unwrap();

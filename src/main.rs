@@ -1,12 +1,12 @@
-use inkling::batch::{self, BatchEngine, SampleCfg};
-use inkling::engine::{self, Engine};
-use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
-use inkling::openai::{convert, engine_api as openai_engine, launch as openai_launch, render, server as openai_server};
-use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
-use inkling::sampler::{top_k_capped, Sampler};
-use inkling::session::{Renderer, Session};
-use inkling::tokenizer::Tokenizer;
-use inkling::metal::CmdBufWait;
+use phlegethon::batch::{self, BatchEngine, SampleCfg};
+use phlegethon::engine::{self, Engine};
+use phlegethon::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
+use phlegethon::openai::{convert, engine_api as openai_engine, launch as openai_launch, render, server as openai_server};
+use phlegethon::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
+use phlegethon::sampler::{top_k_capped, Sampler};
+use phlegethon::session::{Renderer, Session};
+use phlegethon::tokenizer::Tokenizer;
+use phlegethon::metal::CmdBufWait;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -1432,7 +1432,7 @@ mod tests {
 
     #[test]
     fn run_and_serve_openai_read_top_k_zero_the_same_way() {
-        use inkling::openai::engine_api::Sampling;
+        use phlegethon::openai::engine_api::Sampling;
         let (_, o) = parse_args(&["run", "--top-k", "0"]).unwrap();
         let (_, one) = parse_args(&["run", "--top-k", "1"]).unwrap();
         let (_, dflt) = parse_args(&["run"]).unwrap();
@@ -1440,7 +1440,7 @@ mod tests {
         assert_eq!(run_sampler(&one, 0.0).top_k, 1);
         assert_eq!(run_sampler(&dflt, 0.0).top_k, 64);
         // and it is the value serve-openai gives a request's top_k of 0
-        let req = |extra: &str| inkling::openai::request::parse_chat_request(format!(r#"{{"model":"m","messages":[{{"role":"user","content":"x"}}]{extra}}}"#).as_bytes()).unwrap();
+        let req = |extra: &str| phlegethon::openai::request::parse_chat_request(format!(r#"{{"model":"m","messages":[{{"role":"user","content":"x"}}]{extra}}}"#).as_bytes()).unwrap();
         assert_eq!(Sampling::for_request(&req(r#","top_k":0"#), 1, 1).top_k, run_sampler(&o, 0.0).top_k);
         assert_eq!(Sampling::for_request(&req(r#","top_k":1"#), 1, 1).top_k, run_sampler(&one, 0.0).top_k);
     }
@@ -1453,10 +1453,10 @@ mod tests {
         assert_eq!(run_sampler(&zero, 0.0).top_k, usize::MAX);
         assert_eq!(run_sampler(&forty, 0.0).top_k, 40);
         // the batch modes: the GPU sampler's most (64), for the kernels and for the first token's CPU sampler alike
-        assert_eq!(sample_cfg(&zero).top_k(), inkling::batch::GPU_TOP_K_MAX);
+        assert_eq!(sample_cfg(&zero).top_k(), phlegethon::batch::GPU_TOP_K_MAX);
         assert_eq!(sample_cfg(&forty).top_k(), 40);
         assert_eq!(sample_cfg(&off(&["--top-k", "1"])).top_k(), 1);
-        assert_eq!(sample_cfg(&off(&["--top-k", "500"])).top_k(), inkling::batch::GPU_TOP_K_MAX);
+        assert_eq!(sample_cfg(&off(&["--top-k", "500"])).top_k(), phlegethon::batch::GPU_TOP_K_MAX);
         // run-multistream: its sampler's most (128) over the whole vocabulary
         assert_eq!(ms_sampler(&zero, 1.0).cut(200_000), 128);
         assert_eq!(ms_sampler(&forty, 1.0).cut(200_000), 40);

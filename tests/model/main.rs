@@ -11,7 +11,7 @@
 //!
 //! The tests that need the M5 fp16 tensor path (the quad accumulator layout) skip on an M1-M4 and print `skipped: ...`.
 //! On an M5 a missing path fails them. `INKLING_REQUIRE_M5=1` makes a skip a failure anywhere, `=0` makes it never one
-//! (`inkling::openai::testing::has_quad`).
+//! (`phlegethon::openai::testing::has_quad`).
 
 #[path = "../common/mod.rs"]
 mod common;

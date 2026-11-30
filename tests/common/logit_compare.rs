@@ -4,7 +4,7 @@
 //! a cold prefill from position 0, the other the incremental prefill through the prefix cache. Identical inputs give
 //! agreement n/n and KL exactly 0.
 
-use inkling::openai::engine_api::argmax;
+use phlegethon::openai::engine_api::argmax;
 
 /// G1c: at most one disagreeing position in 64, worst KL at most 0.01.
 pub const G1C_MAX_DISAGREE: usize = 1;

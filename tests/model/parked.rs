@@ -5,8 +5,8 @@
 
 use crate::common::{field, num};
 use crate::rig::{chat, Collect, Serve};
-use inkling::openai::engine_api::{EngineApi, EngineContext};
-use inkling::openai::guard::Prompt;
+use phlegethon::openai::engine_api::{EngineApi, EngineContext};
+use phlegethon::openai::guard::Prompt;
 
 /// About `n` sentences of text that no other conversation shares (the number is the conversation's).
 fn long_text(who: u32, n: u32) -> String {

@@ -26,7 +26,7 @@ struct Out {
 }
 
 fn inkling(model: &str, args: &[&str], chunk_gib: Option<&str>, env: &[(&str, &str)]) -> Out {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_inkling"));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_phlegethon"));
     // `inkling <command> [options]`: the command comes first
     c.arg(args[0]).args(["-m", model]).args(&args[1..]).current_dir(env!("CARGO_MANIFEST_DIR")).envs(env.iter().copied());
     c.env_remove("INK_WEIGHT_CHUNK_GIB");

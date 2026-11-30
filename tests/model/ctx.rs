@@ -3,8 +3,8 @@
 //! position.
 
 use crate::rig::{engine_ctx, load_engine};
-use inkling::openai::engine_api::{EngineContext, SnapshotInfo};
-use inkling::tokenizer::Tokenizer;
+use phlegethon::openai::engine_api::{EngineContext, SnapshotInfo};
+use phlegethon::tokenizer::Tokenizer;
 
 #[test]
 #[ignore = "needs INKLING_GGUF and Metal"]
@@ -40,8 +40,8 @@ fn restore_refuses_a_snapshot_whose_buffers_changed_size_and_snapshots_carry_log
 #[test]
 #[ignore = "needs INKLING_GGUF and Metal"]
 fn prefill_until_feeds_a_pending_token_uncancelled_and_counts_only_the_tokens_it_was_given() {
-    use inkling::sampler::Sampler;
-    use inkling::session::Session;
+    use phlegethon::sampler::Sampler;
+    use phlegethon::session::Session;
     use std::cell::Cell;
 
     let mut eng = load_engine(4096, true);
