@@ -49,8 +49,17 @@ jobs:
         shell: bash
         run: |
           set -eu
-          export PATH="$HOME/.cargo/bin:$PATH"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          cargo_bin=""
+          for d in "$HOME/.cargo/bin" /Users/ghlab/.cargo/bin; do
+            if [ -x "$d/cargo" ]; then cargo_bin="$d"; break; fi
+          done
+          if [ -z "$cargo_bin" ]; then
+            echo "::error::no cargo on the pool host (user=$(id -un) HOME=$HOME)"
+            ls -ld "$HOME/.cargo" "$HOME/.rustup" /Users/ghlab/.cargo /Users/ghlab/.rustup 2>&1 || true
+            exit 1
+          fi
+          export PATH="$cargo_bin:$PATH"
+          echo "$cargo_bin" >> "$GITHUB_PATH"
           { echo "CARGO_BUILD_JOBS=6"; echo "RUST_TEST_THREADS=6"; } >> "$GITHUB_ENV"
           command -v swift >/dev/null || { echo "::error::pool host has no swift (needed by the Metal 4.0 probe)"; exit 1; }
           cargo +"$RUST_TOOLCHAIN" --version
