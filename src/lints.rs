@@ -253,10 +253,11 @@ fn cut_test_items(rel: &str, code: &mut [u8], text: &mut [u8]) {
 
 // ---- functions ----------------------------------------------------------------------------------------------------
 
-/// Whether `code[k..]` opens a field (`name:`, not `name::`) or a struct base (`..`): neither can sit inside `<..>`.
+/// Whether `code[k..]` opens a field (`name:` or `r#name:`, not `name::`) or a struct base (`..`): neither can sit inside `<..>`.
 fn next_is_field_or_base(code: &[u8], mut k: usize) -> bool {
     while k < code.len() && code[k].is_ascii_whitespace() { k += 1; }
     if code[k..].starts_with(b"..") { return true; }
+    if code[k..].starts_with(b"r#") { k += 2; }
     let start = k;
     while k < code.len() && is_ident(code[k]) { k += 1; }
     while k < code.len() && code[k].is_ascii_whitespace() { k += 1; }
@@ -634,7 +635,7 @@ fn cfg_test_lets_and_fields_are_cut_to_their_end() {
                   fn f() {\n    #[cfg(test)]\n    let held = g.clone();\n    S { a, #[cfg(test)] t: held, b }\n}\n\
                   fn g() -> S { S { a, b, #[cfg(test)] t: Arc::new(Gate { n: 1 }) } }\n\
                   struct U {\n    #[cfg(test)] f: Option<fn(u8) -> Vec<u8>>,\n    #[cfg(test)] m: HashMap<u8, Vec<(u8, u8)>>,\n    c: u8,\n}\n\
-                  fn h() -> U { U { #[cfg(test)] f: Foo::<A, B>::f(), #[cfg(test)] m: Foo::<{ N > 1 }, X>::new(), \
+                  fn h() -> U { U { #[cfg(test)] f: Foo::<A, B::C>::f(), #[cfg(test)] m: Foo::<{ N > 1 }, X>::new(), \
                   #[cfg(test)] t: Box::new(|x, y| x || y), c } }\n\
                   fn p(c: u8, #[cfg(test)] q: Vec<u8>) {}\n");
     for gone in ["Gate", "held", "t:", "f:", "m:", "Foo", "fn(", "HashMap", "Box"] { assert!(!l.contains(gone), "{gone}: {l}"); }
@@ -655,6 +656,7 @@ fn a_cfg_test_shape_the_scan_does_not_know_fails_instead_of_guessing() {
                        ("S { #[cfg(test)] t: x > y || Foo::<A, B>::f(), b }\n", unbounded),
                        ("S { #[cfg(test)] t: n < 3, b }\n", unbounded),
                        ("S { a, #[cfg(test)] t: n < 3, c: x > y, b }\n", unbounded),
+                       ("S { a, #[cfg(test)] t: n < 3, r#c: x > y, b }\n", unbounded),
                        ("S { #[cfg(test)] t: n < 3, ..d > e }\n", unbounded)] {
         let e = std::panic::catch_unwind(|| live(bad)).expect_err(bad);
         let msg = e.downcast_ref::<String>().map(String::as_str).or(e.downcast_ref::<&str>().copied()).unwrap_or("");
