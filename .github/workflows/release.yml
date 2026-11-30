@@ -1,0 +1,142 @@
+name: Release
+
+# Builds the phlegethon binary on hellmini (self-hosted lab pool, class lab-mac-m) with the recipe the
+# qwen-coprocessor-stack manifest records for a self-built runtime (RDR-016/017): source paths remapped to
+# /build/phlegethon and /cargo, symbols stripped at link (-Wl,-S), the pinned target dir, --locked.
+#
+# A v* tag push (the release cut, done by a person) attaches the binary, SHA256SUMS and build-facts.json to a
+# DRAFT release; publishing it is a separate, manual step. A manual run builds the same files and keeps them as
+# a workflow artifact only.
+#
+# No tests run here: the tree was tested on its PR. No hosted fallback: a hosted runner's toolchain cannot match
+# the manifest, so with the pool off (PHLEGETHON_CI_POOL=off) the run fails by name.
+#
+# The stack serves only a binary whose sha256 is in its manifest. A hellmini build that does not match an
+# existing phlegethon@ entry is a new artifact: it needs its own entry (provenance.py add-source-build with
+# build-facts.json) before anything serves it.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.95.0"
+  CARGO_TERM_COLOR: never
+  # build-facts.sh from the stack, pinned to a commit.
+  STACK_REF: fbf919c2826eb46ed1b5675acd9aebbc648e0aa5
+  # The manifest's pinned target dir. /tmp is shared by every job on the host; the concurrency group
+  # serialises releases, and the dir is emptied before the build.
+  TARGET_DIR: /tmp/phlegethon-build/target
+
+jobs:
+  # With the pool off a lab-mac-m job would sit queued for a day; fail at once instead.
+  pool-on:
+    name: pool is on
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check PHLEGETHON_CI_POOL
+        env:
+          POOL: ${{ vars.PHLEGETHON_CI_POOL }}
+        run: |
+          [ "$POOL" != off ] || { echo "::error::PHLEGETHON_CI_POOL=off: release builds run on hellmini only"; exit 1; }
+
+  build:
+    name: build on hellmini
+    needs: pool-on
+    runs-on: lab-mac-m
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: phlegethon
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: Hellblazer/qwen-coprocessor-stack
+          ref: ${{ env.STACK_REF }}
+          path: stack
+          sparse-checkout: scripts/phlegethon/build-facts.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Pool toolchain present
+        shell: bash
+        run: |
+          set -eu
+          [ "$RUNNER_ENVIRONMENT" = self-hosted ] || { echo "::error::release builds run on the pool only"; exit 1; }
+          cargo_bin=""
+          for d in "$HOME/.cargo/bin" /Users/ghlab/.cargo/bin; do
+            if [ -x "$d/cargo" ]; then cargo_bin="$d"; break; fi
+          done
+          [ -n "$cargo_bin" ] || { echo "::error::no cargo on the pool host (user=$(id -un) HOME=$HOME)"; exit 1; }
+          echo "$cargo_bin" >> "$GITHUB_PATH"
+          echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=6" >> "$GITHUB_ENV"
+          "$cargo_bin/rustup" toolchain list | grep -q "^$RUST_TOOLCHAIN" \
+            || { echo "::error::toolchain $RUST_TOOLCHAIN not installed on the pool host"; exit 1; }
+
+      - name: Build
+        shell: bash
+        working-directory: phlegethon
+        run: |
+          set -eu
+          src=$(pwd -P)
+          cargo_home=${CARGO_HOME:-$HOME/.cargo}
+          PHLEGETHON_COMMIT=$(git rev-parse HEAD)
+          export PHLEGETHON_COMMIT
+          export RUSTFLAGS="--remap-path-prefix=$src=/build/phlegethon --remap-path-prefix=$cargo_home=/cargo -C link-arg=-Wl,-S"
+          rm -rf "$TARGET_DIR"
+          cargo build --release --locked --target-dir "$TARGET_DIR"
+          { echo "PHLEGETHON_COMMIT=$PHLEGETHON_COMMIT"; echo "RUSTFLAGS=$RUSTFLAGS"; } >> "$GITHUB_ENV"
+
+      - name: Build facts and release files
+        shell: bash
+        working-directory: phlegethon
+        run: |
+          set -eu
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          /bin/bash "$GITHUB_WORKSPACE/stack/scripts/phlegethon/build-facts.sh" \
+            --worktree . --target-dir "$TARGET_DIR" > "$out/build-facts.json"
+          cp "$TARGET_DIR/release/phlegethon" "$out/phlegethon"
+          rm -rf "$TARGET_DIR"
+          cd "$out"
+          shasum -a 256 phlegethon > SHA256SUMS
+          {
+            echo "### phlegethon ${PHLEGETHON_COMMIT:0:12}"
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+            echo "Not served until a manifest entry phlegethon@${PHLEGETHON_COMMIT:0:12} carries this sha256."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: phlegethon-${{ github.sha }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+
+      - name: Draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/out"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "phlegethon $TAG" \
+            --notes "Built on hellmini (lab-mac-m) from ${PHLEGETHON_COMMIT}. SHA256SUMS and build-facts.json describe the build; the stack serves the binary only once its sha256 is in models/MANIFEST.json." \
+            phlegethon SHA256SUMS build-facts.json
