@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! g1c_prefix_check -m MODEL.gguf [--run tests/fixtures/qwen-code-0.15.6/run-2.jsonl] [--n 64] [--edit-before 6]
-//!                  [--ctx 131072] [--effort 0.9] [--self | --control | --swap | --swap-control]
+//!                  [--ctx 131072] [--effort 0.9] [--self | --control | --swap | --swap-control | --swap-control-exchange]
 //! g1c_prefix_check -m MODEL.gguf --pin | --pin-control [--arm live|swapped|both] [--run RUN-A.jsonl] [--run-b RUN-B.jsonl]
 //! ```
 //!
@@ -41,7 +41,12 @@
 //! rollback (the forced-edit request). Y's final state is decoded with X's greedy tokens forced and compared with X's
 //! logits: the criterion is every argmax equal and KL 0, as for G1c. The capture's contexts are 45K tokens or more,
 //! the size of a qwen-code session. `--swap-control` does the same with `restore` turned into a no-op, so the swapped-in
-//! context keeps the decoy's conv state and ring: the comparison must see that.
+//! context keeps the decoy's conv state and ring: the comparison must see that. Between the decoy and the swap the arm
+//! poisons every K/V byte the engine holds (full-attention rows and the sliding-window ring), so a swap-in that wrote
+//! only some of the rows, or put them in the wrong place, cannot be masked by rows that were already right: whatever
+//! the swapped-in context reads must have come from the swap. `--swap-control-exchange` is the control for that:
+//! `exchange_kv` runs, then the second half of the swapped-in rows is poisoned again, as if the swap-in had stopped
+//! half way, and the comparison must see it.
 //!
 //! Pinned-head arm (bead eza3, `--pin`, with `--pin-control` as its control; `--arm live|swapped|both` picks the
 //! arms, `--run-b` the second session): two qwen-code sessions (the last request of `--run` and of `--run-b`, 45K
@@ -62,7 +67,7 @@
 #[path = "../tests/common/mod.rs"]
 mod common;
 
-use inkling::engine::{Engine, EXT};
+use inkling::engine::{Engine, EXT, HD};
 use inkling::openai::convert::{prompt_tokens_head_with, prompt_tokens_with};
 use inkling::openai::engine_api::{argmax, CtxError, EngineContext, EngineCtx, KvCopy, RealSnapshot, SharedTokenizer};
 use inkling::openai::logit_compare::{argmax_capped, compare, Comparison, G1C_MAX_DISAGREE, G1C_MAX_WORST_KL};
@@ -70,6 +75,7 @@ use inkling::openai::parked::MIN_PARK_TOKENS;
 use inkling::openai::prefix::{common_prefix, PrefixCache, PrefixReport, PrefixStats};
 use inkling::openai::request::{parse_chat_request, ChatRequest, Content, Role};
 use inkling::tokenizer::Tokenizer;
+use objc2_metal::MTLBuffer;
 use std::cell::RefCell;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -85,6 +91,7 @@ enum Mode {
     Control,
     Swap,
     SwapControl,
+    SwapControlExchange,
     Pin,
     PinControl,
 }
@@ -104,7 +111,7 @@ struct Opts {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: g1c_prefix_check -m MODEL.gguf [--run FILE.jsonl] [--n 64] [--edit-before 6] [--ctx 131072] [--effort 0.9] [--self | --control | --swap | --swap-control | --pin | --pin-control [--arm live|swapped|both] [--run-b FILE.jsonl]]");
+    eprintln!("usage: g1c_prefix_check -m MODEL.gguf [--run FILE.jsonl] [--n 64] [--edit-before 6] [--ctx 131072] [--effort 0.9] [--self | --control | --swap | --swap-control | --swap-control-exchange | --pin | --pin-control [--arm live|swapped|both] [--run-b FILE.jsonl]]");
     std::process::exit(2)
 }
 
@@ -134,6 +141,7 @@ fn parse_opts() -> Opts {
             "--control" => o.mode = Mode::Control,
             "--swap" => o.mode = Mode::Swap,
             "--swap-control" => o.mode = Mode::SwapControl,
+            "--swap-control-exchange" => o.mode = Mode::SwapControlExchange,
             "--pin" => o.mode = Mode::Pin,
             "--pin-control" => o.mode = Mode::PinControl,
             "--run-b" => o.run_b = val(&mut a),
@@ -248,6 +256,88 @@ impl EngineContext for NoRestore<'_> {
     }
 }
 
+/// Overwrite every K/V byte the engine holds (the full-attention rows and the sliding-window ring) with a pattern that is
+/// finite as fp16 (0x5A5A, about 200) and is nobody's data. Nothing may be in flight.
+fn poison_kv(eng: &Engine) {
+    for b in [&eng.kv_swa, &eng.kv_full] {
+        let b = b.borrow();
+        unsafe { std::ptr::write_bytes(b.contents().as_ptr() as *mut u8, 0x5A, b.length()) };
+    }
+}
+
+/// What the swap arm can poison on a context: the engine's K/V, between the decoy and the swap.
+trait PoisonKv {
+    fn poison_kv(&self);
+}
+
+impl PoisonKv for EngineCtx {
+    fn poison_kv(&self) {
+        poison_kv(self.engine())
+    }
+}
+
+impl PoisonKv for NoRestore<'_> {
+    fn poison_kv(&self) {
+        poison_kv(self.0.engine())
+    }
+}
+
+/// `EngineContext` over `EngineCtx` whose `exchange_kv` stops half way: the real exchange runs, then the second half of
+/// the rows it put in is poisoned again. A swap-in that did this would be a bug that only a context with no stale
+/// right rows can see; `--swap-control-exchange` uses it to show the arm sees it.
+struct PartialExchange<'a>(&'a mut EngineCtx);
+
+impl PoisonKv for PartialExchange<'_> {
+    fn poison_kv(&self) {
+        poison_kv(self.0.engine())
+    }
+}
+
+impl EngineContext for PartialExchange<'_> {
+    type Snapshot = RealSnapshot;
+    fn reset(&mut self) {
+        self.0.reset()
+    }
+    fn prefill(&mut self, toks: &[u32], from: usize) -> Result<(), CtxError> {
+        self.0.prefill(toks, from)
+    }
+    fn snapshot(&mut self) -> Result<RealSnapshot, CtxError> {
+        self.0.snapshot()
+    }
+    fn restore(&mut self, s: &RealSnapshot) -> Result<(), CtxError> {
+        self.0.restore(s)
+    }
+    fn truncate(&mut self, n_past: usize) {
+        self.0.truncate(n_past)
+    }
+    fn first_token(&self) -> Result<u32, CtxError> {
+        self.0.first_token()
+    }
+    fn kv_size(&self, n: usize) -> usize {
+        self.0.kv_size(n)
+    }
+    fn snapshot_size(&self) -> usize {
+        self.0.snapshot_size()
+    }
+    fn export_kv(&mut self, n: usize) -> Result<KvCopy, CtxError> {
+        self.0.export_kv(n)
+    }
+    fn exchange_kv(&mut self, kv: &mut KvCopy, live_n: usize) -> Result<(), CtxError> {
+        let n_in = kv.n();
+        self.0.exchange_kv(kv, live_n)?;
+        let eng = self.0.engine();
+        assert!(!eng.kv8, "the harness assumes dense fp16 K/V");
+        let row = HD * 2;
+        let cap = eng.full_cap.get();
+        let buf = eng.kv_full.borrow();
+        let base = buf.contents().as_ptr() as *mut u8;
+        for blk in 0..buf.length() / (cap * row) {
+            unsafe { std::ptr::write_bytes(base.add((blk * cap + n_in / 2) * row), 0x5A, (n_in - n_in / 2) * row) };
+        }
+        Ok(())
+    }
+}
+
 struct Replay {
     reports: Vec<PrefixReport>,
     lines: Vec<String>,
@@ -285,23 +375,34 @@ struct ParkRun {
 /// The cap the swap arm parks under: `serve-openai`'s default.
 const PARK_CAP: usize = 4 << 30;
 
+/// Why a parking replay stopped. `at_swap` is true only for the failure of the `prepare` of the request that swaps the
+/// capture back in: the one place a broken swap-in can be refused by the cache itself. Any other failure is the harness's.
+struct ReplayError {
+    at_swap: bool,
+    msg: String,
+}
+
 /// `replay` through a cache that parks. `decoy = Some((k, ids))` runs the decoy conversation just before request `k`
-/// (0-based): the live context, the capture's, is parked by it and the request that follows swaps it back in.
-fn replay_parking<C: EngineContext<Snapshot = RealSnapshot>>(ctx: &mut C, ids: &[Vec<u32>], decoy: Option<(usize, &[u32])>) -> Result<ParkRun, String> {
+/// (0-based): the live context, the capture's, is parked by it and the request that follows swaps it back in. With a decoy,
+/// every K/V byte the engine holds is poisoned between the decoy and that request.
+fn replay_parking<C: EngineContext<Snapshot = RealSnapshot> + PoisonKv>(ctx: &mut C, ids: &[Vec<u32>], decoy: Option<(usize, &[u32])>) -> Result<ParkRun, ReplayError> {
+    let harness = |msg: String| ReplayError { at_swap: false, msg };
     let events = Rc::new(RefCell::new(Vec::<String>::new()));
     let sink = events.clone();
     let mut cache = PrefixCache::<RealSnapshot>::new(|_| {}).with_parking(PARK_CAP, move |l| sink.borrow_mut().push(l.to_string()));
     let mut reports = Vec::new();
     for (i, req) in ids.iter().enumerate() {
         if let Some((k, d)) = decoy.filter(|(k, _)| *k == i) {
-            cache.prepare(ctx, "decoy", d).map_err(|e| format!("decoy before request {}: prepare: {e}", k + 1))?;
-            ctx.first_token().map_err(|e| format!("decoy: first_token: {e}"))?;
-            cache.finish(&[], d.len()).map_err(|e| format!("decoy: finish: {e}"))?;
+            cache.prepare(ctx, "decoy", d).map_err(|e| harness(format!("decoy before request {}: prepare: {e}", k + 1)))?;
+            ctx.first_token().map_err(|e| harness(format!("decoy: first_token: {e}")))?;
+            cache.finish(&[], d.len()).map_err(|e| harness(format!("decoy: finish: {e}")))?;
+            ctx.poison_kv();
         }
         let id = (i + 1).to_string();
-        let r = cache.prepare(ctx, &id, req).map_err(|e| format!("request {id}: prepare: {e}"))?;
-        ctx.first_token().map_err(|e| format!("request {id}: first_token: {e}"))?;
-        cache.finish(&[], req.len()).map_err(|e| format!("request {id}: finish: {e}"))?;
+        let swapping = decoy.is_some_and(|(k, _)| k == i);
+        let r = cache.prepare(ctx, &id, req).map_err(|e| ReplayError { at_swap: swapping, msg: format!("request {id}: prepare: {e}") })?;
+        ctx.first_token().map_err(|e| harness(format!("request {id}: first_token: {e}")))?;
+        cache.finish(&[], req.len()).map_err(|e| harness(format!("request {id}: finish: {e}")))?;
         reports.push(r);
     }
     let events = events.borrow().clone();
@@ -320,11 +421,11 @@ fn decoy_ids(tk: &Tokenizer, effort: f64) -> Vec<u32> {
 
 /// The swap arm (module doc). Returns the exit code.
 fn run_swap(o: &Opts, ctx: &mut EngineCtx, ids: &[Vec<u32>], tkr: &Tokenizer, cap: f32) -> ExitCode {
-    let control = o.mode == Mode::SwapControl;
+    let control = matches!(o.mode, Mode::SwapControl | Mode::SwapControlExchange);
     let fin = ids.last().unwrap().clone();
     let decoy = decoy_ids(tkr, o.effort);
     let (last, edit) = (ids.len() - 1, o.edit_before - 1);
-    println!("swap arm{}: decoy of {} tokens, the capture's contexts are {} to {} tokens", if control { " (CONTROL: restore is a no-op)" } else { "" }, decoy.len(), ids[edit - 1].len(), fin.len());
+    println!("swap arm{}: decoy of {} tokens, the capture's contexts are {} to {} tokens", match o.mode { Mode::SwapControl => " (CONTROL: restore is a no-op)", Mode::SwapControlExchange => " (CONTROL: exchange_kv stops half way)", _ => "" }, decoy.len(), ids[edit - 1].len(), fin.len());
 
     // X: the conversation never leaves the live slot. Its greedy tokens are what every arm forces.
     let t0 = Instant::now();
@@ -332,7 +433,7 @@ fn run_swap(o: &Opts, ctx: &mut EngineCtx, ids: &[Vec<u32>], tkr: &Tokenizer, ca
     let x = match replay_parking(ctx, ids, None) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("reference replay failed: {e}");
+            eprintln!("reference replay failed: {}", e.msg);
             return ExitCode::FAILURE;
         }
     };
@@ -349,14 +450,20 @@ fn run_swap(o: &Opts, ctx: &mut EngineCtx, ids: &[Vec<u32>], tkr: &Tokenizer, ca
     for (arm, k) in [("append", last), ("rollback", edit)] {
         let t0 = Instant::now();
         ctx.reset();
-        let run = if control { replay_parking(&mut NoRestore(ctx), ids, Some((k, &decoy))) } else { replay_parking(ctx, ids, Some((k, &decoy))) };
+        let run = match o.mode {
+            Mode::SwapControl => replay_parking(&mut NoRestore(ctx), ids, Some((k, &decoy))),
+            Mode::SwapControlExchange => replay_parking(&mut PartialExchange(ctx), ids, Some((k, &decoy))),
+            _ => replay_parking(ctx, ids, Some((k, &decoy))),
+        };
         let y = match run {
             Ok(r) => r,
             Err(e) => {
-                println!("swap {arm}: the replay failed: {e}");
-                if control {
-                    println!("swap {arm}: control: corruption SEEN (the run failed)");
+                println!("swap {arm}: the replay failed{}: {}", if e.at_swap { " at the swap" } else { "" }, e.msg);
+                if control && e.at_swap {
+                    // the cache itself refused the broken swap-in: the corruption was seen
+                    println!("swap {arm}: control: corruption SEEN (the swap was refused)");
                 } else {
+                    // a failure anywhere else says nothing about the swap; it is the harness's, in a control too
                     all_ok = false;
                 }
                 continue;
@@ -633,7 +740,7 @@ fn main() -> ExitCode {
         before.len()
     );
 
-    if matches!(o.mode, Mode::Swap | Mode::SwapControl) {
+    if matches!(o.mode, Mode::Swap | Mode::SwapControl | Mode::SwapControlExchange) {
         let code = run_swap(&o, &mut ctx, &ids, tkr, cap);
         eprintln!("[g1c] done in {:.1}s", t_all.elapsed().as_secs_f64());
         return code;
