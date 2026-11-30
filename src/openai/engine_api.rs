@@ -80,8 +80,8 @@ pub trait EngineApi {
     }
 }
 
-/// A failed context operation. The prefix logic treats any of them as "the engine state is unknown" and starts the
-/// next request from an empty context, except a refused `restore`, which only loses that checkpoint.
+/// A failed context operation. The cache starts cold after one, except a refused `restore`, which only loses that
+/// checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CtxError(pub String);
 
@@ -128,9 +128,7 @@ impl KvCopy {
     }
 }
 
-/// What prefix reuse asks of the engine. The full-attention K/V is indexed by position, so `truncate` rewinds it; the
-/// recurrent state (conv state and sliding-window ring) is rewound only by `restore` of a snapshot taken at that
-/// position.
+/// What prefix reuse asks of the engine.
 pub trait EngineContext {
     type Snapshot: SnapshotInfo;
     /// Forget everything: the next `prefill` starts at position 0.
@@ -161,8 +159,7 @@ pub trait EngineContext {
     fn first_token(&self) -> Result<u32, CtxError>;
     fn kv_size(&self, n: usize) -> usize;
     fn snapshot_size(&self) -> usize;
-    /// Copy the full-attention K/V rows `0..n`. The recurrent state is not part of it: a context is parked with a
-    /// snapshot beside the copy.
+    /// Copy the full-attention K/V rows `0..n`.
     fn export_kv(&mut self, n: usize) -> Result<KvCopy, CtxError>;
     /// Swap the full-attention K/V with a parked context's: write `kv`'s rows in as positions `0..kv.n()` and leave a
     /// copy of the rows `0..live_n` that were there in its place (0 keeps nothing, and `kv` then comes back empty). The
@@ -291,10 +288,8 @@ pub fn append_token_log(path: &str, ids: &[u32]) -> std::io::Result<()> {
     writeln!(f, "{}", token_line(ids))
 }
 
-/// The ids a token log line holds for a finished turn: every sampled token the output saw, in order, without the
-/// end-of-sampling token, in `serve-openai` and `run --token-log` alike. The context may hold that token (a greedy step
-/// in flight feeds it) or not; leaving it out either way makes the line the ids a client's next request carries back for
-/// this turn. `tokens` is `TurnTap::finish`'s record.
+/// The ids a token log line holds for a finished turn: the sampled tokens in order, without the end-of-sampling token,
+/// in `serve-openai` and `run --token-log` alike. `tokens` is `TurnTap::finish`'s record.
 pub fn token_log_ids(tokens: &[u32], stopped_on_eos: bool) -> &[u32] {
     if stopped_on_eos {
         &tokens[..tokens.len().saturating_sub(1)]
@@ -332,9 +327,8 @@ impl<'a> TurnTap<'a> {
         TurnTap { parser: OutputParser::new(sp), sink, decode, eos: sp.eos, tokens: Vec::new(), calls: 0, cancelled: false }
     }
 
-    /// The `on_token` closure body. The token is recorded first, whatever the answer: the engine has sampled it and, in
-    /// greedy mode, goes on to feed it, so the context holds it and the record must too. False when the client is gone,
-    /// which stops `generate` at once.
+    /// The `on_token` closure body. The token is recorded first, whatever the answer: in greedy mode the engine goes on
+    /// to feed it. False when the client is gone, which stops `generate`.
     pub fn on_token(&mut self, t: u32) -> bool {
         self.calls += 1;
         self.tokens.push(t);
@@ -349,8 +343,7 @@ impl<'a> TurnTap<'a> {
         true
     }
 
-    /// True when `Session::generate`, which sampled `generated` tokens, stopped on the end-of-sampling token: it counted
-    /// one `on_token` never saw. The token is then the last of `finish`'s record.
+    /// True when `Session::generate` stopped on the end-of-sampling token, which it counted but `on_token` never saw.
     pub fn stopped_on_eos(&self, generated: usize) -> bool {
         generated > self.calls
     }
@@ -403,11 +396,10 @@ pub struct JobEnd {
 /// One job on a prefix cache and a context: prefix reuse under the context guard, the cancel checks, then `decode`, then
 /// the cache's `finish`. `RealEngine` and the tests share it.
 ///
-/// `fit(n_past, new_tokens)` is the guard (`Prompt::fit`), called once the plan is chosen and before the context is
-/// touched; its answer is the budget `decode` gets. `decode(ctx, first, budget, sink)` runs the generation from the
-/// context's first token and leaves the context at the position it reports. A client that left during the prefill gets
-/// no generation: the job ends as `Outcome::Cancelled` with the context holding what was fed. Errors are the guard's
-/// refusal (a 400) and an engine failure (a 500, after which the cache is empty).
+/// `fit` is `Prompt::fit` and its answer is the budget `decode(ctx, first, budget, sink)` gets; `decode` leaves the
+/// context at the position it reports. A client that left during the prefill gets no generation
+/// (`Outcome::Cancelled`). Errors are the guard's refusal (a 400) and an engine failure (a 500, after which the cache
+/// is empty).
 pub fn run_job<C: EngineContext>(
     cache: &mut PrefixCache<C::Snapshot>,
     ctx: &mut C,
@@ -465,8 +457,7 @@ pub fn run_job<C: EngineContext>(
 fn cancelled_in_prefill<S: SnapshotInfo>(cache: &PrefixCache<S>, prefix: PrefixReport, prompt_secs: f64, n_prompt: usize) -> JobEnd {
     let held = cache.committed().len();
     let report = DecodeReport { prompt_secs, decode_tokens: 0, decode_secs: 0.0, peak_ctx: held, finish: FinishReason::Length, malformed_calls: 0 };
-    // What the context already held and this request reused: a prefill cancelled halfway holds fewer tokens than the
-    // prompt, so `n_prompt - prefilled` would count tokens that were neither held nor fed.
+    // Not `n_prompt - prefilled`: a prefill cancelled halfway holds fewer tokens than the prompt.
     let summary = GenSummary { finish: FinishReason::Length, prompt_tokens: n_prompt, completion_tokens: 0, cached_tokens: prefix.cached_after_cancel(held) };
     JobEnd { summary, outcome: Outcome::Cancelled, prefix, report }
 }
@@ -580,7 +571,6 @@ impl EngineContext for EngineCtx {
         let mut sess = Session::resume(&self.eng, self.tokenizer(), from);
         let done = sess.prefill_until(toks, cancelled);
         self.n_past = sess.n_past;
-        // The logits are those of the last position of the last chunk: there only when every token was fed.
         self.logits_at = done.next.map(|_| self.n_past);
         Ok(done.fed)
     }
@@ -787,8 +777,7 @@ impl EngineApi for RealEngine {
             let mut sess = Session::resume(eng, tk, ctx.n_past);
             let bytes = |t: u32| tk.decode_bytes(t);
             let mut tap = TurnTap::new(self.specials, sink, &bytes);
-            // `first` is the greedy token; sampled mode draws its own first token from the live logits inside
-            // `generate`. `max_tokens` counts thinking tokens, and `generate` always emits one token, so the floor is 1.
+            // `generate` always emits one token, so the floor is 1.
             let sampled = sess.generate(first, budget.max(1), &mut sampler, |t| tap.on_token(t));
             let (n_past, decode_secs) = (sess.n_past, sess.stats.gen_time.as_secs_f64());
             let cancelled = tap.was_cancelled();

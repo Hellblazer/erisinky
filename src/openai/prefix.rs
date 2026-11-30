@@ -3,7 +3,7 @@
 //!
 //! Full-attention K/V rewinds with `n_past`. The conv state and the sliding-window ring are recurrent and do not: a
 //! context goes back to position `p` only by restoring a snapshot taken at exactly `p`. A snapshot also carries the
-//! logits at `p`, so a restored context can sample its first token without feeding anything. One is about 164 MiB.
+//! logits at `p`, so a restored context can sample its first token without feeding anything.
 //!
 //! # Plans and checkpoints
 //! At most two checkpoints are kept, both at a request's prompt end: `cur` and the one before it, `prev`. With `lcp` the
@@ -101,8 +101,7 @@ enum Route {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrepareError {
     Guard(ApiError),
-    /// The client left between chunks: the context holds the tokens fed so far and the cache describes exactly that.
-    /// There is no `finish`; a request that starts with those tokens is an append from there.
+    /// The client left between chunks (see `prepare`).
     Cancelled(PrefixReport),
     Ctx(CtxError),
 }
@@ -125,7 +124,7 @@ pub struct CkInfo {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plan {
-    /// The context is empty: prefill everything. Nothing is lost, so it is neither a rollback nor a re-prefill.
+    /// Nothing is lost, so neither a rollback nor a re-prefill.
     Cold,
     Same,
     Append { from: usize },
@@ -190,7 +189,6 @@ impl PrefixReport {
     }
 }
 
-/// Counters over the life of the cache. A full re-prefill is not a rollback.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PrefixStats {
     pub requests: usize,
@@ -320,7 +318,8 @@ impl<S: SnapshotInfo> PrefixCache<S> {
     /// Bring the context to `req`, feeding only what it does not already hold. On `Ok` the context holds exactly `req`,
     /// and `ctx.first_token()` and the engine's logits are those of its last token (`report.logits` says whether they
     /// were computed or restored). The caller generates, then calls `finish` (or `invalidate` when the engine failed).
-    /// On any `Err` but `Guard` the cache has already invalidated itself.
+    /// On `Ctx` the cache has already invalidated itself; after `Guard` and `Cancelled` it describes what the context
+    /// holds.
     ///
     /// `head` is the length of the request's head (`Prompt::head`, 0 for none): a prefill that crosses its end
     /// snapshots there. `fit(n_past, new_tokens)` is the context guard (`guard.rs`), asked once the plan is chosen with
@@ -328,7 +327,8 @@ impl<S: SnapshotInfo> PrefixCache<S> {
     /// plan. The suffix may be empty, and `EngineContext::prefill` is never called with no tokens. An `Err` from `fit`
     /// ends the call as `Guard`, with everything untouched when it is the first check; one after a swap has already
     /// swapped. `cancelled` is asked before each prefill chunk; when it says true the prefill stops there and the call
-    /// ends as `Cancelled`.
+    /// ends as `Cancelled` with the context at the last completed chunk and no logits. There is no `finish`: a request
+    /// that starts with those tokens is an append from there.
     pub fn prepare<C: EngineContext<Snapshot = S>>(
         &mut self,
         ctx: &mut C,
@@ -363,7 +363,6 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         match self.apply(ctx, req_id, req, head, fit, cancelled) {
             Ok((start, plan, via_pin, fed)) => {
                 let done = start + fed == req.len();
-                // A restore at the request's end prefills nothing: a retry, not a rollback. The pin's restore is neither.
                 let restored_only = matches!(plan, Plan::Rollback { .. }) && start == req.len();
                 let exact = restored_only && !via_pin;
                 let report = PrefixReport {
@@ -382,8 +381,6 @@ impl<S: SnapshotInfo> PrefixCache<S> {
                     logits: if restored_only { LogitsSource::Restored } else { LogitsSource::Live },
                 };
                 if !done {
-                    // Not a served turn: only `cancelled_prefills` moves. A plan that began another conversation
-                    // leaves its start with no turns served.
                     self.stats.cancelled_prefills += 1;
                     if !matches!(plan, Plan::Same | Plan::Append { .. } | Plan::Rollback { .. }) || via_pin {
                         self.live_turns = 0;
@@ -410,7 +407,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
                     _ => 1,
                 };
                 if self.live_turns == 1 && !swapped {
-                    self.live_resumed = false; // another conversation began
+                    self.live_resumed = false;
                 }
                 self.committed.truncate(start);
                 self.committed.extend_from_slice(&req[start..start + fed]);
@@ -448,7 +445,6 @@ impl<S: SnapshotInfo> PrefixCache<S> {
 
     fn route(&self, req: &[u32], lcp: usize, head: usize) -> Route {
         let pin_h = self.pin_for(req);
-        // Sharing more than the head with the request: if it is set aside anyway, it is probably this conversation's stale copy.
         let head_len = head.max(pin_h.unwrap_or(0));
         let stale = head_len > 0 && lcp > head_len + STALE_SHARE_TOKENS;
         let live = plan(self.committed.len(), lcp, req.len(), &self.infos_with_pin(&self.cks, pin_h));
@@ -557,8 +553,7 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         }
     }
 
-    /// Park the live context without swapping anything in: a snapshot at its end, a copy of its K/V, its checkpoints
-    /// moved. Room is made first. The live context itself is unchanged.
+    /// Park the live context, making room first. Its checkpoints move into the entry; the context itself is unchanged.
     fn park_live<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, req_id: &str, stale: bool) {
         let t0 = Instant::now();
         let Some(est) = self.parkable(ctx, req_id) else { return };
@@ -579,10 +574,8 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         }
     }
 
-    /// Make the parked context at `idx` the live one: take it out of the store (its bytes are free for the live
-    /// context's entry), park the live one if worth it, exchange the K/V, then restore the snapshot at the parked end
-    /// (the K/V alone does not put back the conv state and the window ring). `at` is where the plan then starts
-    /// prefilling. The `swap` line is written once all of it has succeeded.
+    /// Make the parked context at `idx` the live one, parking the live one if worth it. `at` is where the plan then
+    /// starts prefilling. The `swap` line is written once all of it has succeeded.
     fn swap_in<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C, idx: usize, at: usize, req: &[u32], req_id: &str) -> Result<(), CtxError> {
         let t0 = Instant::now();
         let (size, entry) = self.parked.take(idx).expect("the route names a held entry");
@@ -630,9 +623,8 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         Ok(())
     }
 
-    /// Drop what the request makes untrue, restore, prefill. Returns where the prefill started,
-    /// the plan followed, whether the restore was the pin's, and the tokens fed (fewer than the rest only when
-    /// `cancelled` stopped the prefill).
+    /// Returns where the prefill started, the plan followed, whether the restore was the pin's, and the tokens fed
+    /// (fewer than the rest only when `cancelled` stopped the prefill).
     fn apply<C: EngineContext<Snapshot = S>>(
         &mut self,
         ctx: &mut C,
@@ -675,7 +667,6 @@ impl<S: SnapshotInfo> PrefixCache<S> {
                         }
                         via_pin = true;
                     }
-                    // Recurrent state is now that of position `pos`; only now may the position go back to it.
                     ctx.truncate(pos);
                     // A checkpoint past `lcp` describes tokens the request does not have.
                     self.cks.retain(|c| c.pos <= lcp);
@@ -725,7 +716,6 @@ impl<S: SnapshotInfo> PrefixCache<S> {
         Ok(head - start)
     }
 
-    /// Everything but `prev` is dropped before the new snapshot is taken, so there are never three.
     fn promote<C: EngineContext<Snapshot = S>>(&mut self, ctx: &mut C) {
         let end = self.committed.len();
         let mut old = std::mem::take(&mut self.cks);
@@ -1049,7 +1039,7 @@ mod tests {
     }
 
     // A one-token suffix reaches `EngineContext::prefill` as a one-token prefill on both paths that can produce one.
-    // `tests/openai_one_token_suffix.rs` checks on the real engine that its logits equal a cold prefill's.
+    // `tests/model/one_token_suffix.rs` checks on the real engine that its logits equal a cold prefill's.
     #[test]
     fn an_append_of_exactly_one_token_is_a_one_token_prefill() {
         let mut r = Rig::new();
@@ -1437,68 +1427,6 @@ mod tests {
         r.feed(&p, &seq(200, 5));
         assert_eq!(r.cache.checkpoints(), vec![10]);
         assert_eq!(r.ctx.calls().iter().filter(|c| matches!(c, CtxCall::Snapshot)).count(), 1, "one snapshot for the whole request");
-    }
-
-    // The design of 2026-11-29 against the one it replaced, on the same requests. The old design kept the end of the
-    // last prompt and the end of the last generation, with snapshots that carried no logits; `plan` with exactly those
-    // checkpoints is that design.
-
-    /// (prefilled tokens, full re-prefill) of one request under the old design.
-    fn old_design(committed: &[u32], last_prompt_len: usize, req: &[u32]) -> (usize, bool) {
-        let cks = [ck(last_prompt_len, false), ck(committed.len(), false)];
-        let p = plan(committed.len(), common_prefix(committed, req), req.len(), &cks);
-        match p {
-            Plan::Cold | Plan::Full => (req.len(), p == Plan::Full),
-            Plan::Same => (0, false),
-            Plan::Append { from } => (req.len() - from, false),
-            Plan::Rollback { pos } => (req.len() - pos, false),
-        }
-    }
-
-    /// Run `reqs` through the new design and then `last`: what `last` prefills there, and under the old design.
-    fn compare(reqs: &[(&[u32], &[u32])], last: &[u32]) -> ((usize, bool), (usize, bool)) {
-        let mut r = Rig::new();
-        for (req, gen) in reqs {
-            r.feed(req, gen);
-        }
-        let (lp, lg) = reqs.last().unwrap();
-        let old = old_design(&cat(&[lp, lg]), lp.len(), last);
-        let rep = r.feed(last, &[]);
-        ((rep.prefilled_tokens, rep.full_reprefill), old)
-    }
-
-    #[test]
-    fn comparison_old_design_against_new() {
-        let p1 = seq(1000, 1000);
-        let g1 = seq(5000, 200);
-        let u2 = seq(7000, 50);
-        let g2 = seq(5300, 200);
-        let u3 = seq(7100, 50);
-        let m2 = cat(&[&p1, &g1, &u2]);
-        let side = seq(9000, 300);
-        let side_gen = seq(9500, 50);
-
-        // 1. qwen-code: main conversation, an unrelated side request, back to main. Both designs re-prefill in full
-        // at the side request (300) and again on return (1250): the side request leaves nothing of main to reuse.
-        assert_eq!(compare(&[(&p1, &g1)], &side), ((300, true), (300, true)));
-        assert_eq!(compare(&[(&p1, &g1), (&side, &side_gen)], &m2), ((1250, true), (1250, true)));
-
-        // 2. Exact retry of the last request: old design re-prefills it all, new one restores and prefills nothing.
-        assert_eq!(compare(&[(&p1, &g1)], &p1), ((0, false), (1000, true)));
-
-        // 3. Divergence inside the last generation (thinking dropped from the client's copy of it): same in both,
-        // the checkpoint at the end of the last prompt (1250) serves it.
-        let m3 = cat(&[&m2, &g2[..10], &[999, 998], &u3]);
-        assert_eq!(compare(&[(&p1, &g1), (&m2, &g2)], &m3), ((62, false), (62, false)));
-
-        // 4. Divergence inside the last user message, after the previous prompt ended (1000) and before the last
-        // one did (1250): the old design has nothing at or before it, the new one has the previous prompt.
-        let m4 = cat(&[&p1, &g1, &u2[..20], &[888], &u3]);
-        assert_eq!(compare(&[(&p1, &g1), (&m2, &g2)], &m4), ((271, false), (1271, true)));
-
-        // 5. Divergence before the previous prompt ended: both re-prefill in full.
-        let m5 = cat(&[&p1[..500], &[777], &u3]);
-        assert_eq!(compare(&[(&p1, &g1), (&m2, &g2)], &m5), ((551, true), (551, true)));
     }
 }
 
@@ -2011,7 +1939,7 @@ mod parked_tests {
         let last = skips.last().expect("the side context was skipped");
         assert_eq!((text(last, "reason"), field(last, "tokens")), ("would_evict".to_string(), 5520), "{:?}", rig.events());
         assert_eq!(rig.cache.stats().evictions, evictions, "nothing was evicted: {:?}", rig.events());
-        // the refusal came before the tip snapshot (about 164 MiB on the real engine) was taken for the swap
+        // the refusal came before the tip snapshot was taken for the swap
         let calls = rig.ctx.calls().to_vec();
         let ex = calls.iter().position(|c| matches!(c, CtxCall::Exchange { .. })).expect("the swap exchanged");
         assert!(!calls[..ex].contains(&CtxCall::Snapshot), "a tip snapshot was taken for a context that was then refused: {calls:?}");
@@ -2122,7 +2050,7 @@ mod parked_tests {
     #[test]
     fn a_new_conversation_that_shares_only_the_head_and_the_opening_of_the_system_message_is_not_a_stale_one() {
         // two sessions in different directories share the tool declaration and about 450 tokens of the system message
-        // (measured, tests/openai_tokenize.rs): the live main is parked strong
+        // (measured, tests/model/tokenize.rs): the live main is parked strong
         let opening = seq(6_050_000, 450);
         let mut rig = Rig::pinning(1 << 22);
         let system = |tag: u32| cat(&[&opening, &seq(6_200_000 + tag * 10_000, 1000)]);

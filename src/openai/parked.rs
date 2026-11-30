@@ -5,20 +5,17 @@
 //!
 //! An entry costs its K/V bytes, its token list and every snapshot. The LRU keeps the sum at or under `cap`: `insert`
 //! refuses an entry that would pass it, and the caller makes room first by evicting. An entry's place in the order is
-//! when its conversation last gave up the live slot; a swap-in is not a use of the rest. Weak entries (rules in
-//! `prefix.rs`) go first when room is needed.
+//! when its conversation last gave up the live slot; a swap-in is not a use of the rest.
 
 use super::engine_api::{KvCopy, SnapshotInfo};
 use std::collections::VecDeque;
 
-/// A context shorter than this is not parked: it holds three snapshots of about 164 MiB however short it is, which is
-/// more of the cap than the few seconds of prefill it saves.
+/// A context shorter than this is not parked: its snapshots cost more of the cap than the prefill they save.
 pub const MIN_PARK_TOKENS: usize = 2048;
 
 /// A context that shares more than this many tokens with a request beyond its head, and is still not the context the
 /// request is served from, is probably a stale copy of the request's own conversation (its early history was
-/// rewritten, as by a compression). Two sessions share about 450 tokens past the tool declaration; a rewritten
-/// session keeps its whole system message, about 3,500.
+/// rewritten, as by a compression). Two different sessions share only the opening of the system message.
 pub const STALE_SHARE_TOKENS: usize = 1024;
 
 /// Bytes a token takes in a parked context's token list.
@@ -37,10 +34,9 @@ pub struct Parked<S> {
     pub cks: Vec<Checkpoint<S>>,
     /// Requests the conversation had been served when it was parked.
     pub turns: usize,
-    /// The conversation had been swapped in at least once: it has been seen to alternate with another.
+    /// Swapped in from the store at least once.
     pub resumed: bool,
-    /// Served once (a side request) or the likely stale copy of the live conversation. Evicted before any other, and
-    /// never evicts a strong one.
+    /// Evicted before any strong entry (rules in the module doc of `prefix.rs`).
     pub weak: bool,
 }
 

@@ -8,9 +8,6 @@
 //! A request fits when `n_past + new_tokens + max(max_tokens, 1) <= max_ctx`: the prompt plus `max_tokens` may fill
 //! the context exactly and one more token is refused (OpenAI's rule). The floor of 1 is deliberate: prefill returns one
 //! sampled token even for `max_tokens = 0`.
-//!
-//! A request that names no budget gets `min(default_max_tokens, room)` with `room = max_ctx - prompt`, and only a
-//! prompt with no room for one token is refused. A named budget is never clamped (`Prompt::clamp`).
 
 use super::request::{ApiError, ChatRequest};
 
@@ -21,8 +18,8 @@ pub struct Prompt {
     pub ids: Vec<u32>,
     /// The request's `max_tokens` when it named one; otherwise `min(server default, room left after the prompt)`.
     pub max_tokens: usize,
-    /// True when the client named no budget: `fit` may lower `max_tokens` to the room left. A named one is checked as
-    /// it stands and never lowered.
+    /// True when the client named no budget: `fit` lowers `max_tokens` to the room left and refuses only a prompt with
+    /// no room for one token. A named budget is checked as it stands and never lowered.
     pub clamp: bool,
     /// How many of the first `ids` are the head of the prompt, the tool declaration every conversation of a client
     /// shares; 0 for none. The prefix cache pins a snapshot at its end.
@@ -48,10 +45,9 @@ impl Prompt {
         self
     }
 
-    /// The engine's check, right before prefill: `n_past` tokens are in the context once prefix reuse has applied its
-    /// plan and `new_tokens` more, the suffix after it, are about to be fed. The suffix may be empty; the first token
-    /// still has to fit. Returns the budget to generate under: a named one unchanged or refused (`check_fit`), a defaulted one
-    /// lowered to the room left and refused only when there is none.
+    /// The engine's check, right before prefill: the context is at `n_past` once prefix reuse has applied its plan and
+    /// `new_tokens`, the suffix after it, are about to be fed. The suffix may be empty; the first token still has to
+    /// fit. Returns the budget to generate under.
     pub fn fit(&self, n_past: usize, new_tokens: usize, max_ctx: usize) -> Result<usize, ApiError> {
         if !self.clamp {
             return check_fit(n_past, new_tokens, self.max_tokens, max_ctx).map(|()| self.max_tokens);
