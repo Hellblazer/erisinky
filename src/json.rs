@@ -282,9 +282,13 @@ fn parse_jval(b: &[u8], i: &mut usize, depth: usize) -> Result<JVal, String> {
                 *i += 1;
             }
             let s = std::str::from_utf8(&b[start..*i]).map_err(|e| e.to_string())?;
-            // JSON allows no leading '+' and no leading zero on the integer part ("007", "-01"); Rust's float parser does
+            // JSON allows no leading '+', no leading zero on the integer part ("007", "-01") and a digit on each side of the
+            // '.' (".5", "1."); Rust's float parser accepts all of them
             let int_part = s.strip_prefix('-').unwrap_or(s);
-            if int_part.starts_with('+') || (int_part.len() > 1 && int_part.starts_with('0') && int_part.as_bytes()[1].is_ascii_digit()) {
+            let int_digits = int_part.bytes().take_while(u8::is_ascii_digit).count();
+            let after_int = &int_part[int_digits..];
+            let frac_empty = after_int.strip_prefix('.').is_some_and(|f| !f.bytes().next().is_some_and(|c| c.is_ascii_digit()));
+            if int_digits == 0 || (int_digits > 1 && int_part.starts_with('0')) || frac_empty {
                 return Err(format!("bad number '{s}'"));
             }
             let n: f64 = s.parse().map_err(|_| format!("bad number '{s}'"))?;
@@ -437,11 +441,11 @@ mod tests {
     }
 
     #[test]
-    fn a_leading_plus_or_leading_zero_is_not_json() {
-        for bad in ["+1", "007", "-01", "00", "[1, 01]", "{\"a\": +1}", "-007.5", "+1e3"] {
+    fn a_leading_plus_a_leading_zero_or_an_empty_integer_or_fraction_is_not_json() {
+        for bad in ["+1", "007", "-01", "00", "[1, 01]", "{\"a\": +1}", "-007.5", "+1e3", ".5", "1.", "-.5", "-", "1.e3", "[1., 2]"] {
             assert!(parse_json(bad).is_err(), "{bad} parsed");
         }
-        for good in ["0", "-0", "0.5", "-0.5", "10", "0e1", "1E+2", "1e-2", "100"] {
+        for good in ["0", "-0", "0.5", "-0.5", "10", "0e1", "1E+2", "1e-2", "100", "1.5e3", "0.0"] {
             assert!(parse_json(good).is_ok(), "{good} was refused");
         }
     }

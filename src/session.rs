@@ -51,9 +51,9 @@ impl<'a> Session<'a> {
         self.prefill_until(toks, &|| false).next.expect("an uncancellable prefill feeds every token")
     }
 
-    /// `prefill` that asks `cancelled` before each chunk (`Engine::chunk` tokens) and stops when it says true. One chunk stays in flight while the next is encoded, and what is committed is always waited for, so what
-    /// has been fed is exactly the chunks that completed: the context is left at that position (`n_past`), valid and with
-    /// no logits (the logits are those of the last position of the last chunk, which was not fed). A pending sampled
+    /// `prefill` that asks `cancelled` before each chunk (`Engine::chunk` tokens) and stops when it says true. One chunk stays
+    /// in flight while the next is encoded, and what is committed is always waited for, so what has been fed is exactly the
+    /// chunks that completed: the context is left at that position (`n_past`), valid and with no logits (the logits are those of the last position of the last chunk, which was not fed). A pending sampled
     /// token travels in the first chunk, so that chunk is never cancelled in front of (it is a one-token prefix of a
     /// generation, not a prompt); every later chunk is asked.
     pub fn prefill_until(&mut self, toks: &[u32], cancelled: &dyn Fn() -> bool) -> Prefilled {
@@ -130,7 +130,9 @@ impl<'a> Session<'a> {
                     }
                     let (pos, cb) = inflight.pop_front().unwrap();
                     eng.wait_step(&cb);
-                    abort_on_nan(eng.logits());     // the GPU argmax skips NaN, so a faulty row would still yield a token
+                    // the GPU argmax skips NaN, so a faulty row would still yield a token. The next step is in flight and may be
+                    // overwriting the row, so this can read part of its logits: benign, a NaN in either row is a fault.
+                    abort_on_nan(eng.logits());
                     self.n_past = pos + 1;
                     tok = eng.token_at(pos + 1);
                     n += 1;

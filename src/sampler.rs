@@ -15,8 +15,8 @@ const FINITE: f32 = 1e30;
 
 /// A top-k as a client or a flag gives it, held to `cap` (the most candidates the consumer keeps; `usize::MAX` for one
 /// with no limit): 0 turns the cut off, as in llama.cpp, which is every candidate the consumer keeps, so `cap`; anything
-/// else is held to `1..=cap`. Every reader of a top-k flag or request field (`serve-openai`, `run` / `chat`, the batch
-/// modes, multistream, the persona and web-UI servers) goes through here, so one value means one thing on all of them.
+/// else is held to `1..=cap`. Every reader of a top-k flag or request field goes through here, so one value means one thing
+/// everywhere.
 /// `Sampler::new` itself takes the cut already resolved (it clamps 0 to 1).
 pub fn top_k_capped(flag: u64, cap: usize) -> usize {
     let k = if flag == 0 { usize::MAX } else { usize::try_from(flag).unwrap_or(usize::MAX) };

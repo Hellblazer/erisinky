@@ -2041,7 +2041,7 @@ impl Engine {
         // INK_OLD_MIXB (dev A/B) sends prefill jobs to the decode-layout `k_mix` instead of the batch kernels. `k_mix` does not
         // write the fp16 outputs the tensor path reads, so it is honoured only with INK_NO_HGEMM (or INK_NO_TENSOR) set, where
         // no job carries them; otherwise it is ignored.
-        let old_mixb = std::env::var("INK_OLD_MIXB").is_ok() && !self.hgemm;
+        let old_mixb = batch && !self.hgemm && std::env::var("INK_OLD_MIXB").is_ok();
         if batch && !old_mixb {
             // independent jobs run concurrently (no barrier between them)
             for j in jobs {

@@ -2841,12 +2841,8 @@ impl<'a> Kv256kPool<'a> {
         self.load_session_impl(sess, n_toks, next_tok, false)
     }
 
-    /// `load_session_from_engine` that returns a GPU failure instead of aborting.
-    ///
-    /// `sess.pos` and `sess.next_tok` stay unchanged on `Err`; pins taken here are released. A poisoned or radix-attached
-    /// session, or an exhausted CS slot pool, is refused before anything is written and leaves `sess` as it was. Any `Err`
-    /// once the CS slot has been overwritten poisons `sess`; `reset_session` frees what the partial load attached. Summary
-    /// pages are claimed all or nothing, and a repeated load reuses the ones already recorded.
+    /// Returns a GPU failure instead of aborting (failure contract: see above `wait_for`). `sess.pos` and `sess.next_tok`
+    /// stay unchanged on `Err`.
     pub fn load_session_from_engine_checked(&mut self, sess: &mut Kv256kSession, n_toks: usize, next_tok: u32) -> Result<(), String> {
         self.load_session_impl(sess, n_toks, next_tok, true)
     }
@@ -3126,13 +3122,8 @@ impl<'a> Kv256kPool<'a> {
         self.append_fp16_impl(sess, src_pos0, n_toks, swa_src_first_pos, swa_nkeys, load_cs, false)
     }
 
-    /// `append_fp16_kv_from_engine` that returns a GPU failure instead of aborting.
-    ///
-    /// `sess.pos` stays unchanged on `Err` and the pins taken here are released. A poisoned session, a full context
-    /// (`n_toks` reaching `max_ctx`) or an exhausted CS slot pool is refused before anything is written and does not change
-    /// the poison. Any later `Err` poisons `sess`: the call may already have attached a CS slot and pages and written the CS
-    /// slot, the SWA rings and the page holding `start_pos`. What it attached stays attached; `reset_session(sess)` frees it
-    /// and clears the poison. Summary pages are claimed all or nothing.
+    /// Returns a GPU failure instead of aborting (failure contract: see above `wait_for`). `sess.pos` stays unchanged on
+    /// `Err`. Poisoning is conservative: any `Err` after the CS slot is attached poisons, even one that wrote nothing yet.
     pub fn append_fp16_kv_from_engine_checked(
         &mut self,
         sess: &mut Kv256kSession,
@@ -3829,11 +3820,8 @@ impl<'a> Kv256kPool<'a> {
         self.prefill_append_impl(sess, toks, chunk_size, false)
     }
 
-    /// `prefill_append_chunked` that returns a GPU failure instead of aborting.
-    ///
-    /// On `Err`, `sess.pos` is the end of the last chunk that completed and pins and the summary page being written are
-    /// released. A failed chunk, or a failed summary after a chunk's buffer completed, poisons `sess`. A poisoned session, a
-    /// context that is too long and an exhausted pool while setting up are refused before any chunk ran and change no poison.
+    /// Returns a GPU failure instead of aborting (failure contract: see above `wait_for`). On `Err`, `sess.pos` is the end of
+    /// the last chunk that completed.
     pub fn prefill_append_chunked_checked(
         &mut self,
         sess: &mut Kv256kSession,
@@ -5012,11 +5000,7 @@ impl<'a> Kv256kPool<'a> {
     /// Upload metadata for a batch of active 256K sessions and encode ONE complete 48-layer sparse-WHT decode step
     /// (6-class MoE + FP16 CS + Tiered SWA + DC-mean + WHT-2bit-sketch/Quest + WHT-K3V2/KV4/KV2 sparse attention + fused argmax).
     ///
-    /// This only encodes: it commits and waits for nothing, so it has no checked form. The caller commits the returned buffer,
-    /// waits it and releases the returned pins with `unpin_pids`; a caller that waits with a `Result` must poison every session
-    /// of the batch on failure (`step_one_checked` does this for one session). On `Err` (a poisoned session in the batch, or a
-    /// hot-page allocation that fails while pinning) the pins taken so far are released, nothing was written and no session is
-    /// poisoned; session pages may already be attached.
+    /// This only encodes; a caller that waits the returned buffer with a `Result` must poison the batch's sessions on failure.
     pub fn upload_and_encode_decode_step(
         &mut self, sessions: &mut [Kv256kSession], meta_idx: usize, tok_in_idx: usize, tok_out_idx: usize, skip: u32,
     ) -> Result<(CmdBuf, Vec<u32>), String> {
@@ -5030,11 +5014,8 @@ impl<'a> Kv256kPool<'a> {
         self.step_single_logits_impl(sess, false)
     }
 
-    /// `step_single_logits` that returns a GPU failure instead of aborting.
-    ///
-    /// On `Err`: a failure while encoding (pool exhausted while pinning) leaves `pos` and the poison unchanged and releases the
-    /// pins. A failed step or logits-slice buffer poisons `sess` and does not advance `pos`. A failed page summary after the
-    /// step poisons `sess` with `pos` advanced (the token is in) and the summary page freed.
+    /// Returns a GPU failure instead of aborting (failure contract: see above `wait_for`). `pos` is not advanced on `Err`,
+    /// except after a failed page summary, where the token is in and `pos` has advanced.
     pub fn step_single_logits_checked(&mut self, sess: &mut Kv256kSession) -> Result<Vec<f32>, String> {
         self.step_single_logits_impl(sess, true)
     }
@@ -5107,8 +5088,8 @@ impl<'a> Kv256kPool<'a> {
         self.step_one_impl(sess, tok_in, compute_argmax, false)
     }
 
-    /// `step_one` that returns a GPU failure instead of aborting. Same `Err` contract as `step_single_logits_checked`;
-    /// `sess.next_tok` is already `tok_in` when encoding fails.
+    /// Returns a GPU failure instead of aborting; `pos` as for `step_single_logits_checked`. `sess.next_tok` is already
+    /// `tok_in` when encoding fails.
     pub fn step_one_checked(&mut self, sess: &mut Kv256kSession, tok_in: u32, compute_argmax: bool) -> Result<u32, String> {
         self.step_one_impl(sess, tok_in, compute_argmax, true)
     }
