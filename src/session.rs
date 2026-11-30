@@ -23,6 +23,15 @@ pub struct Stats { pub prompt_tokens: usize, pub prompt_time: Duration, pub gen_
                    /// largest activation buffer (decode arena + prefill arena) any prefill needed, bytes
                    pub peak_scratch: usize }
 
+/// What `Session::prefill_until` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Prefilled {
+    /// How many of the `toks` given were fed; a pending sampled token that went in front of them is not counted.
+    pub fed: usize,
+    /// The greedy next token (argmax of the last position), present only when every token was fed.
+    pub next: Option<u32>,
+}
+
 impl<'a> Session<'a> {
     pub fn new(eng: &'a Engine, tk: &'a Tokenizer) -> Session<'a> {
         eng.reset();
@@ -39,16 +48,16 @@ impl<'a> Session<'a> {
     /// Feed `toks` (preceded by any pending sampled token) through the model in prefill chunks.
     /// Returns the greedy next token (argmax of the last position); logits stay available in the engine.
     pub fn prefill(&mut self, toks: &[u32]) -> u32 {
-        self.prefill_until(toks, &|| false).0
+        self.prefill_until(toks, &|| false).next.expect("an uncancellable prefill feeds every token")
     }
 
     /// `prefill` that asks `cancelled` before each chunk (`Engine::chunk` tokens) and stops when it says true (bead
     /// ri8y). One chunk stays in flight while the next is encoded, and what is committed is always waited for, so what
-    /// has been fed is exactly the chunks that completed: the context is left at that position (`n_past`), valid and with no logits (the logits are those
-    /// of the last position of the last chunk, which was not fed). Returns the greedy next token and how many of
-    /// `toks` were fed; the token is meaningful only when all of them were. A pending sampled token is fed first and
-    /// never cancelled in front of (it is a one-token prefix of a generation, not a prompt).
-    pub fn prefill_until(&mut self, toks: &[u32], cancelled: &dyn Fn() -> bool) -> (u32, usize) {
+    /// has been fed is exactly the chunks that completed: the context is left at that position (`n_past`), valid and with
+    /// no logits (the logits are those of the last position of the last chunk, which was not fed). A pending sampled
+    /// token travels in the first chunk, so that chunk is never cancelled in front of (it is a one-token prefix of a
+    /// generation, not a prompt); every later chunk is asked.
+    pub fn prefill_until(&mut self, toks: &[u32], cancelled: &dyn Fn() -> bool) -> Prefilled {
         let pending = self.pending.take();
         let mut all: Vec<u32> = pending.into_iter().collect();
         all.extend_from_slice(toks);
@@ -67,7 +76,7 @@ impl<'a> Session<'a> {
         let mut p0 = start;
         let mut inflight: VecDeque<CmdBuf> = VecDeque::new();
         while p0 < end {
-            if pending.is_none() && cancelled() {
+            if !(p0 == start && pending.is_some()) && cancelled() {
                 break;
             }
             let t = (end - p0).min(self.eng.chunk);
@@ -84,7 +93,8 @@ impl<'a> Session<'a> {
         self.n_past = p0;
         self.stats.prompt_tokens += p0 - start;
         self.stats.prompt_time += t0.elapsed();
-        (if p0 == end { self.eng.token_at(end) } else { 0 }, p0 - start)
+        let fed = p0 - start - usize::from(pending.is_some());
+        Prefilled { fed, next: (p0 == end).then(|| self.eng.token_at(end)) }
     }
 
     /// Generate up to `max` tokens after a prefill. `on_token` returns false to stop early.

@@ -1230,11 +1230,11 @@ impl EngineContext for EngineCtx {
         }
         self.logits_at = None;
         let mut sess = Session::resume(&self.eng, self.tokenizer(), from);
-        let (_, fed) = sess.prefill_until(toks, cancelled);
+        let done = sess.prefill_until(toks, cancelled);
         self.n_past = sess.n_past;
         // the logits are those of the last position of the last chunk: there only when every token was fed
-        self.logits_at = (fed == toks.len()).then_some(self.n_past);
-        Ok(fed)
+        self.logits_at = done.next.map(|_| self.n_past);
+        Ok(done.fed)
     }
 
     fn snapshot(&mut self) -> Result<RealSnapshot, CtxError> {
