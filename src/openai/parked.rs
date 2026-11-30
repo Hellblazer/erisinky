@@ -17,6 +17,14 @@
 //! under `cap` at all times: `insert` refuses an entry that would pass it, and the caller (`PrefixCache`) makes room
 //! first, by evicting the oldest. "Used" means parked: an entry's place in the order is when its conversation last
 //! gave up the live slot, and taking an entry out (a swap-in) is not a use of what is left.
+//!
+//! Weak entries (bead 2k83). qwen-code sends side requests (compression, a forked agent, a recap) that share nothing
+//! with the main conversation, and a client that rewrites its early history leaves a stale context behind. Parking
+//! them in plain LRU order would push a live main conversation out for a context that will not be resumed (a 60 to 90
+//! second re-prefill for the main). So an entry is weak when its conversation was served once or looks stale
+//! (`STALE_SHARE_TOKENS`): weak entries go first when room is needed, and a weak context is parked only if weak
+//! entries alone can make the room (`park_skip ... reason=would_evict` otherwise). A context served twice or more is
+//! strong, and the order among strong ones is the LRU as before.
 
 use super::engine_api::{KvCopy, SnapshotInfo};
 use std::collections::VecDeque;
@@ -25,6 +33,13 @@ use std::collections::VecDeque;
 /// it is, so a short one (the side requests of qwen-code, a title or a recap) would use about half a GiB of the cap to
 /// save under three seconds of prefill (2,048 tokens at 762 tok/s), and would push out a main conversation.
 pub const MIN_PARK_TOKENS: usize = 2048;
+
+/// A context that shares more than this many tokens with a request beyond the head of the prompt, and is still not the
+/// context the request is served from, is probably a stale version of the request's own conversation (its early
+/// history was rewritten, as by a compression), not another conversation. Measured on the captured qwen-code
+/// sessions: two sessions share about 450 tokens past the tool declaration (the opening of the system message); one
+/// session whose history was rewritten keeps its whole system message, about 3,500.
+pub const STALE_SHARE_TOKENS: usize = 1024;
 
 /// Bytes a token takes in a parked context's token list.
 pub const TOKEN_BYTES: usize = std::mem::size_of::<u32>();
@@ -42,6 +57,13 @@ pub struct Parked<S> {
     pub tip: S,
     /// Ascending by position, as `PrefixCache` holds them.
     pub cks: Vec<Checkpoint<S>>,
+    /// How many requests the conversation had been served when it was parked (1 for a context that was only ever
+    /// prefilled once).
+    pub turns: usize,
+    /// Parked on weak terms (bead 2k83): a context that was served once (a side request: a recap, a title, a
+    /// compression call) or that looks like the stale pre-rewrite version of the live conversation. A weak entry is
+    /// evicted before any other, and never evicts a strong one to get in.
+    pub weak: bool,
 }
 
 impl<S: SnapshotInfo> Parked<S> {
@@ -143,6 +165,8 @@ mod tests {
             kv: KvCopy::of_size(1, kv),
             tip: Sz(10),
             cks: (0..cks).map(|i| Checkpoint { pos: i, snap: Sz(10) }).collect(),
+            turns: 2,
+            weak: false,
         }
     }
 
