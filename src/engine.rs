@@ -2680,7 +2680,8 @@ impl Engine {
             self.tohalf_x(e, C_GATHER, sh(b.fh, E / 2), E, b.xgh, E, E, n * TOPK, Some(b.perm), true);
             e.barrier();
             let moe_lora = self.persona.borrow().as_ref().is_some_and(|p| p.has_moe_lora());
-            assert!(!(moe_lora && self.is_pair()), "persona MoE LoRA prefill (k_moe_sg_lora) has only the M5 quad epilogue; set INK_NO_HGEMM=1 on Apple7-9");
+            // unreachable through attach_persona (persona_prefill_support): kept as the invariant at the one kernel that needs it
+            assert!(!(moe_lora && self.is_pair()), "persona MoE LoRA prefill (k_moe_sg_lora) has only the M5 quad epilogue: a persona needs the M5 fp16 tensor prefill, and attach_persona refuses it on any other");
             // tiles in four widths, sized on the GPU by the routing kernel (indirect dispatch); classes run concurrently
             if self.skip.get() & (1 << C_GU) == 0 {
                 if moe_lora {
