@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="Install phlegethon and lethe to run Inkling 2 Mini on an Apple Silicon Mac.">
+<style>:root{padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}body{margin:0}img{max-width:100%}[hidden]{display:none!important}</style>
+<title>Inkling on your Mac</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,700&family=Inter:wght@400;600&family=JetBrains+Mono:wght@400&display=swap">
+<style>
+:root{color-scheme:light;--bg:#fbf8f3;--ink:#1d1b18;--mute:#5f5a52;--rule:#e6dfd3;--panel:#f2ece2;--fire:#d9480f;--water:#0b7285;--code:#f4efe7}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#15130f;--ink:#f1ece4;--mute:#a59d90;--rule:#2e2a24;--panel:#1f1c17;--fire:#ff7a3d;--water:#3bc9db;--code:#1f1c17;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#15130f;--ink:#f1ece4;--mute:#a59d90;--rule:#2e2a24;--panel:#1f1c17;--fire:#ff7a3d;--water:#3bc9db;--code:#1f1c17;color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.6 Inter,system-ui,sans-serif;margin:0;overflow-x:clip}
+a{color:var(--water)}
+.band{padding-block:clamp(24px,4vw,48px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1080px;margin:0 auto}
+section{border-top:1px solid var(--rule)}
+h1{font-family:Fraunces,Georgia,serif;font-weight:700;font-size:clamp(34px,5.5vw,54px);line-height:1.05;letter-spacing:-.02em;margin:0 0 14px}
+h2{font-family:Fraunces,Georgia,serif;font-size:28px;line-height:1.15;margin:0 0 12px;display:flex;gap:14px;align-items:baseline}
+h2 .n{font-family:Inter,sans-serif;font-size:15px;font-weight:600;color:var(--bg);background:var(--ink);border-radius:50%;width:30px;height:30px;display:inline-grid;place-items:center;flex:none;transform:translateY(-3px)}
+h3{font-size:17px;margin:20px 0 6px}
+p{margin:0 0 12px;max-width:66ch}
+.lede{font-size:18px}
+.top{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:40px;align-items:center}
+.fig{position:relative;height:300px}
+.fig>svg{position:absolute;inset:0;width:100%;height:100%}
+svg text{font-family:Inter,system-ui,sans-serif}
+pre{background:var(--code);border:1px solid var(--rule);padding:12px 16px;overflow-x:auto;font:13.5px/1.55 "JetBrains Mono",ui-monospace,monospace;margin:0 0 14px;border-radius:6px}
+code{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:.88em}
+:not(pre)>code{background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+.need{display:grid;grid-template-columns:repeat(auto-fit,minmax(13em,1fr));gap:12px;margin-top:6px}
+.need div{background:var(--panel);padding:12px 14px;border-radius:6px}
+.need b{display:block}
+.tools{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:32px}
+.tool{border-top:6px solid var(--c);padding-top:12px}
+ol,ul{padding-left:22px;margin:0 0 12px}
+li{margin-bottom:8px}
+.note{background:var(--panel);padding:12px 16px;border-radius:6px;margin-bottom:12px}
+footer{color:var(--mute);font-size:14px}
+@media(max-width:820px){.top,.tools{grid-template-columns:minmax(0,1fr)}.fig{height:260px}}
+</style>
+</head>
+<body>
+<header class="band"><div class="wrap">
+  <div class="top">
+    <div>
+      <h1>Inkling 2 Mini on your Mac</h1>
+      <p class="lede">Two command-line tools run Thinking Machines' Inkling 2 Mini on an Apple Silicon Mac. <b>phlegethon</b> runs the model: chat in the terminal, or a local server that other programs can call. <b>lethe</b> is a coding agent and document reader built on phlegethon. It saves what the model has read, so the next read of the same files takes less time.</p>
+    </div>
+    <div class="fig" id="fig" role="img" aria-label="One model file feeds two tools. phlegethon gives chat and a local server. lethe gives a coding agent, document search and saved caches."></div>
+  </div>
+</div></header>
+
+<section class="band"><div class="wrap">
+  <h2>What you need</h2>
+  <div class="need">
+    <div><b>A Mac with Apple Silicon</b>macOS 26 or later (Metal 4). lethe's <code>--sparse</code> memory needs an M5 chip.</div>
+    <div><b>About 18 GB of disk</b>The model file is 17.5 GB (16.3 GiB).</div>
+    <div><b>32 GB of memory or more</b>The model alone takes 16.3 GiB. The commands in step 3 use long contexts and need about 26 GB in total. A 24 GB Mac works with shorter contexts; see the note at the end.</div>
+  </div>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <h2><span class="n">1</span>Get the model</h2>
+  <p>Download <code>Inkling-2-Mini-Q4_K_M.gguf</code> (17.5 GB) from <a href="https://huggingface.co/lmstudio-community/Inkling-2-Mini-GGUF/tree/23c938b028945d4b0fa9f71fb603b5cd1a683e71">lmstudio-community/Inkling-2-Mini-GGUF</a>. Use this file. The server refuses a model file with a chat template (the prompt format) that it was not tested with. The SHA-256 of the file is <code style="overflow-wrap:anywhere">dac3702abcb5684cbcb1fbd148d94b2d531283be974630ac61964d194db483de</code>.</p>
+  <p>By default, both tools look for the model here:</p>
+<pre>~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf</pre>
+  <p>LM Studio's downloader puts the file there. If you keep the file somewhere else, add <code>-m /path/to/the.gguf</code> to each command.</p>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <h2><span class="n">2</span>Get the tools</h2>
+  <p>Each release has the program, a <code>SHA256SUMS</code> file and a <code>build-facts.json</code> file that records how it was built. Download the files from the release pages:</p>
+  <ul>
+    <li><a href="https://github.com/Hellblazer/phlegethon/releases/latest">phlegethon releases</a></li>
+    <li><a href="https://github.com/Hellblazer/lethe/releases/latest">lethe releases</a> (optional, for the agent)</li>
+  </ul>
+  <p>Put each release in its own folder, because both releases contain files with the same names. In each folder, check the program and allow it to run. Apple has not notarized the programs, so macOS blocks them until you remove the quarantine attribute that macOS adds to downloaded files.</p>
+<pre>shasum -a 256 -c SHA256SUMS                # must print: phlegethon: OK
+xattr -d com.apple.quarantine phlegethon
+chmod +x phlegethon
+sudo mkdir -p /usr/local/bin && sudo mv phlegethon /usr/local/bin/</pre>
+  <p>Do the same for <code>lethe</code> in its own folder.</p>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <h2><span class="n">3</span>Use them</h2>
+  <p>Each tool loads the model into memory, so run only one at a time.</p>
+  <div class="tools">
+    <div class="tool" style="--c:var(--fire)">
+      <h3>phlegethon</h3>
+<pre>phlegethon chat                          # talk to the model
+phlegethon run -p "Explain NoPE"         # one question, one answer
+phlegethon serve-openai -c 131072 --port 8086</pre>
+      <p><code>serve-openai</code> starts an OpenAI-compatible server on this Mac only (127.0.0.1). The model name is <code>inkling-2-mini</code>:</p>
+<pre>curl http://127.0.0.1:8086/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"model":"inkling-2-mini",
+       "messages":[{"role":"user","content":"Hello"}]}'</pre>
+      <p>Any tool that takes an OpenAI base URL can use <code>http://127.0.0.1:8086/v1</code>.</p>
+    </div>
+    <div class="tool" style="--c:var(--water)">
+      <h3>lethe</h3>
+<pre># coding agent on a repository (M5)
+lethe tui --dir ~/code/myrepo --sparse -c 262144 \
+  --pool-bits 4 --kv-bits 4 --effort 0.1
+
+# read-only search over a folder of documents (M5)
+lethe tui --dir ~/Documents/notes --sparse -c 262016 \
+  --pool-bits 4 --kv-bits 4 --notools
+
+# on an M1 to M4: the dense memory instead
+lethe tui --dir ~/code/myrepo --dense -c 128000 \
+  --kv-bits 4 --effort 0.1</pre>
+      <p>lethe saves what the model has read as <code>.ikv</code> files (saved model state) in a <code>.shadow-ikv/</code> folder, so reading the same files again takes less time. The agent runs shell commands in a sandbox that can reach only the folder you give it and has no network access. Type <code>/help</code> inside for commands.</p>
+    </div>
+  </div>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <h2>If something goes wrong</h2>
+  <ul>
+    <li><b>macOS says the program cannot be opened.</b> The quarantine attribute is still set. Run the <code>xattr</code> command from step 2.</li>
+    <li><b>Metal out of memory on a 24 GB Mac</b> (<code>Insufficient Memory ... code 8</code>). By default macOS lets the GPU use about 17.8 GiB, and the model alone takes 16.3 GiB. Raise the limit to 20 GB with <code>sudo sysctl iogpu.wired_limit_mb=20480</code> and use a context of 49152 tokens or less (<code>-c 49152</code>). We have run this setup on a 24 GB M5 Pro. <code>sudo sysctl iogpu.wired_limit_mb=0</code> or a restart sets the limit back.</li>
+    <li><b>It waits forever with no error</b>, and it was started by launchd or another background job, with the model on an external disk. Give the program Full Disk Access (System Settings, Privacy &amp; Security, Full Disk Access). macOS records the grant for that one path, so a moved copy needs a new grant.</li>
+    <li><b>The server refuses the model file.</b> The file is not the tested one. Use the file and revision from step 1.</li>
+  </ul>
+  <p>Measured speeds are on the <a href="https://hellblazer.github.io/phlegethon/perf/">performance page</a>. To build from source instead, see each repository's README: <a href="https://github.com/Hellblazer/phlegethon">phlegethon</a>, <a href="https://github.com/Hellblazer/lethe">lethe</a>.</p>
+</div></section>
+
+<footer class="band"><div class="wrap">
+  <p>phlegethon and lethe are forks of Eris's <a href="https://github.com/Eriskii/erisinky">erisinky</a> and <a href="https://github.com/Eriskii/inkling-ikv">inkling-ikv</a>. Eris wrote the engine, the Metal kernels and the <code>.ikv</code> format. Both are GPL-3.0-or-later. The Inkling 2 Mini model is not part of either and has its own terms.</p>
+</div></footer>
+
+<script>
+{
+const el=document.getElementById('fig');
+const draw=()=>{
+  const W=el.clientWidth,H=el.clientHeight;if(!W)return;
+  const sx=Math.min(110,W*.22),sy=H/2,tx=W-24,ty1=H*.24,ty2=H*.76,mx=W*.5;
+  const stream=(y,c)=>`<path d="M${sx+46} ${sy} C ${mx} ${sy}, ${mx} ${y}, ${tx-190} ${y}" stroke="var(${c})" stroke-width="14" fill="none" stroke-linecap="round" opacity=".9"/>`;
+  const label=(x,y,t,s,c)=>`<text x="${x}" y="${y-6}" text-anchor="end" font-size="20" font-weight="600" fill="var(${c})">${t}</text><text x="${x}" y="${y+16}" text-anchor="end" font-size="13" fill="var(--mute)">${s}</text>`;
+  let s=stream(ty1,'--fire')+stream(ty2,'--water');
+  s+=`<rect x="${sx-46}" y="${sy-40}" width="92" height="80" rx="10" fill="var(--panel)" stroke="var(--ink)" stroke-width="2"/>`;
+  s+=`<text x="${sx}" y="${sy-6}" text-anchor="middle" font-size="13" font-weight="600" fill="var(--ink)">model</text><text x="${sx}" y="${sy+13}" text-anchor="middle" font-size="12" fill="var(--mute)">.gguf, 17.5 GB</text>`;
+  s+=label(tx,ty1,'phlegethon','chat, local server','--fire')+label(tx,ty2,'lethe','agent, search, saved reads','--water');
+  el.innerHTML=`<svg viewBox="0 0 ${W} ${H}">${s}</svg>`;
+};
+const ro=new ResizeObserver(draw);ro.observe(el);
+}
+</script>
+</body>
+</html>
