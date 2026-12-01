@@ -131,22 +131,22 @@ Settings upstream found worth knowing, kept here as upstream's advice and not re
 
 ## Measurements
 
-Ours, with `Inkling-2-Mini-Q4_K_M.gguf` on two Macs: an M4 Max with 128 GB and an M5 Pro with 24 GB. The 2,400-token prompt is `ref/long.tokens`.
+Ours, with `Inkling-2-Mini-Q4_K_M.gguf` (sha256 `dac3702a…`) and phlegethon `f9819cb`, on two Macs: an M4 Max with 128 GB and an M5 Pro with 24 GB. Each number is the median of 3 runs of `tools/perf-record.sh`. The raw logs, the commands and the machine facts are in `perf/results/`.
 
-| Mac, date | Prompt | Measurement | Result |
-|---|---|---|---:|
-| M4 Max, 2026-11-30 | 2,400 tokens | Prefill, fp16 path for M1 to M4 (in this build) | 1,326 tok/s |
-| M4 Max, 2026-11-28 | 2,400 tokens | Prefill, earlier fallback path | 1,064-1,074 tok/s |
-| M4 Max, 2026-11-28 | 2,400 tokens | Decode, 4 runs | 78.9-79.9 tok/s |
-| M4 Max, 2026-11-28 | short | Decode, greedy | 84.5 tok/s |
-| M4 Max, 2026-11-30 | 28,500 tokens | Prefill, fp16 path | 1,117-1,160 tok/s |
-| M4 Max, 2026-11-28 | 28,500 tokens | Prefill, earlier fallback path | 762-800 tok/s |
-| M4 Max, 2026-11-28 | 28,500 tokens | Decode | 53.7 tok/s |
-| M5 Pro, 2026-11-28 | 2,400 tokens | Prefill (M5 neural accelerators) | 1,904 tok/s |
-| M5 Pro, 2026-11-28 | 2,400 tokens | Decode | 60.0 tok/s |
-| M5 Pro, 2026-11-28 | shared prompt | `bench-batch --shared`, 8 answers at once, total | 200.9 tok/s |
+The two Macs differ in memory as well as chip, and that changes the numbers. The weights take 16.3 GB. On a 24 GB Mac the GPU can use about 17.8 GB by default, so the 28,563-token prompt does not fit until the limit is raised (`sudo sysctl iogpu.wired_limit_mb=20480`); it stops with a Metal out-of-memory error rather than giving wrong output. The M5 Pro numbers below were taken with the limit at 20480. Read the columns as two machines, not as M4 against M5.
 
-For comparison on the M4 Max: mainline `llama.cpp` b12649 decoded the same file at 33.5 tok/s with a short prompt, against 84.5 here. Decode is faster on the M4 Max because it depends mostly on memory bandwidth. Prefill is faster on the M5 Pro because the engine uses its neural accelerators. The M4 Max runs were on a laptop that other work was also using, except the fp16-path prefill runs, which were back to back on a quiet machine.
+| Measurement | M4 Max, 128 GB | M5 Pro, 24 GB |
+|---|---:|---:|
+| Prefill, 2,394-token prompt (`ref/long_prompt.txt`) | 1,325 tok/s | 1,923 tok/s |
+| Decode after that prompt | 79.1 tok/s | 60.6 tok/s |
+| Prefill, 28,563-token prompt | 1,078 tok/s | 1,631 tok/s |
+| Decode after that prompt | 60.3 tok/s | 49.4 tok/s |
+| `bench-batch --shared`, 8 answers at once, total | M5 only | 203.5 tok/s |
+| `bench-batch --shared`, 1 answer | M5 only | 30.5 tok/s |
+
+Decode depends mostly on memory bandwidth, and the M4 Max has more. Prefill on the M5 Pro uses its neural accelerators. The batched engine needs the M5 fp16 tensor path.
+
+To measure your own Mac: build, then run `tools/perf-record.sh -m <path to the GGUF>`. It changes no system setting, refuses a raised GPU memory limit unless `--allow-raised-wired-limit` is given (and then records it), and records an out-of-memory run as a result.
 
 Correctness records are in `ref/`: G1b compares next-token choices with `llama.cpp` on five prompts and a 28K-token prompt (`ref/g1b/RESULT-2026-11-30.txt`), and G1c checks prefix reuse against a full prefill (`ref/g1c/RESULT-2026-11-30.txt`).
 
