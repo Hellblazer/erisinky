@@ -31,6 +31,36 @@ cargo +1.95.0 build --release --locked --manifest-path ../lethe/Cargo.toml   # o
 
 The model is `Inkling-2-Mini-Q4_K_M.gguf`, about 16.3 GiB resident. Run one engine process at a time.
 
+## Download a release
+
+Each [release](https://github.com/Hellblazer/phlegethon/releases) has three files:
+
+| File | What it is |
+|---|---|
+| `phlegethon` | The binary, for Apple Silicon. CI builds it on a Mac mini from the tagged commit. |
+| `SHA256SUMS` | The sha256 of the binary. |
+| `build-facts.json` | The commit, the Rust toolchain and the build flags. |
+
+The binary needs the same system as a source build: macOS on Apple Silicon with Metal 4.
+
+1. Download the three files into one directory.
+2. Check the hash. The command must print `phlegethon: OK`.
+   ```sh
+   shasum -a 256 -c SHA256SUMS
+   ```
+3. The binary is not signed with an Apple Developer ID and is not notarized, so macOS blocks it after a browser download. Remove the download flag and make the file executable:
+   ```sh
+   xattr -d com.apple.quarantine phlegethon
+   chmod +x phlegethon
+   ```
+4. Get the model. The release does not contain it. Download `Inkling-2-Mini-Q4_K_M.gguf` from [lmstudio-community/Inkling-2-Mini-GGUF](https://huggingface.co/lmstudio-community/Inkling-2-Mini-GGUF/tree/23c938b028945d4b0fa9f71fb603b5cd1a683e71). This is the file and revision that qwen-coprocessor-stack serves. `serve-openai` refuses a GGUF whose chat template is not the one its renderer was checked against.
+5. Start the server, as in [Run](#run):
+   ```sh
+   ./phlegethon serve-openai -m /path/to/Inkling-2-Mini-Q4_K_M.gguf -c 131072 --port 8086
+   ```
+
+If launchd or another background job starts `phlegethon` and the model is on an external disk, give the binary Full Disk Access first (System Settings, Privacy & Security, Full Disk Access). Without it, the first read of the model can wait without an error. macOS records the grant against the binary's path, so a copy in a new place needs its own grant.
+
 ## Run
 
 ```sh

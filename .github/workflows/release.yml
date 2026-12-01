@@ -170,6 +170,6 @@ jobs:
           else
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
               --title "phlegethon $TAG" \
-              --notes "Built on hellmini (lab-mac-m) from ${PHLEGETHON_COMMIT}. SHA256SUMS and build-facts.json describe the build; the stack serves the binary only once its sha256 is in models/MANIFEST.json." \
+              --notes "Built on hellmini (lab-mac-m) from ${PHLEGETHON_COMMIT}. SHA256SUMS and build-facts.json describe the build. To install it, follow Download a release in the README: https://github.com/Hellblazer/phlegethon#download-a-release. The binary is ad-hoc signed and not notarized. qwen-coprocessor-stack serves it only once its sha256 is in models/MANIFEST.json." \
               phlegethon SHA256SUMS build-facts.json
           fi
