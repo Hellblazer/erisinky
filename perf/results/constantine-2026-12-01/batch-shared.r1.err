@@ -1,0 +1,8 @@
+[phlegethon] weights in 1 Metal buffer (16.28 GiB)
+[phlegethon] loaded Inkling-2-Mini-Q4_K_M.gguf (16.3 GiB mapped, 75.6 MiB params) in 75.28ms
+[phlegethon] warmed 16.3 GiB of weights in 327ms
+
+thread 'main' (702029686) panicked at src/batch.rs:470:9:
+batched engine requires the M5 fp16 tensor path (hgemm)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+tools/perf-record.sh: line 609: 18232 Abort trap: 6           env ${STRIP[@]+"${STRIP[@]}"} "${argv[@]}"

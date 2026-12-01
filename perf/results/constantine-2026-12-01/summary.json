@@ -1,0 +1,347 @@
+{
+  "schema": 1,
+  "repo": "phlegethon",
+  "run_dir": "constantine-2026-12-01",
+  "facts": "facts.json",
+  "overall_status": "not-ok",
+  "measurements": {
+    "prefill-2k4": {
+      "parser": "bench",
+      "command": "/Volumes/SanHell/git/phlegethon/target/release/phlegethon bench -f /Volumes/SanHell/git/phlegethon-perf/ref/long_prompt.txt -n 128 -m /Volumes/SanHell/hf-cache/provenance/lmstudio-community__Inkling-2-Mini-GGUF/23c938b028945d4b0fa9f71fb603b5cd1a683e71/Inkling-2-Mini-Q4_K_M.gguf",
+      "status": "ok",
+      "runs_ok": 3,
+      "runs_total": 3,
+      "metrics": {
+        "prompt_tokens": {
+          "values": [
+            2394,
+            2394,
+            2394
+          ],
+          "median": 2394,
+          "n": 3
+        },
+        "prefill_ms": {
+          "values": [
+            1819.8,
+            1807.3,
+            1806.1
+          ],
+          "median": 1807.3,
+          "n": 3
+        },
+        "prefill_tok_s": {
+          "values": [
+            1315.5,
+            1324.6,
+            1325.5
+          ],
+          "median": 1324.6,
+          "n": 3
+        },
+        "decode_tokens": {
+          "values": [
+            128,
+            128,
+            128
+          ],
+          "median": 128,
+          "n": 3
+        },
+        "decode_ms": {
+          "values": [
+            1618.7,
+            1596.1,
+            1632.2
+          ],
+          "median": 1618.7,
+          "n": 3
+        },
+        "decode_tok_s": {
+          "values": [
+            79.08,
+            80.19,
+            78.42
+          ],
+          "median": 79.08,
+          "n": 3
+        },
+        "kv_cache_mib": {
+          "values": [
+            240.0,
+            240.0,
+            240.0
+          ],
+          "median": 240.0,
+          "n": 3
+        },
+        "prefill_scratch_mib": {
+          "values": [
+            965.0,
+            965.0,
+            965.0
+          ],
+          "median": 965.0,
+          "n": 3
+        }
+      },
+      "runs": [
+        {
+          "run": 1,
+          "started_utc": "2026-12-01T09:43:45Z",
+          "wall_s": 7,
+          "load_1m_at_start": 2.39,
+          "exit_code": 0,
+          "stdout": "prefill-2k4.r1.out",
+          "stderr": "prefill-2k4.r1.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "prompt_tokens": 2394,
+            "prefill_ms": 1819.8,
+            "prefill_tok_s": 1315.5,
+            "decode_tokens": 128,
+            "decode_ms": 1618.7,
+            "decode_tok_s": 79.08,
+            "kv_cache_mib": 240.0,
+            "prefill_scratch_mib": 965.0
+          }
+        },
+        {
+          "run": 2,
+          "started_utc": "2026-12-01T09:43:52Z",
+          "wall_s": 4,
+          "load_1m_at_start": 2.36,
+          "exit_code": 0,
+          "stdout": "prefill-2k4.r2.out",
+          "stderr": "prefill-2k4.r2.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "prompt_tokens": 2394,
+            "prefill_ms": 1807.3,
+            "prefill_tok_s": 1324.6,
+            "decode_tokens": 128,
+            "decode_ms": 1596.1,
+            "decode_tok_s": 80.19,
+            "kv_cache_mib": 240.0,
+            "prefill_scratch_mib": 965.0
+          }
+        },
+        {
+          "run": 3,
+          "started_utc": "2026-12-01T09:43:56Z",
+          "wall_s": 4,
+          "load_1m_at_start": 2.41,
+          "exit_code": 0,
+          "stdout": "prefill-2k4.r3.out",
+          "stderr": "prefill-2k4.r3.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "prompt_tokens": 2394,
+            "prefill_ms": 1806.1,
+            "prefill_tok_s": 1325.5,
+            "decode_tokens": 128,
+            "decode_ms": 1632.2,
+            "decode_tok_s": 78.42,
+            "kv_cache_mib": 240.0,
+            "prefill_scratch_mib": 965.0
+          }
+        }
+      ]
+    },
+    "prefill-28k5": {
+      "parser": "bench",
+      "command": "/Volumes/SanHell/git/phlegethon/target/release/phlegethon bench -f /Volumes/SanHell/git/phlegethon-perf/perf/results/constantine-2026-12-01/long_prompt_x12.txt -n 128 -c 32768 -m /Volumes/SanHell/hf-cache/provenance/lmstudio-community__Inkling-2-Mini-GGUF/23c938b028945d4b0fa9f71fb603b5cd1a683e71/Inkling-2-Mini-Q4_K_M.gguf",
+      "status": "ok",
+      "runs_ok": 3,
+      "runs_total": 3,
+      "metrics": {
+        "prompt_tokens": {
+          "values": [
+            28563,
+            28563,
+            28563
+          ],
+          "median": 28563,
+          "n": 3
+        },
+        "prefill_ms": {
+          "values": [
+            25400.8,
+            28248.8,
+            26509.4
+          ],
+          "median": 26509.4,
+          "n": 3
+        },
+        "prefill_tok_s": {
+          "values": [
+            1124.5,
+            1011.1,
+            1077.5
+          ],
+          "median": 1077.5,
+          "n": 3
+        },
+        "decode_tokens": {
+          "values": [
+            128,
+            128,
+            128
+          ],
+          "median": 128,
+          "n": 3
+        },
+        "decode_ms": {
+          "values": [
+            2124.2,
+            2100.8,
+            2146.0
+          ],
+          "median": 2124.2,
+          "n": 3
+        },
+        "decode_tok_s": {
+          "values": [
+            60.26,
+            60.93,
+            59.65
+          ],
+          "median": 60.26,
+          "n": 3
+        },
+        "kv_cache_mib": {
+          "values": [
+            1110.0,
+            1110.0,
+            1110.0
+          ],
+          "median": 1110.0,
+          "n": 3
+        },
+        "prefill_scratch_mib": {
+          "values": [
+            1619.0,
+            1619.0,
+            1619.0
+          ],
+          "median": 1619.0,
+          "n": 3
+        }
+      },
+      "runs": [
+        {
+          "run": 1,
+          "started_utc": "2026-12-01T09:44:00Z",
+          "wall_s": 28,
+          "load_1m_at_start": 2.54,
+          "exit_code": 0,
+          "stdout": "prefill-28k5.r1.out",
+          "stderr": "prefill-28k5.r1.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "prompt_tokens": 28563,
+            "prefill_ms": 25400.8,
+            "prefill_tok_s": 1124.5,
+            "decode_tokens": 128,
+            "decode_ms": 2124.2,
+            "decode_tok_s": 60.26,
+            "kv_cache_mib": 1110.0,
+            "prefill_scratch_mib": 1619.0
+          }
+        },
+        {
+          "run": 2,
+          "started_utc": "2026-12-01T09:44:29Z",
+          "wall_s": 32,
+          "load_1m_at_start": 1.99,
+          "exit_code": 0,
+          "stdout": "prefill-28k5.r2.out",
+          "stderr": "prefill-28k5.r2.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "prompt_tokens": 28563,
+            "prefill_ms": 28248.8,
+            "prefill_tok_s": 1011.1,
+            "decode_tokens": 128,
+            "decode_ms": 2100.8,
+            "decode_tok_s": 60.93,
+            "kv_cache_mib": 1110.0,
+            "prefill_scratch_mib": 1619.0
+          }
+        },
+        {
+          "run": 3,
+          "started_utc": "2026-12-01T09:45:01Z",
+          "wall_s": 29,
+          "load_1m_at_start": 1.46,
+          "exit_code": 0,
+          "stdout": "prefill-28k5.r3.out",
+          "stderr": "prefill-28k5.r3.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "prompt_tokens": 28563,
+            "prefill_ms": 26509.4,
+            "prefill_tok_s": 1077.5,
+            "decode_tokens": 128,
+            "decode_ms": 2146.0,
+            "decode_tok_s": 59.65,
+            "kv_cache_mib": 1110.0,
+            "prefill_scratch_mib": 1619.0
+          }
+        }
+      ]
+    },
+    "batch-shared": {
+      "parser": "bench-batch",
+      "command": "/Volumes/SanHell/git/phlegethon/target/release/phlegethon bench-batch --shared -b 1\\,8 -m /Volumes/SanHell/hf-cache/provenance/lmstudio-community__Inkling-2-Mini-GGUF/23c938b028945d4b0fa9f71fb603b5cd1a683e71/Inkling-2-Mini-Q4_K_M.gguf",
+      "status": "failed",
+      "runs_ok": 0,
+      "runs_total": 3,
+      "metrics": {},
+      "runs": [
+        {
+          "run": 1,
+          "started_utc": "2026-12-01T09:45:30Z",
+          "wall_s": 1,
+          "load_1m_at_start": 2.3,
+          "exit_code": 134,
+          "stdout": "batch-shared.r1.out",
+          "stderr": "batch-shared.r1.err",
+          "status": "failed",
+          "error": "thread 'main' (702029686) panicked at src/batch.rs:470:9:",
+          "metrics": {}
+        },
+        {
+          "run": 2,
+          "started_utc": "2026-12-01T09:45:31Z",
+          "wall_s": 1,
+          "load_1m_at_start": 2.3,
+          "exit_code": 134,
+          "stdout": "batch-shared.r2.out",
+          "stderr": "batch-shared.r2.err",
+          "status": "failed",
+          "error": "thread 'main' (702029817) panicked at src/batch.rs:470:9:",
+          "metrics": {}
+        },
+        {
+          "run": 3,
+          "started_utc": "2026-12-01T09:45:32Z",
+          "wall_s": 0,
+          "load_1m_at_start": 2.3,
+          "exit_code": 134,
+          "stdout": "batch-shared.r3.out",
+          "stderr": "batch-shared.r3.err",
+          "status": "failed",
+          "error": "thread 'main' (702030075) panicked at src/batch.rs:470:9:",
+          "metrics": {}
+        }
+      ]
+    }
+  }
+}

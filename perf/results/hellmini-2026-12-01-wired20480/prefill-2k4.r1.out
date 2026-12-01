@@ -1,0 +1,2 @@
+prompt  2394 tok:   1255.3 ms   1907.2 tok/s | decode  128 tok:   2113.0 ms   60.58 tok/s
+memory besides the weights: K/V cache 240 MiB at 2522 tokens | prefill scratch 965 MiB while prefilling, 4.2 MiB while generating

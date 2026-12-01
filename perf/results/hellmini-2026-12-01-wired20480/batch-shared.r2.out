@@ -1,0 +1,3 @@
+bench-batch: prompt 23 tok, gen 64 tok/stream, mode=shared-prefix, kv=fp16, sampling=greedy, mem_cap=0.50 GiB
+  B=   1 | prefill     23 tok @   214.9 tok/s ( 107.0 ms) | decode     64 tok:  2097.4 ms ( 33.29 ms/step) ->    30.5 tok/s (30.51/seq) | KV    40 + CS    4 + Act   0 MiB
+  B=   8 | prefill     23 tok @   222.0 tok/s ( 103.6 ms) | decode    512 tok:  2516.7 ms ( 39.95 ms/step) ->   203.4 tok/s (25.43/seq) | KV   124 + CS   29 + Act   3 MiB
