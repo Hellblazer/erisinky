@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 pub mod batch;
 pub mod engine;
 pub mod gguf;

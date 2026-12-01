@@ -1,0 +1,12 @@
+phlegethon
+Copyright (C) 2026 Eris (upstream work)
+Copyright (C) 2026 Hal Hildebrand (changes in this fork)
+Contributions by Rowan (2026, commit 82bd5c1) and skott klebe (2026, commit 40873f2) remain the copyright of their authors.
+
+All of the above is licensed under GPL-3.0-or-later; see LICENSE.
+
+Upstream: https://github.com/Eriskii/erisinky
+Fork point: upstream commit 4be5bed
+Fork: https://github.com/Hellblazer/phlegethon
+
+Source files modified in this fork carry a dated modification line, as GPLv3 section 5(a) requires. Files added in this fork carry an SPDX line and a copyright line.

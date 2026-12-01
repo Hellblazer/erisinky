@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Hal Hildebrand
+
 """G1a reference render: T (the GGUF's chat template) through transformers' Jinja support.
 
 Reads `tokenizer.chat_template` from the GGUF header with plain struct parsing (stops after

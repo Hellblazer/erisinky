@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! G1c harness (RDR-017 §P1): does decoding after an incremental prefill through the prefix cache,
 //! with one forced rollback, agree with decoding after a cold prefill of the same final prompt?
 //!

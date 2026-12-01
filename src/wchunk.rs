@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Splitting the mapped GGUF into several Metal buffers when one buffer cannot span the file.
 //!
 //! A no-copy `MTLBuffer` over the whole mapping fails when the file is larger than the device's `maxBufferLength` (13.3 GiB

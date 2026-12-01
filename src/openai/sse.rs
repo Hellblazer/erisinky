@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Wire format of `POST /v1/chat/completions`: the `chat.completion.chunk` frames of a stream and the
 //! `chat.completion` body of a plain reply. Pure string building, no I/O, so the shapes are testable alone.
 //!

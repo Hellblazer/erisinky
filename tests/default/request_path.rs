@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! The request path end to end: body bytes -> `parse_chat_request` -> `convert::render_input`.
 //!
 //! Every G1a fixture and every captured qwen-code request body must render, and the text must equal what the

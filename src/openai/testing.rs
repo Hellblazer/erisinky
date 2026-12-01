@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Test doubles for the engine seam: a scripted `EngineApi` (`FakeEngine`) and an `EngineContext` that models the part
 //! of the real state that matters (`FakeContext`). Compiled for this crate's own tests and, through the `testing`
 //! feature, for the integration tests; never part of a normal build.

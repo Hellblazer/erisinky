@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand and skott klebe, 2026 (GPL-3.0-or-later).
 // Matvec variants for micro-benchmarking (Q4_K, K = 2304). Included after kernels.metal.
 struct BenchArgs { uint w_lo, w_hi, row_bytes, nrows, K, x_off, out_off, pad; };
 

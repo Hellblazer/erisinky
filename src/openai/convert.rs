@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! What `render` takes from a parsed request, and the token ids the engine feeds for it.
 
 use super::render::{self, Effort, Segment};

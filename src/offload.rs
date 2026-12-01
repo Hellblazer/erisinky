@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! 100% OOM-safe `F_NOCACHE` Disk Expert Offloader for Inkling 2 Mini (`inkling2_loop`).
 //!
 //! Supports four complementary disk-offloading execution modes with ZERO changes to existing Metal MoE kernels:

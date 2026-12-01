@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Typed form of an OpenAI `/v1/chat/completions` request body, built directly in the renderer's own types
 //! (`render::Message`, `ToolSpec`).
 //!

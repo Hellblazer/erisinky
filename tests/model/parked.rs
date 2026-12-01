@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Parked contexts on the real engine. One conversation is served twice on one engine: straight through, and with
 //! another conversation in between that parks it and then swaps it back. The swapped-back request must prefill exactly
 //! what the straight one did and give the same greedy reply: the copy of the full-attention K/V and the snapshot

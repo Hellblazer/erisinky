@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Prompt tokenization with the real vocab: template text parses control tokens, message text never does.
 //!
 //! The segment structure itself (what is `Template`, what is `Body`) is tested without a vocab in

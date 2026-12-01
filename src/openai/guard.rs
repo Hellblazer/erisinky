@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! The context-length guard. `Session::prefill` asserts `n_past + len < max_ctx` and `Engine::reserve` asserts
 //! `n <= max_ctx`, and the release profile aborts on a panic, so a request that does not fit must be refused. The guard
 //! runs twice: on the connection thread before any response byte (`check_fit(0, prompt_len, max_tokens, n_ctx)`; a

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Hal Hildebrand
+
 # G1a harness: reference render of T (transformers) vs the Rust renderer, compared as token ids.
 #
 #   G1A_PYTHON=/path/to/venv/bin/python tools/g1a_compare.sh -m MODEL.gguf --out DIR [--mode MODE] [FIXTURE...]

@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Hal Hildebrand
+
 # Multi-prompt G1b: the fp16 tensor prefill (pair or quad layout, the default) against the fallback prefill
 # (INK_NO_HGEMM=1), both measured against llama.cpp reference logits, over a fixed prompt set (bead
 # qwen-coprocessor-stack-rdm2).

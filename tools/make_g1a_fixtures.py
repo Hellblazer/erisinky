@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Hal Hildebrand
+
 """Generate the G1a template-parity fixtures (RDR-017, bead gj36.2.5).
 
 Reads the P0 request captures under tests/fixtures/qwen-code-0.15.6/ and writes

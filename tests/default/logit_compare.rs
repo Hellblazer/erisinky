@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Unit tests of the G1c logit comparison (`tests/common/logit_compare.rs`, the one the G1c driver uses).
 
 use crate::common::logit_compare::*;

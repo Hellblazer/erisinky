@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! The chat-template guard of `serve-openai` in the default suite: no engine, no Metal.
 //!
 //! * The pinned hash is checked against template T's own bytes (`tests/fixtures/g1a/chat-template-T.jinja`, extracted

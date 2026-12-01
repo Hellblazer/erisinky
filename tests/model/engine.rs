@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! `RealEngine` against the real model: prefix reuse, the request log and `/health`'s counters, a client that leaves,
 //! malformed tool calls, and a client that leaves during a long prefill. Two tests, each with its own engine (a 4096 and
 //! a 32768 context).

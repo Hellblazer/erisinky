@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Source-scan lints: checks on this crate's own source that the type system cannot make, run as tests.
 //!
 //! Every lint sees all of `src/`, at any depth (`sources`), through two views of each file with the code behind

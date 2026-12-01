@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! A minimal zero-dependency JSON parser (`parse_json`, `JVal`) and the string escaper the servers write with.
 
 #[derive(Debug, Clone)]

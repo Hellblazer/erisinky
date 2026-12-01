@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 // Reference oracle: run llama.cpp on a prompt one token at a time (greedy), dump token ids + full logits.
 // usage: ref_logits model.gguf "prompt" n_gen out_prefix [batch=0|1]
 // env: REF_CTX=n  context size (default 4096); REF_LAST=n  write logits only for the last n fed tokens (all by default;

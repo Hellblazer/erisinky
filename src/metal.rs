@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! Thin, zero-overhead-ish wrapper around objc2-metal for compute work.
 
 use objc2::rc::Retained;

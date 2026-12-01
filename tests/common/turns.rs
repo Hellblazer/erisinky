@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Assistant turns and what `OutputParser` must make of their rendered text: `CASES` are the messages, `generated` the text
 //! `render_chat` writes for one, `parse_tokens` runs a token stream through the parser and `assert_turn` checks the result.
 //! The default suite feeds it one-byte and few-byte tokens (`tests/default/roundtrip.rs`), the model suite the real

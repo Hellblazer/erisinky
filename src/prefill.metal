@@ -1,3 +1,4 @@
+// Modified by skott klebe, 2026 (GPL-3.0-or-later).
 // ================================ batched prefill kernels ================================
 // Activations are [T][dim] row-major f32 in the arena A. Included after kernels.metal.
 

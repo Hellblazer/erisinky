@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Does the next request re-tokenize to the ids the model generated?
 //!
 //! `tests/fixtures/token-log/turn_*.json` are real turns captured from `phlegethon serve-openai --token-log` (greedy and

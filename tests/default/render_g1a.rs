@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Every G1a fixture, request set and renderer-direct set, goes through the renderer, with structural checks on
 //! the template text (message text, which may quote a control literal, is left out of the counts). Token-level
 //! parity against the reference Jinja render is G1a's own harness (`tools/g1a_compare.sh`); this
