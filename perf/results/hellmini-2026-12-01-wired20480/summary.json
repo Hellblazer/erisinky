@@ -1,0 +1,447 @@
+{
+  "schema": 1,
+  "repo": "phlegethon",
+  "run_dir": "hellmini-2026-12-01",
+  "facts": "facts.json",
+  "overall_status": "ok",
+  "measurements": {
+    "prefill-2k4": {
+      "parser": "bench",
+      "command": "/Users/hhildebrand/perf-run/phlegethon/target/release/phlegethon bench -f /Users/hhildebrand/perf-run/phlegethon/ref/long_prompt.txt -n 128 -m /Users/hhildebrand/perf-run/model/Inkling-2-Mini-Q4_K_M.gguf",
+      "status": "ok",
+      "runs_ok": 3,
+      "runs_total": 3,
+      "metrics": {
+        "prompt_tokens": {
+          "values": [
+            2394,
+            2394,
+            2394
+          ],
+          "median": 2394,
+          "n": 3
+        },
+        "prefill_ms": {
+          "values": [
+            1255.3,
+            1245.0,
+            1244.6
+          ],
+          "median": 1245.0,
+          "n": 3
+        },
+        "prefill_tok_s": {
+          "values": [
+            1907.2,
+            1922.9,
+            1923.4
+          ],
+          "median": 1922.9,
+          "n": 3
+        },
+        "decode_tokens": {
+          "values": [
+            128,
+            128,
+            128
+          ],
+          "median": 128,
+          "n": 3
+        },
+        "decode_ms": {
+          "values": [
+            2113.0,
+            2112.5,
+            2114.6
+          ],
+          "median": 2113.0,
+          "n": 3
+        },
+        "decode_tok_s": {
+          "values": [
+            60.58,
+            60.59,
+            60.53
+          ],
+          "median": 60.58,
+          "n": 3
+        },
+        "kv_cache_mib": {
+          "values": [
+            240.0,
+            240.0,
+            240.0
+          ],
+          "median": 240.0,
+          "n": 3
+        },
+        "prefill_scratch_mib": {
+          "values": [
+            965.0,
+            965.0,
+            965.0
+          ],
+          "median": 965.0,
+          "n": 3
+        }
+      },
+      "runs": [
+        {
+          "run": 1,
+          "started_utc": "2026-12-01T10:01:18Z",
+          "wall_s": 4,
+          "load_1m_at_start": 1.92,
+          "exit_code": 0,
+          "stdout": "prefill-2k4.r1.out",
+          "stderr": "prefill-2k4.r1.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "prompt_tokens": 2394,
+            "prefill_ms": 1255.3,
+            "prefill_tok_s": 1907.2,
+            "decode_tokens": 128,
+            "decode_ms": 2113.0,
+            "decode_tok_s": 60.58,
+            "kv_cache_mib": 240.0,
+            "prefill_scratch_mib": 965.0
+          }
+        },
+        {
+          "run": 2,
+          "started_utc": "2026-12-01T10:01:22Z",
+          "wall_s": 4,
+          "load_1m_at_start": 1.76,
+          "exit_code": 0,
+          "stdout": "prefill-2k4.r2.out",
+          "stderr": "prefill-2k4.r2.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "prompt_tokens": 2394,
+            "prefill_ms": 1245.0,
+            "prefill_tok_s": 1922.9,
+            "decode_tokens": 128,
+            "decode_ms": 2112.5,
+            "decode_tok_s": 60.59,
+            "kv_cache_mib": 240.0,
+            "prefill_scratch_mib": 965.0
+          }
+        },
+        {
+          "run": 3,
+          "started_utc": "2026-12-01T10:01:26Z",
+          "wall_s": 5,
+          "load_1m_at_start": 1.76,
+          "exit_code": 0,
+          "stdout": "prefill-2k4.r3.out",
+          "stderr": "prefill-2k4.r3.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "prompt_tokens": 2394,
+            "prefill_ms": 1244.6,
+            "prefill_tok_s": 1923.4,
+            "decode_tokens": 128,
+            "decode_ms": 2114.6,
+            "decode_tok_s": 60.53,
+            "kv_cache_mib": 240.0,
+            "prefill_scratch_mib": 965.0
+          }
+        }
+      ]
+    },
+    "prefill-28k5": {
+      "parser": "bench",
+      "command": "/Users/hhildebrand/perf-run/phlegethon/target/release/phlegethon bench -f /Users/hhildebrand/perf-run/phlegethon/perf/results-raised/hellmini-2026-12-01/long_prompt_x12.txt -n 128 -c 32768 -m /Users/hhildebrand/perf-run/model/Inkling-2-Mini-Q4_K_M.gguf",
+      "status": "ok",
+      "runs_ok": 3,
+      "runs_total": 3,
+      "metrics": {
+        "prompt_tokens": {
+          "values": [
+            28563,
+            28563,
+            28563
+          ],
+          "median": 28563,
+          "n": 3
+        },
+        "prefill_ms": {
+          "values": [
+            17281.9,
+            17510.2,
+            18201.4
+          ],
+          "median": 17510.2,
+          "n": 3
+        },
+        "prefill_tok_s": {
+          "values": [
+            1652.8,
+            1631.2,
+            1569.3
+          ],
+          "median": 1631.2,
+          "n": 3
+        },
+        "decode_tokens": {
+          "values": [
+            128,
+            128,
+            128
+          ],
+          "median": 128,
+          "n": 3
+        },
+        "decode_ms": {
+          "values": [
+            2597.0,
+            2592.4,
+            2592.7
+          ],
+          "median": 2592.7,
+          "n": 3
+        },
+        "decode_tok_s": {
+          "values": [
+            49.29,
+            49.37,
+            49.37
+          ],
+          "median": 49.37,
+          "n": 3
+        },
+        "kv_cache_mib": {
+          "values": [
+            1110.0,
+            1110.0,
+            1110.0
+          ],
+          "median": 1110.0,
+          "n": 3
+        },
+        "prefill_scratch_mib": {
+          "values": [
+            1619.0,
+            1619.0,
+            1619.0
+          ],
+          "median": 1619.0,
+          "n": 3
+        }
+      },
+      "runs": [
+        {
+          "run": 1,
+          "started_utc": "2026-12-01T10:01:31Z",
+          "wall_s": 21,
+          "load_1m_at_start": 1.86,
+          "exit_code": 0,
+          "stdout": "prefill-28k5.r1.out",
+          "stderr": "prefill-28k5.r1.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "prompt_tokens": 28563,
+            "prefill_ms": 17281.9,
+            "prefill_tok_s": 1652.8,
+            "decode_tokens": 128,
+            "decode_ms": 2597.0,
+            "decode_tok_s": 49.29,
+            "kv_cache_mib": 1110.0,
+            "prefill_scratch_mib": 1619.0
+          }
+        },
+        {
+          "run": 2,
+          "started_utc": "2026-12-01T10:01:52Z",
+          "wall_s": 21,
+          "load_1m_at_start": 1.78,
+          "exit_code": 0,
+          "stdout": "prefill-28k5.r2.out",
+          "stderr": "prefill-28k5.r2.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "prompt_tokens": 28563,
+            "prefill_ms": 17510.2,
+            "prefill_tok_s": 1631.2,
+            "decode_tokens": 128,
+            "decode_ms": 2592.4,
+            "decode_tok_s": 49.37,
+            "kv_cache_mib": 1110.0,
+            "prefill_scratch_mib": 1619.0
+          }
+        },
+        {
+          "run": 3,
+          "started_utc": "2026-12-01T10:02:13Z",
+          "wall_s": 21,
+          "load_1m_at_start": 1.3,
+          "exit_code": 0,
+          "stdout": "prefill-28k5.r3.out",
+          "stderr": "prefill-28k5.r3.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "prompt_tokens": 28563,
+            "prefill_ms": 18201.4,
+            "prefill_tok_s": 1569.3,
+            "decode_tokens": 128,
+            "decode_ms": 2592.7,
+            "decode_tok_s": 49.37,
+            "kv_cache_mib": 1110.0,
+            "prefill_scratch_mib": 1619.0
+          }
+        }
+      ]
+    },
+    "batch-shared": {
+      "parser": "bench-batch",
+      "command": "/Users/hhildebrand/perf-run/phlegethon/target/release/phlegethon bench-batch --shared -b 1\\,8 -m /Users/hhildebrand/perf-run/model/Inkling-2-Mini-Q4_K_M.gguf",
+      "status": "ok",
+      "runs_ok": 3,
+      "runs_total": 3,
+      "metrics": {
+        "b1_prefill_tok_s": {
+          "values": [
+            213.4,
+            214.9,
+            214.8
+          ],
+          "median": 214.8,
+          "n": 3
+        },
+        "b1_decode_tok_s": {
+          "values": [
+            30.4,
+            30.5,
+            30.5
+          ],
+          "median": 30.5,
+          "n": 3
+        },
+        "b1_decode_per_seq_tok_s": {
+          "values": [
+            30.4,
+            30.51,
+            30.48
+          ],
+          "median": 30.48,
+          "n": 3
+        },
+        "b1_ms_per_step": {
+          "values": [
+            33.41,
+            33.29,
+            33.33
+          ],
+          "median": 33.33,
+          "n": 3
+        },
+        "b8_prefill_tok_s": {
+          "values": [
+            221.9,
+            222.0,
+            222.1
+          ],
+          "median": 222.0,
+          "n": 3
+        },
+        "b8_decode_tok_s": {
+          "values": [
+            203.5,
+            203.4,
+            203.5
+          ],
+          "median": 203.5,
+          "n": 3
+        },
+        "b8_decode_per_seq_tok_s": {
+          "values": [
+            25.43,
+            25.43,
+            25.44
+          ],
+          "median": 25.43,
+          "n": 3
+        },
+        "b8_ms_per_step": {
+          "values": [
+            39.94,
+            39.95,
+            39.93
+          ],
+          "median": 39.94,
+          "n": 3
+        }
+      },
+      "runs": [
+        {
+          "run": 1,
+          "started_utc": "2026-12-01T10:02:34Z",
+          "wall_s": 6,
+          "load_1m_at_start": 1.14,
+          "exit_code": 0,
+          "stdout": "batch-shared.r1.out",
+          "stderr": "batch-shared.r1.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "b1_prefill_tok_s": 213.4,
+            "b1_decode_tok_s": 30.4,
+            "b1_decode_per_seq_tok_s": 30.4,
+            "b1_ms_per_step": 33.41,
+            "b8_prefill_tok_s": 221.9,
+            "b8_decode_tok_s": 203.5,
+            "b8_decode_per_seq_tok_s": 25.43,
+            "b8_ms_per_step": 39.94
+          }
+        },
+        {
+          "run": 2,
+          "started_utc": "2026-12-01T10:02:40Z",
+          "wall_s": 5,
+          "load_1m_at_start": 1.05,
+          "exit_code": 0,
+          "stdout": "batch-shared.r2.out",
+          "stderr": "batch-shared.r2.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "b1_prefill_tok_s": 214.9,
+            "b1_decode_tok_s": 30.5,
+            "b1_decode_per_seq_tok_s": 30.51,
+            "b1_ms_per_step": 33.29,
+            "b8_prefill_tok_s": 222.0,
+            "b8_decode_tok_s": 203.4,
+            "b8_decode_per_seq_tok_s": 25.43,
+            "b8_ms_per_step": 39.95
+          }
+        },
+        {
+          "run": 3,
+          "started_utc": "2026-12-01T10:02:45Z",
+          "wall_s": 5,
+          "load_1m_at_start": 0.97,
+          "exit_code": 0,
+          "stdout": "batch-shared.r3.out",
+          "stderr": "batch-shared.r3.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "b1_prefill_tok_s": 214.8,
+            "b1_decode_tok_s": 30.5,
+            "b1_decode_per_seq_tok_s": 30.48,
+            "b1_ms_per_step": 33.33,
+            "b8_prefill_tok_s": 222.1,
+            "b8_decode_tok_s": 203.5,
+            "b8_decode_per_seq_tok_s": 25.44,
+            "b8_ms_per_step": 39.93
+          }
+        }
+      ]
+    }
+  }
+}

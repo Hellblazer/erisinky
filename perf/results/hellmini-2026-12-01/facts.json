@@ -1,0 +1,79 @@
+{
+  "schema": 1,
+  "repo": "phlegethon",
+  "script_sha256": "35e72e7998d13482d07e383b9be71cfeece4583b2bb4930eb7df882bcc5d1c8b",
+  "reps": 3,
+  "only": [],
+  "host": {
+    "name": "hellmini",
+    "hw_model": "Mac17,16",
+    "chip": "Apple M5 Pro",
+    "gpu_cores": 16,
+    "cpu_cores_performance": 5,
+    "cpu_cores_efficiency": 10,
+    "memory_bytes": 25769803776,
+    "macos": "27.0.1",
+    "macos_build": "26A434"
+  },
+  "iogpu_wired_limit_mb": "0",
+  "raised_wired_limit_allowed": false,
+  "repo_git": {
+    "path": "/Users/hhildebrand/perf-run/phlegethon",
+    "commit": "f9819cbc141d6d7a7f04dd1ed02cb39bbe615511",
+    "toplevel": "/Users/hhildebrand/perf-run/phlegethon",
+    "branch": "HEAD",
+    "dirty": false,
+    "dirty_paths": 0
+  },
+  "rustc_version": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "python_version": "3.12.14",
+  "env_removed_from_runs": [],
+  "binary": {
+    "path": "/Users/hhildebrand/perf-run/phlegethon/target/release/phlegethon",
+    "sha256": "ad10d30b1bc6e42df7cabe6145f371e23b8eff97927e119803f67b6289211a3d",
+    "size_bytes": 3167512,
+    "built_from_git": {
+      "path": "/Users/hhildebrand/perf-run/phlegethon",
+      "commit": "f9819cbc141d6d7a7f04dd1ed02cb39bbe615511",
+      "toplevel": "/Users/hhildebrand/perf-run/phlegethon",
+      "branch": "HEAD",
+      "dirty": false,
+      "dirty_paths": 0
+    }
+  },
+  "gguf": {
+    "path": "/Users/hhildebrand/perf-run/model/Inkling-2-Mini-Q4_K_M.gguf",
+    "size_bytes": 17478094048,
+    "sha256": "dac3702abcb5684cbcb1fbd148d94b2d531283be974630ac61964d194db483de",
+    "sha256_from_cache": false,
+    "expected_sha256": "dac3702abcb5684cbcb1fbd148d94b2d531283be974630ac61964d194db483de",
+    "sha256_matches_expected": true
+  },
+  "prompt_files_sha256": {
+    "/Users/hhildebrand/perf-run/phlegethon/ref/long_prompt.txt": "245c6caa9b79894b86bb922eb4e148e8c4eb68d3db33edb46febffcb1c9d4605",
+    "/Users/hhildebrand/perf-run/phlegethon/perf/results/hellmini-2026-12-01/long_prompt_x12.txt": "e13a88d85d521443d8a983f4f959706dec3413c5bc50c6ee34cf1eb120b03779"
+  },
+  "started_utc": "2026-12-01T09:46:00Z",
+  "power_start": {
+    "source": "AC Power",
+    "raw": "Now drawing from 'AC Power'\n -CP1500PFCLCDa (id=44236800)\t100%; AC attached; not charging present: true"
+  },
+  "load_average_start": [
+    1.96,
+    2.55,
+    2.22
+  ],
+  "finished_utc": "2026-12-01T09:46:40Z",
+  "power_end": {
+    "source": "AC Power",
+    "raw": "Now drawing from 'AC Power'\n -CP1500PFCLCDa (id=44236800)\t100%; AC attached; not charging present: true"
+  },
+  "load_average_end": [
+    1.59,
+    2.38,
+    2.17
+  ],
+  "interrupted": false,
+  "iogpu_wired_limit_mb_end": "0",
+  "wired_limit_changed_during_run": false
+}

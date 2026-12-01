@@ -1,0 +1,1 @@
+bench-batch: prompt 23 tok, gen 64 tok/stream, mode=shared-prefix, kv=fp16, sampling=greedy, mem_cap=10.00 GiB

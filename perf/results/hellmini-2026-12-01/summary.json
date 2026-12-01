@@ -1,0 +1,347 @@
+{
+  "schema": 1,
+  "repo": "phlegethon",
+  "run_dir": "hellmini-2026-12-01",
+  "facts": "facts.json",
+  "overall_status": "not-ok",
+  "measurements": {
+    "prefill-2k4": {
+      "parser": "bench",
+      "command": "/Users/hhildebrand/perf-run/phlegethon/target/release/phlegethon bench -f /Users/hhildebrand/perf-run/phlegethon/ref/long_prompt.txt -n 128 -m /Users/hhildebrand/perf-run/model/Inkling-2-Mini-Q4_K_M.gguf",
+      "status": "ok",
+      "runs_ok": 3,
+      "runs_total": 3,
+      "metrics": {
+        "prompt_tokens": {
+          "values": [
+            2394,
+            2394,
+            2394
+          ],
+          "median": 2394,
+          "n": 3
+        },
+        "prefill_ms": {
+          "values": [
+            1256.8,
+            1245.6,
+            1245.8
+          ],
+          "median": 1245.8,
+          "n": 3
+        },
+        "prefill_tok_s": {
+          "values": [
+            1904.9,
+            1921.9,
+            1921.6
+          ],
+          "median": 1921.6,
+          "n": 3
+        },
+        "decode_tokens": {
+          "values": [
+            128,
+            128,
+            128
+          ],
+          "median": 128,
+          "n": 3
+        },
+        "decode_ms": {
+          "values": [
+            2113.8,
+            2125.3,
+            2119.3
+          ],
+          "median": 2119.3,
+          "n": 3
+        },
+        "decode_tok_s": {
+          "values": [
+            60.56,
+            60.23,
+            60.4
+          ],
+          "median": 60.4,
+          "n": 3
+        },
+        "kv_cache_mib": {
+          "values": [
+            240.0,
+            240.0,
+            240.0
+          ],
+          "median": 240.0,
+          "n": 3
+        },
+        "prefill_scratch_mib": {
+          "values": [
+            965.0,
+            965.0,
+            965.0
+          ],
+          "median": 965.0,
+          "n": 3
+        }
+      },
+      "runs": [
+        {
+          "run": 1,
+          "started_utc": "2026-12-01T09:46:00Z",
+          "wall_s": 12,
+          "load_1m_at_start": 1.96,
+          "exit_code": 0,
+          "stdout": "prefill-2k4.r1.out",
+          "stderr": "prefill-2k4.r1.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "prompt_tokens": 2394,
+            "prefill_ms": 1256.8,
+            "prefill_tok_s": 1904.9,
+            "decode_tokens": 128,
+            "decode_ms": 2113.8,
+            "decode_tok_s": 60.56,
+            "kv_cache_mib": 240.0,
+            "prefill_scratch_mib": 965.0
+          }
+        },
+        {
+          "run": 2,
+          "started_utc": "2026-12-01T09:46:12Z",
+          "wall_s": 4,
+          "load_1m_at_start": 1.82,
+          "exit_code": 0,
+          "stdout": "prefill-2k4.r2.out",
+          "stderr": "prefill-2k4.r2.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "prompt_tokens": 2394,
+            "prefill_ms": 1245.6,
+            "prefill_tok_s": 1921.9,
+            "decode_tokens": 128,
+            "decode_ms": 2125.3,
+            "decode_tok_s": 60.23,
+            "kv_cache_mib": 240.0,
+            "prefill_scratch_mib": 965.0
+          }
+        },
+        {
+          "run": 3,
+          "started_utc": "2026-12-01T09:46:16Z",
+          "wall_s": 4,
+          "load_1m_at_start": 1.83,
+          "exit_code": 0,
+          "stdout": "prefill-2k4.r3.out",
+          "stderr": "prefill-2k4.r3.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "prompt_tokens": 2394,
+            "prefill_ms": 1245.8,
+            "prefill_tok_s": 1921.6,
+            "decode_tokens": 128,
+            "decode_ms": 2119.3,
+            "decode_tok_s": 60.4,
+            "kv_cache_mib": 240.0,
+            "prefill_scratch_mib": 965.0
+          }
+        }
+      ]
+    },
+    "prefill-28k5": {
+      "parser": "bench",
+      "command": "/Users/hhildebrand/perf-run/phlegethon/target/release/phlegethon bench -f /Users/hhildebrand/perf-run/phlegethon/perf/results/hellmini-2026-12-01/long_prompt_x12.txt -n 128 -c 32768 -m /Users/hhildebrand/perf-run/model/Inkling-2-Mini-Q4_K_M.gguf",
+      "status": "oom",
+      "runs_ok": 0,
+      "runs_total": 3,
+      "metrics": {},
+      "runs": [
+        {
+          "run": 1,
+          "started_utc": "2026-12-01T09:46:20Z",
+          "wall_s": 1,
+          "load_1m_at_start": 1.83,
+          "exit_code": 134,
+          "stdout": "prefill-28k5.r1.out",
+          "stderr": "prefill-28k5.r1.err",
+          "status": "oom",
+          "error": "[phlegethon] WARNING: GPU allocation 19.01 GiB exceeds the working set 17.76 GiB (recommendedMaxWorkingSetSize) (weights, K/V cache and scratch allocated so far). This is a warning, not a failure: the working set is a hint and many runs complete above it. If output is wrong or the run aborts with a command-buffer error, raise iogpu.wired_limit_mb or reduce context (-c)",
+          "metrics": {}
+        },
+        {
+          "run": 2,
+          "started_utc": "2026-12-01T09:46:21Z",
+          "wall_s": 1,
+          "load_1m_at_start": 1.68,
+          "exit_code": 134,
+          "stdout": "prefill-28k5.r2.out",
+          "stderr": "prefill-28k5.r2.err",
+          "status": "oom",
+          "error": "[phlegethon] WARNING: GPU allocation 19.01 GiB exceeds the working set 17.76 GiB (recommendedMaxWorkingSetSize) (weights, K/V cache and scratch allocated so far). This is a warning, not a failure: the working set is a hint and many runs complete above it. If output is wrong or the run aborts with a command-buffer error, raise iogpu.wired_limit_mb or reduce context (-c)",
+          "metrics": {}
+        },
+        {
+          "run": 3,
+          "started_utc": "2026-12-01T09:46:22Z",
+          "wall_s": 2,
+          "load_1m_at_start": 1.68,
+          "exit_code": 134,
+          "stdout": "prefill-28k5.r3.out",
+          "stderr": "prefill-28k5.r3.err",
+          "status": "oom",
+          "error": "[phlegethon] WARNING: GPU allocation 19.01 GiB exceeds the working set 17.76 GiB (recommendedMaxWorkingSetSize) (weights, K/V cache and scratch allocated so far). This is a warning, not a failure: the working set is a hint and many runs complete above it. If output is wrong or the run aborts with a command-buffer error, raise iogpu.wired_limit_mb or reduce context (-c)",
+          "metrics": {}
+        }
+      ]
+    },
+    "batch-shared": {
+      "parser": "bench-batch",
+      "command": "/Users/hhildebrand/perf-run/phlegethon/target/release/phlegethon bench-batch --shared -b 1\\,8 -m /Users/hhildebrand/perf-run/model/Inkling-2-Mini-Q4_K_M.gguf",
+      "status": "ok",
+      "runs_ok": 3,
+      "runs_total": 3,
+      "metrics": {
+        "b1_prefill_tok_s": {
+          "values": [
+            216.7,
+            216.4,
+            216.5
+          ],
+          "median": 216.5,
+          "n": 3
+        },
+        "b1_decode_tok_s": {
+          "values": [
+            26.4,
+            30.5,
+            30.5
+          ],
+          "median": 30.5,
+          "n": 3
+        },
+        "b1_decode_per_seq_tok_s": {
+          "values": [
+            26.43,
+            30.55,
+            30.49
+          ],
+          "median": 30.49,
+          "n": 3
+        },
+        "b1_ms_per_step": {
+          "values": [
+            38.43,
+            33.25,
+            33.32
+          ],
+          "median": 33.32,
+          "n": 3
+        },
+        "b8_prefill_tok_s": {
+          "values": [
+            222.6,
+            222.5,
+            223.4
+          ],
+          "median": 222.6,
+          "n": 3
+        },
+        "b8_decode_tok_s": {
+          "values": [
+            203.5,
+            203.9,
+            203.8
+          ],
+          "median": 203.8,
+          "n": 3
+        },
+        "b8_decode_per_seq_tok_s": {
+          "values": [
+            25.43,
+            25.49,
+            25.48
+          ],
+          "median": 25.48,
+          "n": 3
+        },
+        "b8_ms_per_step": {
+          "values": [
+            39.94,
+            39.85,
+            39.88
+          ],
+          "median": 39.88,
+          "n": 3
+        }
+      },
+      "runs": [
+        {
+          "run": 1,
+          "started_utc": "2026-12-01T09:46:24Z",
+          "wall_s": 5,
+          "load_1m_at_start": 1.68,
+          "exit_code": 0,
+          "stdout": "batch-shared.r1.out",
+          "stderr": "batch-shared.r1.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "b1_prefill_tok_s": 216.7,
+            "b1_decode_tok_s": 26.4,
+            "b1_decode_per_seq_tok_s": 26.43,
+            "b1_ms_per_step": 38.43,
+            "b8_prefill_tok_s": 222.6,
+            "b8_decode_tok_s": 203.5,
+            "b8_decode_per_seq_tok_s": 25.43,
+            "b8_ms_per_step": 39.94
+          }
+        },
+        {
+          "run": 2,
+          "started_utc": "2026-12-01T09:46:29Z",
+          "wall_s": 6,
+          "load_1m_at_start": 1.79,
+          "exit_code": 0,
+          "stdout": "batch-shared.r2.out",
+          "stderr": "batch-shared.r2.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "b1_prefill_tok_s": 216.4,
+            "b1_decode_tok_s": 30.5,
+            "b1_decode_per_seq_tok_s": 30.55,
+            "b1_ms_per_step": 33.25,
+            "b8_prefill_tok_s": 222.5,
+            "b8_decode_tok_s": 203.9,
+            "b8_decode_per_seq_tok_s": 25.49,
+            "b8_ms_per_step": 39.85
+          }
+        },
+        {
+          "run": 3,
+          "started_utc": "2026-12-01T09:46:35Z",
+          "wall_s": 5,
+          "load_1m_at_start": 1.65,
+          "exit_code": 0,
+          "stdout": "batch-shared.r3.out",
+          "stderr": "batch-shared.r3.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "b1_prefill_tok_s": 216.5,
+            "b1_decode_tok_s": 30.5,
+            "b1_decode_per_seq_tok_s": 30.49,
+            "b1_ms_per_step": 33.32,
+            "b8_prefill_tok_s": 223.4,
+            "b8_decode_tok_s": 203.8,
+            "b8_decode_per_seq_tok_s": 25.48,
+            "b8_ms_per_step": 39.88
+          }
+        }
+      ]
+    }
+  }
+}

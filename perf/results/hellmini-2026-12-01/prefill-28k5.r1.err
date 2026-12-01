@@ -1,0 +1,6 @@
+[phlegethon] weights in 2 Metal buffers (maxBufferLength 13.32 GiB, limit 13.32 GiB): 13.08 + 3.18 GiB
+[phlegethon] loaded Inkling-2-Mini-Q4_K_M.gguf (16.3 GiB mapped, 75.6 MiB params) in 89.60ms
+[phlegethon] warmed 16.3 GiB of weights in 277ms
+[phlegethon] WARNING: GPU allocation 19.01 GiB exceeds the working set 17.76 GiB (recommendedMaxWorkingSetSize) (weights, K/V cache and scratch allocated so far). This is a warning, not a failure: the working set is a hint and many runs complete above it. If output is wrong or the run aborts with a command-buffer error, raise iogpu.wired_limit_mb or reduce context (-c)
+[phlegethon] Metal command buffer failed (status=Error, error=Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory) (domain MTLCommandBufferErrorDomain, code 8)): GPU memory exhausted; weights+KV exceed what the device can wire (recommendedMaxWorkingSetSize 17.76 GiB); raise iogpu.wired_limit_mb or reduce context
+tools/perf-record.sh: line 609: 77205 Abort trap: 6           env ${STRIP[@]+"${STRIP[@]}"} "${argv[@]}"
