@@ -131,17 +131,26 @@ Settings upstream found worth knowing, kept here as upstream's advice and not re
 
 ## Measurements
 
-Upstream's, all on an Apple M5 Pro (48 GB) with `Inkling-2-Mini-Q4_K_M.gguf`, not reproduced here:
+Ours, with `Inkling-2-Mini-Q4_K_M.gguf` on two Macs: an M4 Max with 128 GB and an M5 Pro with 24 GB. The 2,400-token prompt is `ref/long.tokens`.
 
-| Workload | LM Studio (`llama.cpp` 2.80.1) | `llama.cpp` master | upstream engine |
-|---|---:|---:|---:|
-| Decode, short context, greedy | 33.1 tok/s | 32.7 tok/s | 63.0 tok/s |
-| Decode at 2.4K context | 31.7 tok/s | not measured | 58.2 tok/s |
-| Prefill, 2,394-token prompt | 381 tok/s | 409 tok/s (`pp2048`) | 2,200 tok/s |
+| Mac, date | Prompt | Measurement | Result |
+|---|---|---|---:|
+| M4 Max, 2026-11-30 | 2,400 tokens | Prefill, fp16 path for M1 to M4 (in this build) | 1,326 tok/s |
+| M4 Max, 2026-11-28 | 2,400 tokens | Prefill, earlier fallback path | 1,064-1,074 tok/s |
+| M4 Max, 2026-11-28 | 2,400 tokens | Decode, 4 runs | 78.9-79.9 tok/s |
+| M4 Max, 2026-11-28 | short | Decode, greedy | 84.5 tok/s |
+| M4 Max, 2026-11-30 | 28,500 tokens | Prefill, fp16 path | 1,117-1,160 tok/s |
+| M4 Max, 2026-11-28 | 28,500 tokens | Prefill, earlier fallback path | 762-800 tok/s |
+| M4 Max, 2026-11-28 | 28,500 tokens | Decode | 53.7 tok/s |
+| M5 Pro, 2026-11-28 | 2,400 tokens | Prefill (M5 neural accelerators) | 1,904 tok/s |
+| M5 Pro, 2026-11-28 | 2,400 tokens | Decode | 60.0 tok/s |
+| M5 Pro, 2026-11-28 | shared prompt | `bench-batch --shared`, 8 answers at once, total | 200.9 tok/s |
 
-Upstream also reports `25/25` argmax agreement with `llama.cpp` after a 2,379-token prefill (worst KL 0.0069), 64 concurrent 256K streams in 10.5 GiB, and a 10M-token needle test in 5.21 GiB at 5 to 8 tok/s. The agent and document-search runs (`matrix_v2`, the 47-file archive) are in the technical report.
+For comparison on the M4 Max: mainline `llama.cpp` b12649 decoded the same file at 33.5 tok/s with a short prompt, against 84.5 here. Decode is faster on the M4 Max because it depends mostly on memory bandwidth. Prefill is faster on the M5 Pro because the engine uses its neural accelerators. The M4 Max runs were on a laptop that other work was also using, except the fp16-path prefill runs, which were back to back on a quiet machine.
 
-Ours, on an M4 Max (128 GB, no neural accelerators), are the parity and exactness records in `ref/`: G1b on five prompts and a 28K-token prompt (`ref/g1b/RESULT-2026-11-30.txt`), and G1c over every prefix-reuse arm with its control (`ref/g1c/RESULT-2026-11-30.txt`). They check agreement with `llama.cpp` and between code paths. They are not throughput benchmarks, and the G1c run was timed on a busy machine.
+Correctness records are in `ref/`: G1b compares next-token choices with `llama.cpp` on five prompts and a 28K-token prompt (`ref/g1b/RESULT-2026-11-30.txt`), and G1c checks prefix reuse against a full prefill (`ref/g1c/RESULT-2026-11-30.txt`).
+
+Upstream reports 63 tok/s decode and 2,200 tok/s prefill on a 48 GB M5 Pro, and LM Studio at 33.1 tok/s decode on the same machine. The rest of upstream's results (64 concurrent 256K streams, a 10-million-token needle test) are in `docs/technical_report.html`.
 
 ## Tests
 
