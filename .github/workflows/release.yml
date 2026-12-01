@@ -21,9 +21,6 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
-  # TEMPORARY: proves the build on the PR before merge; removed before merging (hjru.2).
-  pull_request:
-    branches: [main]
 
 # One release build at a time, whatever the ref: every run uses the same pinned target dir on the host.
 concurrency:
