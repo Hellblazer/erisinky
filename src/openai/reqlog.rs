@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! The request log line of `serve-openai`: one `key=value` line per request, on stderr as `[phlegethon] <line>`. External
 //! extractors read it, so the field set and order are fixed: every line, success or not, carries the same keys in the
 //! same order (`KEYS`), and a field a line cannot know is `-`.

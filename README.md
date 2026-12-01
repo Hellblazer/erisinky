@@ -2,7 +2,7 @@
 
 A Rust and hand-fused Metal inference engine for Thinking Machines' Inkling 2 Mini (`inkling2_loop`, 26.4B total, 3.4B active, MoE) on Apple Silicon. It reads GGUF weights directly with a zero-copy `mmap`, and it adds an OpenAI-compatible server (`serve-openai`) on top of the engine so other tools can use the model over HTTP.
 
-This is a fork of [Eriskii/erisinky](https://github.com/Eriskii/erisinky). The engine, the Metal kernels, the KV cache work and the original README are Eris's; the license is unchanged (GPL-3.0-or-later, Copyright (C) 2026 Eris, see [LICENSE](LICENSE)). The fork point is upstream commit `4be5bed`. A fresh clone has no `upstream` remote; to follow upstream, add one pointing at `https://github.com/Eriskii/erisinky`. Upstream called the repository `erisinky` and the crate and binary `inkling`. Here the repository, crate, library and binary are `phlegethon`. Phlegethon is the river of fire in Hades, which is as much of the myth as this project needs. The model keeps its own name: Inkling 2 Mini, the `inkling2_loop` architecture, the `INKLING_*` and `INK_*` environment variables, and the `.ikv` file format all stay as they were.
+This is a fork of [Eriskii/erisinky](https://github.com/Eriskii/erisinky). The engine, the Metal kernels, the KV cache work and the original README are Eris's; Copyright (C) 2026 Eris (upstream work). Changes in this fork: Copyright (C) 2026 Hal Hildebrand. Both under GPL-3.0-or-later; see [LICENSE](LICENSE) and [NOTICE](NOTICE). The fork point is upstream commit `4be5bed`. A fresh clone has no `upstream` remote; to follow upstream, add one pointing at `https://github.com/Eriskii/erisinky`. Upstream called the repository `erisinky` and the crate and binary `inkling`. Here the repository, crate, library and binary are `phlegethon`. Phlegethon is the river of fire in Hades, which is as much of the myth as this project needs. The model keeps its own name: Inkling 2 Mini, the `inkling2_loop` architecture, the `INKLING_*` and `INK_*` environment variables, and the `.ikv` file format all stay as they were.
 
 ## What this fork adds
 
@@ -171,4 +171,4 @@ ref/                    G1 prompts and recorded results
 
 ## License
 
-GNU General Public License v3.0 or later. Copyright (C) 2026 Eris; changes in this fork are under the same license. See [LICENSE](LICENSE). The license covers the source only: the Inkling 2 Mini weights are not in this repository and have their own terms.
+GNU General Public License v3.0 or later. Copyright (C) 2026 Eris (upstream work). Changes in this fork: Copyright (C) 2026 Hal Hildebrand. Both under GPL-3.0-or-later. Contributions by Rowan (2026, commit 82bd5c1) and skott klebe (2026, commit 40873f2) remain the copyright of their authors, under the same license. See [LICENSE](LICENSE) and [NOTICE](NOTICE). The license covers the source only: the Inkling 2 Mini weights are not in this repository and have their own terms.

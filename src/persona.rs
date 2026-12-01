@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! Single-stream Dual-Persona Option B LoRA engine (Linear + 128-expert MoE + sconv/attn_res)
 //! with live Eris <-> Ziz blending, overall strength control, component ablation (all/mlp/attention),
 //! and a local ErisLLM-style HTTP streaming chat WebUI server.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! The default suite: every test that needs neither the model nor Metal. The model tests are `tests/model`.
 //!
 //!     cargo +1.95.0 test --release --locked

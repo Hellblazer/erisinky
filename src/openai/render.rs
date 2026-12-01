@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Renderer for exactly T, the GGUF's `tokenizer.chat_template` (6,868 bytes).
 //!
 //! Input is a small local message model (`Message`, `ToolSpec`, `Effort`) that

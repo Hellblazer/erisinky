@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! TokenDance (arXiv:2604.03143) + KVCOMM (NeurIPS 2025, arXiv:2510.12872) cross-context collective KV sharing,
 //! diff-aware Master-Mirror storage, online anchor-pool offset alignment, and empirical Inkling 2 Mini probes.
 //!

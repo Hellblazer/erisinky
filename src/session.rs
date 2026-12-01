@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! A generation session: owns the context (tokens + KV/conv state on the GPU), prefill and decode loops.
 
 use crate::engine::Engine;

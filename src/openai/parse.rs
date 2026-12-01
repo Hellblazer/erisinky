@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Output parser for the OpenAI-compatible endpoint.
 //!
 //! Turns the generated token stream of one assistant turn into `reasoning_content`, `content` and

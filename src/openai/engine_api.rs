@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! The seam between the HTTP layer (`server.rs`) and the engine, and the real engine behind it.
 //!
 //! One engine thread owns the engine and runs the jobs one at a time, in arrival order. It calls

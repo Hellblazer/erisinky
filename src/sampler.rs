@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! CPU sampler over the GPU logits: softcap -> top-k -> temperature -> top-p -> draw.
 //!
 //! A NaN logit only comes from a GPU fault, and a draw that skips it is a wrong answer that looks like a right one. These

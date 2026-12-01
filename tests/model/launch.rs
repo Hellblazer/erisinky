@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! The `serve-openai` wiring against the real model: `--effort 0.1` must reach the tokenized prompt, a request's own
 //! effort must win, and `--token-log` must get one line per request.
 

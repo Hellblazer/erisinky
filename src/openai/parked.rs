@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Parked contexts: the store behind `PrefixCache`'s swap. A parked context is a host copy of what the engine needs to
 //! carry on where it stopped: `tokens`, `kv` (the full-attention K/V rows for them), `tip` (a snapshot with logits at
 //! the last position: conv state cannot be rewound, so a swapped-in context needs a snapshot at exactly its end) and

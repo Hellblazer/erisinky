@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! What the model tests share: a `RealEngine` with the prompts and the request log of the serve path, and a sink that
 //! keeps what a request streamed.
 

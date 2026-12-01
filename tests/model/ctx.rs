@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! `EngineCtx` against the real engine. `check_restore` is tested alone in `engine_api.rs`; this checks that
 //! `EngineCtx::restore` really calls it, and that a snapshot carries logits only when the live ones are those of its
 //! position.

@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Hal Hildebrand
+
 # G1c: prefix-reuse exactness. Builds examples/g1c_prefix_check and runs every arm once on one model, one engine at a
 # time: the default arm (incremental prefill through the prefix cache with one forced rollback, against a cold prefill of
 # the same final prompt), the swap arm (a parked context swapped back in, append and rollback), the pinned-head arm

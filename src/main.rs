@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand and Rowan, 2026 (GPL-3.0-or-later).
 use phlegethon::batch::{self, BatchEngine, SampleCfg};
 use phlegethon::engine::{self, Engine};
 use phlegethon::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};

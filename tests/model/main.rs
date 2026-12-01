@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! The model tests: every test that loads the Inkling-2-Mini GGUF or its vocabulary. All are `#[ignore]`d, and
 //! `INKLING_GGUF` names the file. One command runs every ignored test of the crate (the lib, the bins and this binary):
 //!

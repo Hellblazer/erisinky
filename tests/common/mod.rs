@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Helpers shared by the two test binaries (`tests/default`, `tests/model`) and by the G1a examples that include this file.
 //!
 //! `reference_*` is the G1a reference mapper (also compiled into `examples/g1a_tokens.rs` for its `direct` mode): fixture

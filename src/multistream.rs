@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! 7-channel Multi-Stream inference engine (arXiv:2605.12460 + Option B sparse optimization)
 //! with pass-specific LoRA, channel embeddings, silence/tool token adapters, column-mode short conv,
 //! and shared non-silent KV cache over Inkling 2 Mini's zero-copy mmapped GGUF weights.

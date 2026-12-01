@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Position-by-position comparison of two runs' logits (gate G1c): argmax agreement and KL(reference || other), with the
 //! formula `phlegethon check --ref` uses (`main.rs` `check`): the engine's raw logits go through the softcap, then a
 //! log-sum-exp, summed in f64 so the number is the divergence of the runs and not rounding in the sum. The reference is

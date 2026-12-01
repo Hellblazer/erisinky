@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! Rigorous end-to-end empirical 256K-KV compression & expert-routing probe suite for Inkling 2 Mini.
 //!
 //! Probes implemented:

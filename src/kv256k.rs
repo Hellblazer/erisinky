@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! 256K+ Streaming Compressed/Tiered Sparse-Retrieval KV Engine & High-Throughput Batched MoE + FP16 CS Optimizer.
 //!
 //! Architecture & strict OOM-safety guarantees:

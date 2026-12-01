@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! The batch modes' `--top-k 0`: "off" is the 64 candidates the GPU sampler keeps, for the kernels and for the
 //! CPU sampler of each stream's first token alike (`batch.rs`, `SampleCfg::top_k`). Needs the M5 fp16 tensor path
 //! (the batch kernels have only the quad register epilogue), so it skips on an M1-M4.

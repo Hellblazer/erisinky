@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! The context-length guard with the real vocab: one tokenizer shared by the connection threads, the counted length
 //! equal to the length the engine is handed, and the 400 for a prompt that cannot fit. Everything that needs no
 //! vocab is in `src/openai/guard.rs` and `src/openai/server.rs`. The `Engine` is never loaded: a `FakeEngine`

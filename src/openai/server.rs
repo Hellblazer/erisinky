@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! The HTTP layer of `serve-openai`: std-only, one accept thread and one thread per connection (the shape of
 //! `webui.rs`'s listener), bound to loopback by default.
 //!

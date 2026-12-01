@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Prefix reuse: keep the token list the context holds, find how much of the next request it already has, and feed the
 //! engine only the rest.
 //!

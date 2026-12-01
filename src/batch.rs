@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! High-throughput multi-sequence batched inference engine:
 //! - Paged KV cache (KV_BLK = 32 tokens/page, 64-bit safe addressing, SWA 33-page ring recycling)
 //! - Shared-prefix zero-copy KV cache + M5 neural-accelerator GQA-packed FlashDecoding cascade attention

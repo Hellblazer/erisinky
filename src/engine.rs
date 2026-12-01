@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, skott klebe and Rowan, 2026 (GPL-3.0-or-later).
 //! Inkling 2 Mini decode engine: weight binding, GPU memory layout and the per-token dispatch schedule.
 
 use crate::gguf::*;

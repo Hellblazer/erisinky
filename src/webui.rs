@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! Zero-dependency HTTP + SSE server for TRUE parallel 7-channel Multi-Stream inference (`MsEngine`).
 //!
 //! Automatically supports both:

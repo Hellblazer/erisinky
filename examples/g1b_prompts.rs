@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Multi-prompt G1b: writes the three generated prompts of the set (bead qwen-coprocessor-stack-rdm2).
 //!
 //! ```text
